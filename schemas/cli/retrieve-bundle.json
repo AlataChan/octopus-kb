@@ -7,6 +7,8 @@
   "additionalProperties": false,
   "properties": {
     "query": {"type": "string"},
+    "terms": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "match": {"enum": ["all", "any"]},
     "bundle": {
       "type": "object",
       "required": ["schema", "index", "concepts", "entities", "raw_sources"],
@@ -47,6 +49,7 @@
     },
     "next": {"type": "array", "items": {"type": "string"}}
   },
+  "dependentRequired": {"terms": ["match"], "match": ["terms"]},
   "$defs": {
     "page": {
       "type": "object",
@@ -59,6 +62,7 @@
         "reason": {
           "type": "string",
           "enum": [
+            "term_match",
             "title_match",
             "alias_match",
             "related_entities",

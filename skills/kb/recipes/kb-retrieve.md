@@ -5,7 +5,7 @@ Retrieve the ordered evidence bundle for a task before reading or grepping vault
 Command:
 
 ```bash
-octopus-kb retrieve-bundle "{task}" --vault . --json
+octopus-kb retrieve-bundle "RAG operations" --vault . --json
 ```
 
 Example input:
@@ -14,7 +14,17 @@ Example input:
 Find the canonical page for RAG operations and summarize the relevant context.
 ```
 
-Output stub:
+The question above is the task; the command extracts its core phrase, `RAG operations`. This is whole-string matching, not natural-language search.
+
+For a same-page conjunction (only after `retrieve-bundle --help` confirms support):
+
+```bash
+octopus-kb retrieve-bundle --term RAG --term operations --match all --vault . --json
+```
+
+Use explicit `--match any` to broaden recall, never as a silent fallback. On older CLIs, query each term separately and verify conditions when reading. For cross-topic comparisons, retrieve each topic separately and deduplicate paths while preserving query attribution. `lookup` resolves a term; `neighbors` takes an existing page path. Schema/index alone do not prove topic hits. `--max-tokens` estimates characters and may remain exceeded after raw/entity trimming.
+
+Output stub (legacy query):
 
 ```json
 {
@@ -28,6 +38,6 @@ Output stub:
   },
   "warnings": [],
   "token_estimate": 120,
-  "next": ["octopus-kb lookup \"RAG operations\" --vault \".\" --json"]
+  "next": ["octopus-kb impacted-pages \"wiki/concepts/RAG Operations.md\" --vault \".\""]
 }
 ```

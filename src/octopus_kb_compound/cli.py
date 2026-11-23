@@ -118,7 +118,9 @@ def build_parser() -> argparse.ArgumentParser:
         "retrieve-bundle",
         help="Build an ordered retrieval evidence bundle for a query.",
     )
-    retrieve_parser.add_argument("query")
+    retrieve_parser.add_argument("query", nargs="?", help="Legacy whole-string query (mutually exclusive with --term).")
+    retrieve_parser.add_argument("--term", dest="terms", action="append", help="Repeat for each term or phrase; no automatic splitting.")
+    retrieve_parser.add_argument("--match", choices=("all", "any"), help="Combine --term conditions (default: all).")
     retrieve_parser.add_argument("--vault", required=True, type=Path)
     retrieve_parser.add_argument("--max-tokens", type=int, default=0)
     retrieve_parser.add_argument("--json", action="store_true")
@@ -392,9 +394,14 @@ def _main(argv: list[str] | None = None) -> int:
         if rc is not None:
             return rc
 
-        bundle = build_retrieval_bundle(
-            args.vault, args.query, max_tokens=args.max_tokens
-        )
+        try:
+            bundle = build_retrieval_bundle(
+                args.vault, args.query, terms=args.terms, match=args.match,
+                max_tokens=args.max_tokens,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         try:
             retrieve_mod._touch_marker(args.vault)
         except OSError as exc:

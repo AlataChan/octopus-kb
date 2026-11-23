@@ -47,7 +47,7 @@ PYTHONPATH=src python3 -m octopus_kb_compound.cli --help
 
 ```bash
 # 1. Before grepping the vault, ask for an ordered evidence bundle
-octopus-kb retrieve-bundle "how does RAG ops handle stale indexes" --vault . --json
+octopus-kb retrieve-bundle "RAG" --vault . --json
 
 # 2. Before creating a page or alias, resolve the canonical identity
 octopus-kb lookup "RAG Ops" --vault . --json
@@ -308,3 +308,22 @@ The legacy write paths (`validate --apply`, inbox accept, migrate, and the other
 0.6.0 delivered: deterministic core + agent decision CLI + rule-gated LLM propose loop + eval baseline.
 
 Contributions welcome. Issues and PRs on the upstream repo.
+
+### Retrieval query modes
+
+The positional query is a whole string, not a natural-language or multi-keyword search: titles use normalized substring matching, aliases normalized equality, and bodies contiguous case-insensitive matching. Existing query calls, proposal retrieval, and MCP signatures keep their behavior.
+
+For explicit same-page conditions, repeat `--term` (default `--match all`):
+
+```sh
+octopus-kb retrieve-bundle --term 生态位 --term 工程 --vault . --json
+octopus-kb retrieve-bundle --term "vector store" --term 召回 --match any --vault . --json
+```
+
+Do not mix positional query and `--term`; `--match` requires terms. Terms retain internal spaces and are not automatically split. Each condition may match a concept's title, alias, or body; all requires every condition on the same page, while any sorts by distinct term coverage then path. Raw sources match terms in their bodies only and are not automatically proven sources of the concepts.
+
+Term-mode JSON adds paired `terms`/`match` metadata and `reason: term_match`; `query` is a display string joined with spaces. Upgrade strict schema consumers before enabling this mode. The Python API is `build_retrieval_bundle(vault, terms=["生态位", "工程"], match="all")`. MCP retains its existing single-query interface.
+
+Skills should check the verified CLI's `retrieve-bundle --help`, extract core terms, and fall back to separate single-term queries on older versions. Retrieve comparison topics separately rather than requiring them on one page. Schema/index alone are navigation, not topic evidence; zero concept matches are not proof that the vault lacks relevant knowledge. `lookup` resolves known terms; `neighbors` expands a known page path.
+
+The token estimate is character-based. Trimming removes raw sources before entities; retained schema/index/concepts may still exceed `--max-tokens`. Legacy raw-source selection and legacy match reasons remain unchanged.
