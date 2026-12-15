@@ -180,7 +180,7 @@ def test_v_probe_r3_malformed_staging_path_leaves_vault_intact(tmp_path):
             entry.pop("staging_path")
         else:
             entry["staging_path"] = stage
-        audit_file = _write_json(vault / ".octopus-kb" / "audit" / "a.json", entry)
+        audit_file = _write_json(vault / ".octopus-kb" / "audit" / "20260418000000-a.json", entry)
         audit_before = audit_file.read_bytes()
         log_before = (vault / "wiki" / "LOG.md").read_bytes()
 
@@ -215,7 +215,8 @@ def test_v_probe_r3_crafted_modified_and_created_paths_rejected(tmp_path):
     modified_canary = vault.parent / "modified.txt"
     created_canary.write_text("canary", encoding="utf-8")
     modified_canary.write_text("original", encoding="utf-8")
-    audit_file = _write_json(vault / ".octopus-kb" / "audit" / "a.json", entry)
+    entry["attempt"] = 1
+    audit_file = _write_json(vault / ".octopus-kb" / "audit" / "a.a1.json", entry)
 
     with pytest.raises(ValidateInputError):
         recover_proposal("a", vault)
@@ -356,8 +357,11 @@ def test_f1_hash_guarded_recovery_refuses_user_created_file_at_created_path(tmp_
     assert target.read_bytes() == user_bytes
     assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "pending"
 
-    # Control: if file actually matches after_sha256, recovery deletes it and marks rolled_back
+    # Control: if file actually matches recorded (st_dev, st_ino) and after_sha256, recovery deletes it and marks rolled_back
     target.write_bytes(staged_bytes)
+    st = target.stat()
+    entry["created_inodes"] = {rel: {"st_dev": st.st_dev, "st_ino": st.st_ino}}
+    audit_file.write_text(json.dumps(entry), encoding="utf-8")
     ok = recover_proposal(pid, vault)
     assert ok.status == "rolled_back"
     assert not target.exists()

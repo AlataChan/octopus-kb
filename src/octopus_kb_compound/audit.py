@@ -12,12 +12,20 @@ import errno
 import hashlib
 import json
 import os
+import re
+import stat
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from octopus_kb_compound.proposals import ValidateRuntimeError, safe_proposal_id
+from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError, safe_proposal_id
+from octopus_kb_compound.resolver import require_control_dir
+
+
+_NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.json$")
+_LEGACY_AUDIT_RE = re.compile(r"^(\d{14})-([A-Za-z0-9_-]{1,128})\.json$")
+_VALID_AUDIT_STATUSES = frozenset({"pending", "applied", "rolled_back"})
 
 
 _HARDLINK_FALLBACK_ERRNOS = frozenset(
@@ -44,13 +52,49 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _parse_attempt(data: dict[str, Any], filename: str) -> int:
-    raw = data.get("attempt")
-    if raw is None:
-        return 1
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        raise ValidateRuntimeError(f"audit_unreadable:{filename}")
-    return raw
+def is_legacy_filename(audit_path: Path | str) -> bool:
+    """Return True iff ``audit_path`` has a legacy ``<14-digit-timestamp>-<id>.json`` name."""
+    return bool(_LEGACY_AUDIT_RE.fullmatch(Path(audit_path).name))
+
+
+def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, bool]:
+    """Validate audit filename and required structure; return ``(proposal_id, attempt, is_legacy)``."""
+    filename = path.name
+    numbered = _NUMBERED_AUDIT_RE.fullmatch(filename)
+    legacy = _LEGACY_AUDIT_RE.fullmatch(filename) if numbered is None else None
+    if numbered is None and legacy is None:
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
+
+    status = data.get("status")
+    if not isinstance(status, str) or status not in _VALID_AUDIT_STATUSES:
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
+
+    raw_id = data.get("proposal_id")
+    try:
+        record_id = safe_proposal_id(raw_id)
+    except ValidateInputError as exc:
+        raise ValidateRuntimeError(f"audit_malformed:{filename}") from exc
+
+    if numbered is not None:
+        filename_id = numbered.group(1)
+        filename_attempt = int(numbered.group(2))
+        if record_id != filename_id:
+            raise ValidateRuntimeError(f"audit_malformed:{filename}")
+        raw_attempt = data.get("attempt")
+        if isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt != filename_attempt:
+            raise ValidateRuntimeError(f"audit_malformed:{filename}")
+        return record_id, raw_attempt, False
+
+    assert legacy is not None
+    filename_id = legacy.group(2)
+    if record_id != filename_id:
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
+    raw_attempt = data.get("attempt")
+    if raw_attempt is None:
+        return record_id, 1, True
+    if isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt != 1:
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
+    return record_id, 1, True
 
 
 def entry_attempt(audit_path: Path | str) -> int:
@@ -61,30 +105,41 @@ def entry_attempt(audit_path: Path | str) -> int:
         raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
     if not isinstance(data, dict):
         raise ValidateRuntimeError(f"audit_unreadable:{path.name}")
-    return _parse_attempt(data, path.name)
+    _, attempt_num, _ = _validate_audit_record(path, data)
+    return attempt_num
 
 
 def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
     """Return the latest audit entry (highest attempt) for `proposal_id`, if any.
 
     Unreadable or malformed JSON files in the audit directory fail closed with
-    ``audit_unreadable:<filename>``.
+    ``audit_unreadable:<filename>`` or ``audit_malformed:<filename>``. Case-folded
+    spelling collisions refuse with ``proposal_id_casefold_collision``.
     """
 
     proposal_id = safe_proposal_id(proposal_id)
-    audit_dir = Path(vault) / ".octopus-kb" / "audit"
+    audit_dir = require_control_dir(Path(vault), "audit", create=False)
     if not audit_dir.exists():
         return None
+    want_cf = proposal_id.casefold()
     matches: dict[int, Path] = {}
     for path in sorted(audit_dir.glob("*.json")):
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidateInputError(f"control_dir_symlink:.octopus-kb/audit/{path.name}")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
         if not isinstance(data, dict):
             raise ValidateRuntimeError(f"audit_unreadable:{path.name}")
-        if data.get("proposal_id") == proposal_id:
-            attempt_num = _parse_attempt(data, path.name)
+        record_id, attempt_num, _ = _validate_audit_record(path, data)
+        if record_id.casefold() == want_cf:
+            if record_id != proposal_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
             if attempt_num in matches:
                 raise ValueError(
                     f"multiple audit entries found for proposal {proposal_id} attempt {attempt_num}"
@@ -110,14 +165,13 @@ def write_pending(
 
     proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
-    audit_dir = root / ".octopus-kb" / "audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_dir = require_control_dir(root, "audit", create=True)
     existing = find_entry(root, proposal_id)
     if existing is not None:
         existing_data = _read_entry(existing)
         if existing_data.get("status") != "rolled_back":
             raise ValueError(f"audit entry already exists for proposal {proposal_id}")
-        expected_attempt = _parse_attempt(existing_data, existing.name) + 1
+        expected_attempt = entry_attempt(existing) + 1
     else:
         expected_attempt = 1
 
@@ -152,9 +206,22 @@ def write_pending(
             }
             for rel_path, info in ledger["file_hashes"].items()
         }
+        entry["created_inodes"] = dict(ledger.get("created_inodes") or {})
     target = audit_dir / f"{proposal_id}.a{attempt_num}.json"
     _exclusive_write_json(target, entry, proposal_id=proposal_id, attempt=attempt_num)
     return target
+
+
+def record_created_inode(audit_path: Path | str, rel_path: str, st_dev: int, st_ino: int) -> None:
+    """Persist positive create ownership ``(st_dev, st_ino)`` into the pending audit ledger."""
+    path = Path(audit_path)
+    entry = _read_entry(path)
+    inodes = entry.get("created_inodes")
+    if not isinstance(inodes, dict):
+        inodes = {}
+    inodes[rel_path] = {"st_dev": int(st_dev), "st_ino": int(st_ino)}
+    entry["created_inodes"] = inodes
+    _atomic_write_json(path, entry)
 
 
 def mark_applied(audit_path: Path | str, vault_sha_after: str) -> None:

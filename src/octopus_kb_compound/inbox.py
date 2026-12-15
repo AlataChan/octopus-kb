@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,12 @@ from octopus_kb_compound.apply import (
     _vault_apply_lock,
 )
 from octopus_kb_compound.proposals import safe_proposal_id
-from octopus_kb_compound.resolver import resolve_vault
+from octopus_kb_compound.resolver import (
+    atomic_write_bytes,
+    check_casefold_dir_collision,
+    require_control_dir,
+    resolve_vault,
+)
 from octopus_kb_compound.validators.declarative import evaluate_chain, load_rules
 
 
@@ -56,20 +61,25 @@ def _strip_annotations(raw_record: dict[str, Any]) -> dict[str, Any]:
 
 def list_inbox(vault: Path | str) -> dict[str, Any]:
     root = _require_vault(vault)
+    inbox_dir = _inbox_dir(root, create=False)
     deferred = []
-    for path in sorted(_inbox_dir(root).glob("*.json")):
-        proposal = _read_json(path)
-        kind = "deferred_request" if _is_deferred_request(proposal, path.stem) else "proposal"
-        deferred.append(
-            {
-                "id": proposal.get("id"),
-                "kind": kind,
-                "created_at": proposal.get("created_at"),
-                "reason": proposal.get("reason"),
-                "operations": len(proposal.get("operations", [])),
-                "source": proposal.get("source"),
-            }
-        )
+    if inbox_dir.is_dir():
+        for path in sorted(inbox_dir.glob("*.json")):
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
+            proposal = _read_json(path)
+            kind = "deferred_request" if _is_deferred_request(proposal, path.stem) else "proposal"
+            deferred.append(
+                {
+                    "id": proposal.get("id"),
+                    "kind": kind,
+                    "created_at": proposal.get("created_at"),
+                    "reason": proposal.get("reason"),
+                    "operations": len(proposal.get("operations", [])),
+                    "source": proposal.get("source"),
+                }
+            )
     return {"deferred": deferred, "count": len(deferred)}
 
 
@@ -164,8 +174,16 @@ def _evaluate(root: Path, proposal: dict[str, Any], *, human_override: bool):
 
 
 def _read_inbox_record(root: Path, proposal_id: str) -> tuple[dict[str, Any], Path]:
-    path = _inbox_dir(root) / f"{proposal_id}.json"
-    if not path.exists() or not path.is_file():
+    inbox_dir = _inbox_dir(root, create=False)
+    check_casefold_dir_collision(inbox_dir, proposal_id, suffix=".json")
+    path = inbox_dir / f"{proposal_id}.json"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ValidateInputError(f"Inbox proposal does not exist: {proposal_id}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
+    if not stat.S_ISREG(st.st_mode):
         raise ValidateInputError(f"Inbox proposal does not exist: {proposal_id}")
     return _read_json(path), path
 
@@ -188,12 +206,14 @@ def _write_rejection(
     reason: str,
     rule_results: list[dict[str, str]] | None = None,
 ) -> Path:
-    rejection_dir = root / ".octopus-kb" / "rejections"
-    rejection_dir.mkdir(parents=True, exist_ok=True)
+    rejection_dir = require_control_dir(root, "rejections", create=True)
     try:
         safe_id = safe_proposal_id(proposal.get("id"))
+        check_casefold_dir_collision(rejection_dir, safe_id, suffix=".json")
         filename = f"{safe_id}.json"
-    except ValidateInputError:
+    except ValidateInputError as exc:
+        if exc.args and exc.args[0] == "proposal_id_casefold_collision":
+            raise
         raw_bytes = json.dumps(proposal, sort_keys=True).encode("utf-8")
         digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
         filename = f"invalid-{digest}.json"
@@ -211,10 +231,8 @@ def _write_rejection(
     return target
 
 
-def _inbox_dir(root: Path) -> Path:
-    path = root / ".octopus-kb" / "inbox"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def _inbox_dir(root: Path, *, create: bool = True) -> Path:
+    return require_control_dir(root, "inbox", create=create)
 
 
 def _require_vault(vault: Path | str) -> Path:
@@ -229,18 +247,8 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
-    payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=".tmp", dir=target.parent, text=True)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_bytes(target, payload)
 
 
 def _now_utc() -> str:

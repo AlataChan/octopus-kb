@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,8 +35,11 @@ from octopus_kb_compound.proposals import (
 )
 from octopus_kb_compound.resolver import (
     VaultRootError,
+    atomic_write_bytes,
+    check_casefold_dir_collision,
     contained_destination,
     contained_leaf,
+    require_control_dir,
     require_inside,
     resolve_vault,
 )
@@ -85,10 +89,21 @@ class ApplyResult:
 @contextmanager
 def _vault_apply_lock(root: Path) -> Iterator[None]:
     """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points."""
-    lock_dir = root / ".octopus-kb" / "locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir = require_control_dir(root, "locks", create=True)
     lock_path = lock_dir / "apply.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        st = os.lstat(lock_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+        raise ValidateInputError("control_dir_symlink:.octopus-kb/locks/apply.lock")
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o666)
+    except OSError as exc:
+        raise ValidateInputError("control_dir_symlink:.octopus-kb/locks/apply.lock") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -97,6 +112,37 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _assert_no_symlinks_under(root: Path, directory: Path) -> None:
+    vault_real = root.resolve()
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                entry_path = Path(entry.path)
+                if entry.is_symlink():
+                    try:
+                        rel = entry_path.relative_to(vault_real).as_posix()
+                    except ValueError:
+                        rel = entry_path.as_posix()
+                    raise ValidateInputError(f"control_dir_symlink:{rel}")
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry_path)
+
+
+def _safe_rmtree_control_dir(root: Path, *parts: str) -> None:
+    target = require_control_dir(root, *parts, create=False)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        rel = "/".join((".octopus-kb", *parts))
+        raise ValidateInputError(f"control_dir_symlink:{rel}")
+    _assert_no_symlinks_under(root, target)
+    shutil.rmtree(target)
 
 
 def _write_bytes_fsync(path: Path, data: bytes) -> None:
@@ -291,6 +337,8 @@ def _apply_locked(
         else:
             raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
 
+    lineage_dir = require_control_dir(root, "lineage", create=False)
+    check_casefold_dir_collision(lineage_dir, proposal_id, suffix=".json")
     canonicalize_sources(root, proposal)
     decision = assess_lineage(root, proposal, approval=approval, now=now)
     if not decision.allowed:
@@ -332,22 +380,22 @@ def _apply_locked(
 
     store = ObsidianStore(root)
     ops = operations_from_proposal(proposal)
-    txn_root = root / ".octopus-kb" / "txn"
-    txn_dir = txn_root / proposal_id
-    if txn_dir.is_symlink():
-        raise ValidateInputError("invalid_staging_path")
+    txn_root = require_control_dir(root, "txn", create=True)
+    check_casefold_dir_collision(txn_root, proposal_id)
+    txn_dir = require_control_dir(root, "txn", proposal_id, create=False)
     if txn_dir.exists():
-        shutil.rmtree(txn_dir)
-    backup_dir = txn_dir / "backup"
-    new_dir = txn_dir / "new"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    new_dir.mkdir(parents=True, exist_ok=True)
+        require_control_dir(root, "txn", proposal_id, "backup", create=False)
+        require_control_dir(root, "txn", proposal_id, "new", create=False)
+        _safe_rmtree_control_dir(root, "txn", proposal_id)
+    txn_dir = require_control_dir(root, "txn", proposal_id, create=True)
+    backup_dir = require_control_dir(root, "txn", proposal_id, "backup", create=True)
+    new_dir = require_control_dir(root, "txn", proposal_id, "new", create=True)
 
     try:
         try:
             prepared = store.prepare_ops(ops)
         except FrontmatterNotRoundTrippableError:
-            shutil.rmtree(txn_dir, ignore_errors=True)
+            _safe_rmtree_control_dir(root, "txn", proposal_id)
             _write_decision(
                 root,
                 "inbox",
@@ -383,7 +431,7 @@ def _apply_locked(
             _write_bytes_fsync(staged_target, staged_bytes)
 
         if _introduces_severe_lint(root, prepared.content_by_path):
-            shutil.rmtree(txn_dir, ignore_errors=True)
+            _safe_rmtree_control_dir(root, "txn", proposal_id)
             _write_decision(root, "rejections", proposal, [], status="rejected_post_lint", reason="post-apply lint failed")
             return ApplyResult(status="rejected_post_lint", verdict=verdict.final if verdict else None)
 
@@ -407,6 +455,9 @@ def _apply_locked(
             attempt=attempt_num,
         )
 
+        store._on_create_committed = lambda rel, dev, ino: audit.record_created_inode(
+            audit_path, rel, dev, ino
+        )
         store.apply_ops(ops, prepared=prepared, staged_dir=new_dir)
 
         target_dirs: set[Path] = set()
@@ -421,7 +472,7 @@ def _apply_locked(
 
         audit.mark_applied(audit_path, audit.vault_markdown_sha(root))
         record_apply(root, proposal_id, decision.authority, "applied", attempt=attempt_num)
-        shutil.rmtree(txn_dir, ignore_errors=True)
+        _safe_rmtree_control_dir(root, "txn", proposal_id)
         return ApplyResult(
             status="applied",
             verdict=verdict.final if verdict else None,
@@ -474,42 +525,145 @@ def _recover_locked(
         raise ValidateInputError("invalid_ledger_path")
     _validate_recovery_paths(root, txn_dir, modified, created)
 
+    is_legacy_audit = audit.is_legacy_filename(audit_path)
+    has_file_hashes_field = "file_hashes" in entry
     raw_hashes = entry.get("file_hashes")
-    has_hashes = _has_valid_file_hashes(raw_hashes, modified, created)
-    if not has_hashes:
+    created_inodes = entry.get("created_inodes")
+
+    if not has_file_hashes_field:
+        if not is_legacy_audit:
+            raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
         if not force_legacy:
             return ApplyResult(
                 status="recovery_refused",
                 audit_path=_rel(audit_path, root),
                 message="recovery_refused:legacy_ledger_requires_force_legacy",
             )
+        for rel_path in modified:
+            source = backup / rel_path
+            try:
+                st = os.lstat(source)
+            except OSError:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                )
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                )
+        has_hashes = False
     else:
+        if not _has_valid_file_hashes(raw_hashes, modified, created):
+            raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
         assert isinstance(raw_hashes, dict)
-        refusal = _check_recovery_hashes(root, backup, modified, created, raw_hashes)
+        refusal = _check_recovery_hashes(root, backup, modified, created, raw_hashes, created_inodes)
         if refusal is not None:
             return ApplyResult(
                 status="recovery_refused",
                 audit_path=_rel(audit_path, root),
                 message=refusal,
             )
+        has_hashes = True
 
     for rel_path in modified:
         source = backup / rel_path
         destination = root / rel_path
-        if source.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
+        if has_hashes:
+            assert isinstance(raw_hashes, dict)
+            before_sha = raw_hashes[rel_path]["before_sha256"]
+            after_sha = raw_hashes[rel_path]["after_sha256"]
+            try:
+                dest_st = os.lstat(destination)
+            except OSError:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:changed_since_txn",
+                )
+            if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:changed_since_txn",
+                )
+            now_sha = _sha256_file(destination)
+            if now_sha == before_sha:
+                continue
+            if now_sha != after_sha:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:changed_since_txn",
+                )
+            try:
+                src_st = os.lstat(source)
+            except OSError:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                )
+            if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                )
+            backup_bytes = source.read_bytes()
+            if hashlib.sha256(backup_bytes).hexdigest() != before_sha:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                )
+        else:
+            backup_bytes = source.read_bytes()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(destination, backup_bytes)
+
     for rel_path in created:
-        (root / rel_path).unlink(missing_ok=True)
+        destination = root / rel_path
+        if has_hashes:
+            assert isinstance(raw_hashes, dict)
+            try:
+                dest_st = os.lstat(destination)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:changed_since_txn",
+                )
+            if (
+                stat.S_ISLNK(dest_st.st_mode)
+                or not stat.S_ISREG(dest_st.st_mode)
+                or not _matches_created_inode(dest_st, rel_path, created_inodes)
+                or _sha256_file(destination) != raw_hashes[rel_path]["after_sha256"]
+            ):
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=f"recovery_refused:{rel_path}:changed_since_txn",
+                )
+            destination.unlink()
+        else:
+            try:
+                dest_st = os.lstat(destination)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISLNK(dest_st.st_mode) and stat.S_ISREG(dest_st.st_mode):
+                destination.unlink(missing_ok=True)
 
     if is_legacy_dir:
         for child_name in ("backup", "new"):
-            child = txn_dir / child_name
-            if child.exists() and not child.is_symlink():
-                shutil.rmtree(child, ignore_errors=True)
+            _safe_rmtree_control_dir(root, "staging", proposal_id, child_name)
     else:
-        if txn_dir.exists() and not txn_dir.is_symlink():
-            shutil.rmtree(txn_dir, ignore_errors=True)
+        _safe_rmtree_control_dir(root, "txn", proposal_id)
 
     audit.mark_rolled_back(audit_path)
     return ApplyResult(status="rolled_back", audit_path=_rel(audit_path, root))
@@ -630,16 +784,19 @@ def _resolve_recovery_txn_dir(root: Path, proposal_id: str, raw_staging: object)
     expected_legacy = f".octopus-kb/staging/{proposal_id}"
     if raw_staging == expected_legacy:
         is_legacy = True
-        base = root / ".octopus-kb" / "staging"
+        kind = "staging"
     elif raw_staging == expected_txn:
         is_legacy = False
-        base = root / ".octopus-kb" / "txn"
+        kind = "txn"
     else:
         raise ValidateInputError(f"invalid_staging_path: {raw_staging!r}")
 
-    txn_dir = base / proposal_id
-    if txn_dir.is_symlink():
-        raise ValidateInputError("invalid_staging_path")
+    base = require_control_dir(root, kind, create=False)
+    check_casefold_dir_collision(base, proposal_id)
+    txn_dir = require_control_dir(root, kind, proposal_id, create=False)
+    require_control_dir(root, kind, proposal_id, "backup", create=False)
+    require_control_dir(root, kind, proposal_id, "new", create=False)
+
     base_resolved = base.resolve()
     txn_resolved = txn_dir.resolve()
     if not txn_resolved.is_relative_to(base_resolved) or txn_resolved == base_resolved:
@@ -651,7 +808,11 @@ def _has_symlink_component(base: Path, rel_parts: tuple[str, ...]) -> bool:
     cur = base
     for part in rel_parts:
         cur = cur / part
-        if cur.is_symlink():
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
             return True
     return False
 
@@ -716,35 +877,78 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _matches_created_inode(
+    st: os.stat_result,
+    rel_path: str,
+    created_inodes: object,
+) -> bool:
+    if not isinstance(created_inodes, dict):
+        return False
+    info = created_inodes.get(rel_path)
+    if not isinstance(info, dict):
+        return False
+    rec_dev = info.get("st_dev")
+    rec_ino = info.get("st_ino")
+    if (
+        isinstance(rec_dev, bool)
+        or not isinstance(rec_dev, int)
+        or isinstance(rec_ino, bool)
+        or not isinstance(rec_ino, int)
+    ):
+        return False
+    return st.st_dev == rec_dev and st.st_ino == rec_ino
+
+
 def _check_recovery_hashes(
     root: Path,
     backup: Path,
     modified: list[str],
     created: list[str],
     file_hashes: dict[str, dict[str, str | None]],
+    created_inodes: object = None,
 ) -> str | None:
     for rel_path in modified:
         dest = root / rel_path
-        if dest.is_symlink() or not dest.is_file():
+        try:
+            dest_st = os.lstat(dest)
+        except OSError:
+            return f"recovery_refused:{rel_path}:changed_since_txn"
+        if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
             return f"recovery_refused:{rel_path}:changed_since_txn"
         current_sha = _sha256_file(dest)
         before_sha = file_hashes[rel_path]["before_sha256"]
         after_sha = file_hashes[rel_path]["after_sha256"]
-        if current_sha not in (before_sha, after_sha):
+        if current_sha == before_sha:
+            continue
+        if current_sha != after_sha:
             return f"recovery_refused:{rel_path}:changed_since_txn"
-        if current_sha != before_sha:
-            source = backup / rel_path
-            if source.is_symlink() or not source.is_file() or _sha256_file(source) != before_sha:
-                return f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
+        source = backup / rel_path
+        try:
+            src_st = os.lstat(source)
+        except OSError:
+            return f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
+        if (
+            stat.S_ISLNK(src_st.st_mode)
+            or not stat.S_ISREG(src_st.st_mode)
+            or _sha256_file(source) != before_sha
+        ):
+            return f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
     for rel_path in created:
         dest = root / rel_path
-        if dest.exists() or dest.is_symlink():
-            if dest.is_symlink() or not dest.is_file():
-                return f"recovery_refused:{rel_path}:changed_since_txn"
-            current_sha = _sha256_file(dest)
-            after_sha = file_hashes[rel_path]["after_sha256"]
-            if current_sha != after_sha:
-                return f"recovery_refused:{rel_path}:changed_since_txn"
+        try:
+            dest_st = os.lstat(dest)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"recovery_refused:{rel_path}:changed_since_txn"
+        if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+            return f"recovery_refused:{rel_path}:changed_since_txn"
+        if not _matches_created_inode(dest_st, rel_path, created_inodes):
+            return f"recovery_refused:{rel_path}:changed_since_txn"
+        current_sha = _sha256_file(dest)
+        after_sha = file_hashes[rel_path]["after_sha256"]
+        if current_sha != after_sha:
+            return f"recovery_refused:{rel_path}:changed_since_txn"
     return None
 
 
@@ -765,12 +969,14 @@ def _write_decision(
     outcome: str | None = None,
     raw_bytes: bytes | None = None,
 ) -> Path:
-    decision_dir = vault / ".octopus-kb" / directory
-    decision_dir.mkdir(parents=True, exist_ok=True)
+    decision_dir = require_control_dir(vault, directory, create=True)
     try:
         proposal_id = safe_proposal_id(proposal.get("id"))
+        check_casefold_dir_collision(decision_dir, proposal_id, suffix=".json")
         filename = f"{proposal_id}.json"
-    except ValidateInputError:
+    except ValidateInputError as exc:
+        if exc.args and exc.args[0] == "proposal_id_casefold_collision":
+            raise
         if directory != "rejections":
             raise
         digest_source = (
@@ -793,7 +999,8 @@ def _write_decision(
         payload["authority"] = authority
     if outcome is not None:
         payload["outcome"] = outcome
-    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    raw_payload = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_bytes(target, raw_payload)
     return target
 
 

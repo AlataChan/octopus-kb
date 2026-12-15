@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import tempfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from octopus_kb_compound.proposals import ValidateInputError
 
 
 MANAGED_DIR = ".octopus-kb"
@@ -248,3 +252,96 @@ def _contained(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def require_control_dir(
+    root: str | Path,
+    *parts: str,
+    create: bool = False,
+) -> Path:
+    """Validate that ``.octopus-kb`` and each component in ``parts`` is a real directory.
+
+    Uses ``os.lstat`` on every component from ``.octopus-kb`` down, verifying none
+    is a symlink and each resolves strictly inside ``root``. Raises
+    ``ValidateInputError("control_dir_symlink:<rel>")`` on violation without mutating
+    anything. When ``create=True``, creates missing components safely one by one.
+    """
+    vault_real = Path(root).resolve()
+    chain = (MANAGED_DIR, *parts)
+    cur = vault_real
+    rel_parts: list[str] = []
+
+    for part in chain:
+        if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+            raise ValidateInputError(f"control_dir_symlink:{'/'.join([*rel_parts, part])}")
+        cur = cur / part
+        rel_parts.append(part)
+        rel_str = "/".join(rel_parts)
+
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if not create:
+                return vault_real.joinpath(*chain)
+            try:
+                os.mkdir(cur)
+            except FileExistsError:
+                pass
+            st = os.lstat(cur)
+
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValidateInputError(f"control_dir_symlink:{rel_str}")
+        try:
+            resolved_cur = cur.resolve(strict=True)
+        except OSError as exc:
+            raise ValidateInputError(f"control_dir_symlink:{rel_str}") from exc
+        if not resolved_cur.is_relative_to(vault_real) or resolved_cur == vault_real:
+            raise ValidateInputError(f"control_dir_symlink:{rel_str}")
+
+    return cur
+
+
+def check_casefold_dir_collision(
+    directory: Path,
+    target_id: str,
+    *,
+    suffix: str = "",
+) -> Path | None:
+    """Return exact match in ``directory`` or raise on case-folded spelling collision."""
+    if not directory.is_dir():
+        return None
+    want_cf = target_id.casefold()
+    exact: Path | None = None
+    suffix_cf = suffix.casefold()
+    for entry in sorted(directory.iterdir()):
+        name = entry.name
+        if suffix:
+            if not name.casefold().endswith(suffix_cf):
+                continue
+            stem = name[: -len(suffix)]
+        else:
+            stem = name
+        if stem.casefold() == want_cf:
+            if stem != target_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            exact = entry
+    return exact
+
+
+def atomic_write_bytes(target: Path, payload: bytes) -> None:
+    """Write ``payload`` to a new temp file in ``target.parent``, fsync, and replace."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise

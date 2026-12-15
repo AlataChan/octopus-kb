@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,8 +26,10 @@ from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.resolver import (
     VaultRootError,
+    atomic_write_bytes,
     deployment_tenant,
     is_revision_tree,
+    require_control_dir,
     require_inside,
     resolve_vault,
     vault_relative,
@@ -525,8 +525,7 @@ def _defer(
     source_path: str,
     diagnostic: str | None = None,
 ) -> None:
-    directory = vault / ".octopus-kb" / "deferred"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = require_control_dir(vault, "deferred", create=True)
     proposal_id = "deferred-" + uuid.uuid4().hex[:16]
     payload = {
         "id": proposal_id,
@@ -541,8 +540,8 @@ def _defer(
     if diagnostic:
         payload["diagnostic"] = diagnostic
     target = directory / f"{proposal_id}.json"
-    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    raise ProposeDeferred(reason, measured_size, target.relative_to(vault).as_posix())
+    atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    raise ProposeDeferred(reason, measured_size, target.relative_to(vault.resolve()).as_posix())
 
 
 def _retry_schema_reminder() -> str:
@@ -582,27 +581,11 @@ def _render_template(template: str, values: dict[str, str]) -> str:
 
 
 def _write_rejection(vault: Path, suffix: str, payload: dict[str, Any]) -> Path:
-    directory = vault / ".octopus-kb" / "rejections"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = require_control_dir(vault, "rejections", create=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
     target = directory / f"{timestamp}-{suffix}.json"
-    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.stem}.",
-        suffix=".tmp",
-        dir=directory,
-        text=True,
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    content = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_bytes(target, content)
     return target
 
 

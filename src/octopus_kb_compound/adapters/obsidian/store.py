@@ -5,6 +5,7 @@ import os
 import tempfile
 import unicodedata
 from pathlib import Path, PurePosixPath
+from typing import Callable
 
 import yaml
 
@@ -49,6 +50,7 @@ class ObsidianStore:
         self.root = Path(root)
         self.profile = profile or load_vault_profile(self.root)
         self._view = view
+        self._on_create_committed: Callable[[str, int, int], None] | None = None
 
     def list_pages(self) -> list[CanonicalPage]:
         return [
@@ -198,9 +200,11 @@ class ObsidianStore:
             destination.parent.mkdir(parents=True, exist_ok=True)
             if rel_path in created_paths:
                 if staged_dir is not None:
-                    _commit_create_from_staged(staged_dir / rel_path, destination)
+                    dev_ino = _commit_create_from_staged(staged_dir / rel_path, destination)
                 else:
-                    _commit_create_text(destination, content)
+                    dev_ino = _commit_create_text(destination, content)
+                if self._on_create_committed is not None:
+                    self._on_create_committed(rel_path, dev_ino[0], dev_ino[1])
             elif staged_dir is not None:
                 os.replace(staged_dir / rel_path, destination)
             else:
@@ -404,33 +408,52 @@ def _destination_exists(dest: Path) -> bool:
     return False
 
 
-def _exclusive_create_bytes(destination: Path, payload: bytes) -> None:
+def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(destination, flags, 0o666)
     try:
-        with os.fdopen(fd, "wb") as handle:
+        opened_stat = os.fstat(fd)
+        dev_ino = (opened_stat.st_dev, opened_stat.st_ino)
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "wb") as handle:
+        try:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
+        except Exception:
+            try:
+                current_stat = os.lstat(destination)
+            except OSError:
+                current_stat = None
+            if (
+                current_stat is not None
+                and current_stat.st_dev == dev_ino[0]
+                and current_stat.st_ino == dev_ino[1]
+            ):
+                destination.unlink(missing_ok=True)
+            raise
+    return dev_ino
 
 
-def _commit_create_from_staged(staged_file: Path, destination: Path) -> None:
+def _commit_create_from_staged(staged_file: Path, destination: Path) -> tuple[int, int]:
     try:
+        staged_stat = os.lstat(staged_file)
         os.link(staged_file, destination)
+        dev_ino = (staged_stat.st_dev, staged_stat.st_ino)
     except OSError as exc:
         if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
-            _exclusive_create_bytes(destination, staged_file.read_bytes())
+            dev_ino = _exclusive_create_bytes(destination, staged_file.read_bytes())
         else:
             raise
     staged_file.unlink(missing_ok=True)
+    return dev_ino
 
 
-def _commit_create_text(destination: Path, content: str) -> None:
+def _commit_create_text(destination: Path, content: str) -> tuple[int, int]:
     payload = content.encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{destination.stem}.",
@@ -444,14 +467,17 @@ def _commit_create_text(destination: Path, content: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         try:
+            tmp_stat = os.lstat(tmp_path)
             os.link(tmp_path, destination)
+            dev_ino = (tmp_stat.st_dev, tmp_stat.st_ino)
         except OSError as exc:
             if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
-                _exclusive_create_bytes(destination, payload)
+                dev_ino = _exclusive_create_bytes(destination, payload)
             else:
                 raise
     finally:
         tmp_path.unlink(missing_ok=True)
+    return dev_ino
 
 
 def _atomic_write_text(destination: Path, content: str) -> None:

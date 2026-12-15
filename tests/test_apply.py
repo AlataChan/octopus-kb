@@ -365,7 +365,9 @@ def test_recover_restores_modified_and_removes_created(tmp_path):
 
     (vault / "wiki" / "LOG.md").write_text("# Partial\n", encoding="utf-8")
     (vault / "wiki" / "concepts").mkdir(exist_ok=True)
-    (vault / "wiki" / "concepts" / "NewPage.md").write_text("junk", encoding="utf-8")
+    new_page = vault / "wiki" / "concepts" / "NewPage.md"
+    new_page.write_text("junk", encoding="utf-8")
+    new_stat = new_page.stat()
 
     entry = _pending_audit_entry(
         "p1",
@@ -382,6 +384,12 @@ def test_recover_restores_modified_and_removes_created(tmp_path):
             "before_sha256": None,
             "after_sha256": hashlib.sha256(b"junk").hexdigest(),
         },
+    }
+    entry["created_inodes"] = {
+        "wiki/concepts/NewPage.md": {
+            "st_dev": new_stat.st_dev,
+            "st_ino": new_stat.st_ino,
+        }
     }
     audit_dir = vault / ".octopus-kb" / "audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
