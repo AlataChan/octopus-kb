@@ -109,8 +109,10 @@ def test_recovery_edit_during_temp_sync(tmp_path):
         res = a.recover_proposal("p1", v)
 
     assert saved
-    assert res.status != "rolled_back"
+    assert res.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == "wiki/LOG.md" for c in res.conflicts)
     assert dest.read_bytes() == b"new user edit"
+    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
 
 
 def test_recovery_rename_during_read(tmp_path):
@@ -137,7 +139,8 @@ def test_recovery_rename_during_read(tmp_path):
         res = a.recover_proposal("p1", v)
 
     assert renamed
-    assert res.status != "rolled_back"
+    assert res.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == "wiki/New.md" for c in res.conflicts)
     assert dest.exists()
     assert dest.read_bytes() == b"new editor replacement"
 

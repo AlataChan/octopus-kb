@@ -159,22 +159,26 @@ def test_hard_link_clobber(tmp_path):
 
 
 def test_concurrent_recovery_edit(tmp_path):
+    from octopus_kb_compound import txn
+
     v, k, p = _start(tmp_path)
     _fail(v, p, (audit, "mark_applied"))
     target = v / "wiki" / "LOG.md"
-    orig = a._check_recovery_hashes
+    orig = txn._preflight_used_backups
 
-    def concurrent(*args):
-        result = orig(*args)
+    def concurrent(*args, **kwargs):
+        result = orig(*args, **kwargs)
         target.write_bytes(b"edited during recovery")
         return result
 
-    with patch.object(a, "_check_recovery_hashes", concurrent):
+    with patch.object(txn, "_preflight_used_backups", concurrent):
         res = a.recover_proposal("p1", v)
 
-    assert res.status == "recovery_refused"
+    assert res.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == "wiki/LOG.md" for c in res.conflicts)
     assert target.read_bytes() == b"edited during recovery"
-    assert json.loads(audit.find_entry(v, "p1").read_text(encoding="utf-8"))["status"] == "pending"
+    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert json.loads(audit.find_entry(v, "p1").read_text(encoding="utf-8"))["status"] == "rolled_back_with_conflicts"
 
 
 # --- B3: create ownership ---
@@ -196,7 +200,8 @@ def test_raced_create_equal(tmp_path):
 
     assert (v / rel).exists()
     rec = a.recover_proposal("p1", v)
-    assert rec.status == "recovery_refused"
+    assert rec.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == rel for c in rec.conflicts)
     assert (v / rel).exists()
 
 

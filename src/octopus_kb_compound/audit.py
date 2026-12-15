@@ -2,8 +2,8 @@
 
 Audit entries are attempt-numbered records (`<id>.a<N>.json`). Legacy
 `<timestamp>-<id>.json` records count as attempt 1. Recovery preserves an entry
-by rewriting `pending` to `rolled_back`, and a rolled-back proposal may be
-retried as attempt `N + 1`.
+by rewriting `pending` to `rolled_back` (or `rolled_back_with_conflicts`), and a
+cleanly rolled-back proposal may be retried as attempt `N + 1`.
 """
 
 from __future__ import annotations
@@ -23,9 +23,12 @@ from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeErr
 from octopus_kb_compound.resolver import fsync_dir, require_control_dir
 
 
-_NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.json$")
-_LEGACY_AUDIT_RE = re.compile(r"^(\d{14})-([A-Za-z0-9_-]{1,128})\.json$")
-_VALID_AUDIT_STATUSES = frozenset({"pending", "applied", "rolled_back"})
+_NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.[jJ][sS][oO][nN]$")
+_LEGACY_AUDIT_RE = re.compile(r"^(\d{14})-([A-Za-z0-9_-]{1,128})\.[jJ][sS][oO][nN]$")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_VALID_AUDIT_STATUSES = frozenset(
+    {"pending", "applied", "rolled_back", "rolled_back_with_conflicts"}
+)
 
 
 _HARDLINK_FALLBACK_ERRNOS = frozenset(
@@ -44,8 +47,44 @@ def is_legacy_filename(audit_path: Path | str) -> bool:
     return bool(_LEGACY_AUDIT_RE.fullmatch(Path(audit_path).name))
 
 
-def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, bool]:
-    """Validate audit filename and required structure; return ``(proposal_id, attempt, is_legacy)``."""
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def has_valid_file_hashes(
+    raw_hashes: object,
+    modified: list[str],
+    created: list[str],
+) -> bool:
+    """Return True iff ``raw_hashes`` accurately covers ``modified`` and ``created``."""
+    if not isinstance(raw_hashes, dict):
+        return False
+    expected_keys = set(modified) | set(created)
+    if set(raw_hashes.keys()) != expected_keys:
+        return False
+    for rel_path in modified:
+        info = raw_hashes.get(rel_path)
+        if not isinstance(info, dict):
+            return False
+        if not _is_sha256(info.get("before_sha256")) or not _is_sha256(info.get("after_sha256")):
+            return False
+    for rel_path in created:
+        info = raw_hashes.get(rel_path)
+        if not isinstance(info, dict):
+            return False
+        if info.get("before_sha256") is not None or not _is_sha256(info.get("after_sha256")):
+            return False
+    return True
+
+
+def _validate_path_list(value: object) -> list[str] | None:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return None
+    return value
+
+
+def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, bool, str]:
+    """Validate audit filename and required structure; return ``(proposal_id, attempt, is_legacy, status)``."""
     filename = path.name
     numbered = _NUMBERED_AUDIT_RE.fullmatch(filename)
     legacy = _LEGACY_AUDIT_RE.fullmatch(filename) if numbered is None else None
@@ -62,6 +101,11 @@ def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, 
     except ValidateInputError as exc:
         raise ValidateRuntimeError(f"audit_malformed:{filename}") from exc
 
+    created = _validate_path_list(data.get("created"))
+    modified = _validate_path_list(data.get("modified"))
+    if created is None or modified is None:
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
+
     if numbered is not None:
         filename_id = numbered.group(1)
         filename_attempt = int(numbered.group(2))
@@ -70,18 +114,21 @@ def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, 
         raw_attempt = data.get("attempt")
         if isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt != filename_attempt:
             raise ValidateRuntimeError(f"audit_malformed:{filename}")
-        return record_id, raw_attempt, False
+        if "file_hashes" not in data or not has_valid_file_hashes(data.get("file_hashes"), modified, created):
+            raise ValidateRuntimeError(f"audit_malformed:{filename}")
+        return record_id, raw_attempt, False, status
 
     assert legacy is not None
     filename_id = legacy.group(2)
     if record_id != filename_id:
         raise ValidateRuntimeError(f"audit_malformed:{filename}")
     raw_attempt = data.get("attempt")
-    if raw_attempt is None:
-        return record_id, 1, True
-    if isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt != 1:
+    if raw_attempt is not None:
+        if isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt != 1:
+            raise ValidateRuntimeError(f"audit_malformed:{filename}")
+    if "file_hashes" in data and not has_valid_file_hashes(data.get("file_hashes"), modified, created):
         raise ValidateRuntimeError(f"audit_malformed:{filename}")
-    return record_id, 1, True
+    return record_id, 1, True, status
 
 
 def entry_attempt(audit_path: Path | str) -> int:
@@ -92,50 +139,79 @@ def entry_attempt(audit_path: Path | str) -> int:
         raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
     if not isinstance(data, dict):
         raise ValidateRuntimeError(f"audit_unreadable:{path.name}")
-    _, attempt_num, _ = _validate_audit_record(path, data)
+    _, attempt_num, _, _ = _validate_audit_record(path, data)
     return attempt_num
 
 
 def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
-    """Return the latest audit entry (highest attempt) for `proposal_id`, if any.
+    """Return the active/latest audit entry for ``proposal_id``, failing closed on errors.
 
-    Unreadable or malformed JSON files in the audit directory fail closed with
-    ``audit_unreadable:<filename>`` or ``audit_malformed:<filename>``. Case-folded
-    spelling collisions refuse with ``proposal_id_casefold_collision``.
+    Uses ``os.scandir`` (never ``glob``) so directory enumeration ``OSError`` propagates.
+    Matches ``.json`` suffixes case-insensitively and refuses case-folded filename
+    collisions. If ANY attempt for ``proposal_id`` is ``pending``, that pending attempt is
+    returned regardless of newer records; inconsistent histories (two pending, two applied,
+    pending + applied, or records newer than applied) refuse with ``audit_history_conflict``.
     """
-
     proposal_id = safe_proposal_id(proposal_id)
     audit_dir = require_control_dir(Path(vault), "audit", create=False)
-    if not audit_dir.exists():
+    try:
+        with os.scandir(audit_dir) as it:
+            dir_entries = sorted(it, key=lambda item: item.name)
+    except FileNotFoundError:
         return None
+
     want_cf = proposal_id.casefold()
-    matches: dict[int, Path] = {}
-    for path in sorted(audit_dir.glob("*.json")):
+    seen_names_cf: dict[str, str] = {}
+    matches: dict[int, tuple[Path, str]] = {}
+
+    for entry in dir_entries:
+        name = entry.name
+        if not name.casefold().endswith(".json"):
+            continue
+        name_cf = name.casefold()
+        if name_cf in seen_names_cf:
+            raise ValidateInputError("proposal_id_casefold_collision")
+        seen_names_cf[name_cf] = name
+
+        path = Path(entry.path)
         try:
             st = os.lstat(path)
         except OSError as exc:
-            raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
+            raise ValidateRuntimeError(f"audit_unreadable:{name}") from exc
         if stat.S_ISLNK(st.st_mode):
-            raise ValidateInputError(f"control_dir_symlink:.octopus-kb/audit/{path.name}")
+            raise ValidateInputError(
+                f"control_tree_unsafe:.octopus-kb/audit/{name} "
+                f"(control_dir_symlink:.octopus-kb/audit/{name})"
+            )
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
+            raise ValidateRuntimeError(f"audit_unreadable:{name}") from exc
         if not isinstance(data, dict):
-            raise ValidateRuntimeError(f"audit_unreadable:{path.name}")
-        record_id, attempt_num, _ = _validate_audit_record(path, data)
+            raise ValidateRuntimeError(f"audit_unreadable:{name}")
+        record_id, attempt_num, _, status = _validate_audit_record(path, data)
         if record_id.casefold() == want_cf:
             if record_id != proposal_id:
                 raise ValidateInputError("proposal_id_casefold_collision")
             if attempt_num in matches:
-                raise ValueError(
-                    f"multiple audit entries found for proposal {proposal_id} attempt {attempt_num}"
-                )
-            matches[attempt_num] = path
+                raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+            matches[attempt_num] = (path, status)
+
     if not matches:
         return None
-    highest = max(matches)
-    return matches[highest]
+
+    pending_attempts = [att for att, (_, st) in matches.items() if st == "pending"]
+    applied_attempts = [att for att, (_, st) in matches.items() if st == "applied"]
+    if len(pending_attempts) > 1 or len(applied_attempts) > 1:
+        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+    if pending_attempts and applied_attempts:
+        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+    if applied_attempts and max(matches) > applied_attempts[0]:
+        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+
+    if pending_attempts:
+        return matches[pending_attempts[0]][0]
+    return matches[max(matches)][0]
 
 
 def write_pending(
@@ -149,7 +225,6 @@ def write_pending(
     attempt: int | None = None,
 ) -> Path:
     """Create a pending audit entry before the commit phase starts."""
-
     proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
     audit_dir = require_control_dir(root, "audit", create=True, sync_parent=True)
@@ -169,7 +244,7 @@ def write_pending(
     attempt_num = expected_attempt
 
     now = _now_utc()
-    entry = {
+    entry: dict[str, Any] = {
         "proposal_id": proposal_id,
         "attempt": attempt_num,
         "status": "pending",
@@ -211,24 +286,69 @@ def record_created_inode(audit_path: Path | str, rel_path: str, st_dev: int, st_
     _atomic_write_json(path, entry)
 
 
-def mark_applied(audit_path: Path | str, vault_sha_after: str) -> None:
+def mark_applied(
+    audit_path: Path | str,
+    vault_sha_after: str,
+    *,
+    cleanup_pending: bool = False,
+) -> None:
     entry = _read_entry(audit_path)
     entry["status"] = "applied"
     entry["outcome"] = "applied"
     entry["applied_at"] = _now_utc().isoformat().replace("+00:00", "Z")
     entry["vault_sha_after"] = vault_sha_after
+    if cleanup_pending:
+        entry["cleanup_pending"] = True
+        entry["transition_synced"] = False
+    else:
+        entry.pop("cleanup_pending", None)
+        entry.pop("transition_synced", None)
     _atomic_write_json(Path(audit_path), entry)
 
 
-def mark_rolled_back(audit_path: Path | str) -> None:
+def mark_rolled_back(
+    audit_path: Path | str,
+    *,
+    cleanup_pending: bool = False,
+) -> None:
     entry = _read_entry(audit_path)
     entry["status"] = "rolled_back"
+    if cleanup_pending:
+        entry["cleanup_pending"] = True
+        entry["transition_synced"] = False
+    else:
+        entry.pop("cleanup_pending", None)
+        entry.pop("transition_synced", None)
+    _atomic_write_json(Path(audit_path), entry)
+
+
+def mark_rolled_back_with_conflicts(
+    audit_path: Path | str,
+    conflicts: list[dict[str, str]],
+    *,
+    cleanup_pending: bool = False,
+) -> None:
+    entry = _read_entry(audit_path)
+    entry["status"] = "rolled_back_with_conflicts"
+    entry["conflicts"] = [dict(item) for item in conflicts]
+    if cleanup_pending:
+        entry["cleanup_pending"] = True
+        entry["transition_synced"] = False
+    else:
+        entry.pop("cleanup_pending", None)
+        entry.pop("transition_synced", None)
+    _atomic_write_json(Path(audit_path), entry)
+
+
+def mark_cleanup_done(audit_path: Path | str) -> None:
+    entry = _read_entry(audit_path)
+    entry.pop("cleanup_pending", None)
+    entry.pop("transition_synced", None)
     _atomic_write_json(Path(audit_path), entry)
 
 
 def vault_markdown_sha(vault: Path | str) -> str:
     """Return a stable SHA over non-hidden markdown files in the vault."""
-
     root = Path(vault)
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*.md")):
@@ -293,7 +413,12 @@ def _exclusive_write_json(
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=".tmp", dir=target.parent, text=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}.",
+        suffix=".tmp",
+        dir=target.parent,
+        text=True,
+    )
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

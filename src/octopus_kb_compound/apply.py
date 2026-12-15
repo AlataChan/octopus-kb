@@ -45,12 +45,12 @@ from octopus_kb_compound.resolver import (
 )
 from octopus_kb_compound.txn import (
     ApplyResult,
-    _check_recovery_hashes,
     _path_write_boundary_error,
     _read_json,
     _rel,
     _vault_apply_lock,
     execute_apply_txn,
+    reconcile_terminal_cleanup,
     recover_locked,
 )
 from octopus_kb_compound.validators.declarative import (
@@ -172,7 +172,12 @@ def _validate_proposal_unlocked(
             from_validate=True,
         )
 
-    existing_audit = audit.find_entry(root, proposal_id)
+    try:
+        existing_audit = audit.find_entry(root, proposal_id)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     if existing_audit is not None:
         entry = _read_json(existing_audit)
         status = entry.get("status")
@@ -242,16 +247,27 @@ def _apply_locked(
 ) -> ApplyResult:
     proposal_id = safe_proposal_id(proposal.get("id"))
 
-    existing_audit = audit.find_entry(root, proposal_id)
+    try:
+        existing_audit = audit.find_entry(root, proposal_id)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     attempt_num = 1
     if existing_audit is not None:
         entry = _read_json(existing_audit)
         status = entry.get("status")
         if status == "applied":
-            return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
+            return reconcile_terminal_cleanup(
+                root, existing_audit, entry, proposal_id, for_recover=False
+            )
         if status == "pending":
             raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
         if status == "rolled_back":
+            if entry.get("cleanup_pending"):
+                reconcile_terminal_cleanup(
+                    root, existing_audit, entry, proposal_id, for_recover=False
+                )
             attempt_num = audit.entry_attempt(existing_audit) + 1
         else:
             raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
@@ -417,7 +433,6 @@ def recover_proposal(
             root,
             proposal_id,
             force_legacy=force_legacy,
-            check_hashes=_check_recovery_hashes,
         )
 
 

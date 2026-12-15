@@ -272,10 +272,10 @@ def test_create_page_commit_uses_hardlink_closes_race_and_f1_protects_other_writ
     # Other writer's bytes survived untouched
     assert (vault / rel).read_bytes() == other_writer_bytes
 
-    # F1 hash-guarded recovery refuses to delete the other writer's file
+    # F1/M4 per-path recovery leaves the other writer's file untouched and reports conflict
     rec = recover_proposal("p-race", vault)
-    assert rec.status == "recovery_refused"
-    assert rec.message == f"recovery_refused:{rel}:changed_since_txn"
+    assert rec.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == rel for c in rec.conflicts)
     assert (vault / rel).read_bytes() == other_writer_bytes
 
 

@@ -351,22 +351,30 @@ def test_f1_hash_guarded_recovery_refuses_user_created_file_at_created_path(tmp_
     }
     audit_file = _write_json(vault / ".octopus-kb" / "audit" / f"20260418000000-{pid}.json", entry)
 
-    refused = recover_proposal(pid, vault)
-    assert refused.status == "recovery_refused"
-    assert refused.message == f"recovery_refused:{rel}:changed_since_txn"
+    res = recover_proposal(pid, vault)
+    assert res.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == rel for c in res.conflicts)
     assert target.read_bytes() == user_bytes
-    assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "pending"
+    assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "rolled_back_with_conflicts"
 
     # Control: if file actually matches recorded (st_dev, st_ino) and after_sha256, recovery deletes it and marks rolled_back
-    target.write_bytes(staged_bytes)
-    st = target.stat()
-    entry["created_inodes"] = {rel: {"st_dev": st.st_dev, "st_ino": st.st_ino}}
-    audit_file.write_text(json.dumps(entry), encoding="utf-8")
-    ok = recover_proposal(pid, vault)
+    vault2 = _seed_with_raw(tmp_path, "f1_created_ok")
+    txn2 = vault2 / ".octopus-kb" / "txn" / pid
+    (txn2 / "backup").mkdir(parents=True, exist_ok=True)
+    (txn2 / "new" / "wiki" / "concepts").mkdir(parents=True, exist_ok=True)
+    (txn2 / "new" / rel).write_bytes(staged_bytes)
+    target2 = vault2 / rel
+    target2.parent.mkdir(parents=True, exist_ok=True)
+    target2.write_bytes(staged_bytes)
+    st = target2.stat()
+    entry2 = dict(entry)
+    entry2["created_inodes"] = {rel: {"st_dev": st.st_dev, "st_ino": st.st_ino}}
+    audit_file2 = _write_json(vault2 / ".octopus-kb" / "audit" / f"20260418000000-{pid}.json", entry2)
+    ok = recover_proposal(pid, vault2)
     assert ok.status == "rolled_back"
-    assert not target.exists()
-    assert not txn.exists()
-    assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "rolled_back"
+    assert not target2.exists()
+    assert not txn2.exists()
+    assert json.loads(audit_file2.read_text(encoding="utf-8"))["status"] == "rolled_back"
 
 
 def test_f1_hash_guarded_recovery_refuses_user_edit_to_modified_file(tmp_path):
@@ -396,19 +404,28 @@ def test_f1_hash_guarded_recovery_refuses_user_edit_to_modified_file(tmp_path):
     }
     audit_file = _write_json(vault / ".octopus-kb" / "audit" / f"20260418000000-{pid}.json", entry)
 
-    refused = recover_proposal(pid, vault)
-    assert refused.status == "recovery_refused"
-    assert refused.message == f"recovery_refused:{rel}:changed_since_txn"
+    res = recover_proposal(pid, vault)
+    assert res.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == rel for c in res.conflicts)
     assert target.read_bytes() == user_edited_bytes
-    assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "pending"
+    assert (txn / "backup" / rel).read_bytes() == before_bytes
+    assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "rolled_back_with_conflicts"
 
     # Control: when target has after_bytes, recovery restores before_bytes
-    target.write_bytes(after_bytes)
-    ok = recover_proposal(pid, vault)
+    vault2 = _seed_with_raw(tmp_path, "f1_modified_ok")
+    txn2 = vault2 / ".octopus-kb" / "txn" / pid
+    (txn2 / "backup" / "wiki").mkdir(parents=True, exist_ok=True)
+    (txn2 / "backup" / rel).write_bytes(before_bytes)
+    (txn2 / "new" / "wiki").mkdir(parents=True, exist_ok=True)
+    (txn2 / "new" / rel).write_bytes(after_bytes)
+    target2 = vault2 / rel
+    target2.write_bytes(after_bytes)
+    audit_file2 = _write_json(vault2 / ".octopus-kb" / "audit" / f"20260418000000-{pid}.json", entry)
+    ok = recover_proposal(pid, vault2)
     assert ok.status == "rolled_back"
-    assert target.read_bytes() == before_bytes
-    assert not txn.exists()
-    assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "rolled_back"
+    assert target2.read_bytes() == before_bytes
+    assert not txn2.exists()
+    assert json.loads(audit_file2.read_text(encoding="utf-8"))["status"] == "rolled_back"
 
 
 def test_f7_torn_audit_json_blocks_apply_and_recovery(tmp_path):
@@ -450,17 +467,24 @@ def test_apply_writes_txn_path_and_file_hashes_used_by_recovery(tmp_path):
     assert entry["file_hashes"]["wiki/LOG.md"]["before_sha256"] == hashlib.sha256(log_before).hexdigest()
     assert entry["file_hashes"]["wiki/LOG.md"]["after_sha256"] == hashlib.sha256(after_bytes).hexdigest()
 
-    # Post-crash user edit is protected by recorded hashes
+    # Post-crash user edit is protected by recorded hashes and keeps backup
     user_edited = after_bytes + b"- manual note\n"
     (vault / "wiki" / "LOG.md").write_bytes(user_edited)
-    refused = recover_proposal("p-e2e-hashes", vault)
-    assert refused.status == "recovery_refused"
-    assert refused.message == "recovery_refused:wiki/LOG.md:changed_since_txn"
+    conflict_res = recover_proposal("p-e2e-hashes", vault)
+    assert conflict_res.status == "rolled_back_with_conflicts"
+    assert any(c["path"] == "wiki/LOG.md" for c in conflict_res.conflicts)
     assert (vault / "wiki" / "LOG.md").read_bytes() == user_edited
+    assert (vault / ".octopus-kb" / "txn" / "p-e2e-hashes" / "backup" / "wiki" / "LOG.md").read_bytes() == log_before
 
-    # Once restored to after-state, recovery cleanly rolls back
-    (vault / "wiki" / "LOG.md").write_bytes(after_bytes)
-    ok = recover_proposal("p-e2e-hashes", vault)
+    # Control: unedited crashed apply cleanly rolls back and removes txn
+    vault2 = _seed_with_raw(tmp_path, "txn_e2e_clean")
+    log_before2 = (vault2 / "wiki" / "LOG.md").read_bytes()
+    proposal2 = _proposal_with_real_raw(vault2, "p-e2e-clean")
+    p_path2 = _write_json(vault2 / "input.json", proposal2)
+    with patch.object(audit, "mark_applied", side_effect=OSError("injected crash")):
+        with pytest.raises(ValidateRuntimeError):
+            validate_proposal_file(p_path2, vault2, apply=True)
+    ok = recover_proposal("p-e2e-clean", vault2)
     assert ok.status == "rolled_back"
-    assert (vault / "wiki" / "LOG.md").read_bytes() == log_before
-    assert not (vault / ".octopus-kb" / "txn" / "p-e2e-hashes").exists()
+    assert (vault2 / "wiki" / "LOG.md").read_bytes() == log_before2
+    assert not (vault2 / ".octopus-kb" / "txn" / "p-e2e-clean").exists()

@@ -511,7 +511,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         _print_apply_result(result)
-        if result["status"] == "recovery_refused":
+        if result["status"] in ("recovery_refused", "rolled_back_with_conflicts"):
             return 1
         return 0
 
@@ -699,6 +699,10 @@ def _print_apply_result(result: dict) -> None:
         print(f"audit\t{result['audit_path']}")
     if "message" in result:
         print(f"message\t{result['message']}")
+    if result.get("cleanup_pending"):
+        print("cleanup_pending\ttrue")
+    for conflict in result.get("conflicts", []):
+        print(f"conflict\t{conflict['path']}\t{conflict['reason']}")
     for rule in result.get("rule_results", []):
         print(f"rule\t{rule['rule_id']}\t{rule['verdict']}\t{rule['reason']}")
 
