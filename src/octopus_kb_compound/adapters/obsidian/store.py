@@ -6,6 +6,8 @@ import tempfile
 import unicodedata
 from pathlib import Path, PurePosixPath
 
+import yaml
+
 from octopus_kb_compound.adapters.base import PreparedWrite, WriteReceipt
 from octopus_kb_compound.adapters.obsidian.codec import (
     canonical_page_to_markdown,
@@ -31,6 +33,10 @@ from octopus_kb_compound.resolver import (
     require_inside,
     vault_relative,
 )
+
+
+class FrontmatterNotRoundTrippableError(ValueError):
+    """Raised when add_alias cannot safely round-trip a page's frontmatter."""
 
 
 class ObsidianStore:
@@ -148,14 +154,7 @@ class ObsidianStore:
                 current = content_by_path.get(rel_path)
                 if current is None:
                     current = dest.read_text(encoding="utf-8")
-                frontmatter, body = parse_document(current)
-                aliases = frontmatter.get("aliases")
-                if not isinstance(aliases, list):
-                    aliases = []
-                if op.alias not in aliases:
-                    aliases.append(op.alias)
-                frontmatter["aliases"] = aliases
-                content_by_path[rel_path] = _render_page(frontmatter, body)
+                content_by_path[rel_path] = safe_add_alias_render(current, op.alias)
                 planned_keys.add(_normalize_target_key(rel_path))
                 continue
 
@@ -213,6 +212,132 @@ class ObsidianStore:
         )
 
 
+def _split_frontmatter_raw(text: str) -> tuple[str, str]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.startswith("---\n"):
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    pos = 4
+    while True:
+        nl = normalized.find("\n", pos)
+        if nl == -1:
+            if normalized[pos:] == "---":
+                return normalized[4:pos], ""
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+        if normalized[pos:nl] == "---":
+            return normalized[4:pos], normalized[nl + 1 :]
+        pos = nl + 1
+
+
+def _has_yaml_comments(fm_text: str) -> bool:
+    block_indent: int | None = None
+    for line in fm_text.splitlines():
+        if block_indent is not None:
+            if line == "" or (len(line) - len(line.lstrip(" ")) > block_indent):
+                continue
+            block_indent = None
+
+        stripped = line.lstrip(" ")
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            return True
+
+        in_single = False
+        in_double = False
+        escaped = False
+        for idx, ch in enumerate(line):
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                continue
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                continue
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
+                return True
+
+        if ":" in line:
+            _, rest = line.split(":", 1)
+            val = rest.strip()
+            if val and val[0] in ("|", ">"):
+                block_indent = len(line) - len(stripped)
+    return False
+
+
+def safe_add_alias_render(original: str, alias: str) -> str:
+    """Render an add_alias update and verify round-trip fidelity via PyYAML BaseLoader."""
+    if original.startswith("\ufeff"):
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    orig_fm_text, orig_body = _split_frontmatter_raw(original)
+    if _has_yaml_comments(orig_fm_text):
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    try:
+        orig_fm = yaml.load(orig_fm_text, Loader=yaml.BaseLoader)
+    except yaml.YAMLError as exc:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
+    if not isinstance(orig_fm, dict):
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    orig_aliases = orig_fm.get("aliases")
+    if orig_aliases is None:
+        old_aliases: list[str] = []
+    elif isinstance(orig_aliases, list) and all(isinstance(item, str) for item in orig_aliases):
+        old_aliases = list(orig_aliases)
+    else:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    expected_aliases = list(old_aliases) if alias in old_aliases else [*old_aliases, alias]
+
+    parsed_fm, _ = parse_document(original)
+    for key, orig_val in orig_fm.items():
+        if (
+            isinstance(orig_val, str)
+            and orig_val.endswith("\n")
+            and isinstance(parsed_fm.get(key), str)
+            and parsed_fm[key] + "\n" == orig_val
+        ):
+            parsed_fm[key] = orig_val
+
+    aliases = parsed_fm.get("aliases")
+    if not isinstance(aliases, list):
+        aliases = []
+    if alias not in aliases:
+        aliases.append(alias)
+    parsed_fm["aliases"] = aliases
+
+    candidate = f"---\n{_render_yaml_floor(parsed_fm)}---\n{orig_body}"
+
+    cand_fm_text, cand_body = _split_frontmatter_raw(candidate)
+    try:
+        cand_fm = yaml.load(cand_fm_text, Loader=yaml.BaseLoader)
+    except yaml.YAMLError as exc:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
+    if not isinstance(cand_fm, dict):
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    if cand_body != orig_body:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    if cand_fm.get("aliases") != expected_aliases:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    orig_other = {k: v for k, v in orig_fm.items() if k != "aliases"}
+    cand_other = {k: v for k, v in cand_fm.items() if k != "aliases"}
+    if cand_other != orig_other:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    return candidate
+
+
 def _render_page(frontmatter: dict, body: str) -> str:
     payload = _render_yaml_floor(frontmatter)
     if body and not body.endswith("\n"):
@@ -233,7 +358,14 @@ def _render_yaml_floor(frontmatter: dict) -> str:
                 for item in value:
                     lines.append(f"  - {_quote_scalar(item)}")
             continue
-        lines.append(f"{key}: {_quote_scalar(value)}")
+        text = str(value)
+        if "\n" in text:
+            body_text = text[:-1] if text.endswith("\n") else text
+            lines.append(f"{key}: |")
+            for subline in body_text.split("\n"):
+                lines.append(f"  {subline}" if subline else "")
+            continue
+        lines.append(f"{key}: {_quote_scalar(text)}")
     return "\n".join(lines) + "\n"
 
 

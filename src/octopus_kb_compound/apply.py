@@ -15,7 +15,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
 from octopus_kb_compound import audit
-from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.adapters.obsidian.store import (
+    FrontmatterNotRoundTrippableError,
+    ObsidianStore,
+    safe_add_alias_render,
+)
 from octopus_kb_compound.canonical import _canonical_pages_by_key
 from octopus_kb_compound.ckr.operations import operations_from_proposal
 from octopus_kb_compound.frontmatter import parse_document
@@ -219,6 +223,20 @@ def _validate_proposal_unlocked(
     if verdict.final == "defer":
         _write_decision(root, "inbox", proposal, rule_results, status="deferred")
         return ApplyResult(status="deferred", verdict=verdict.final, rule_results=rule_results)
+    if not _add_alias_ops_round_trippable(root, proposal):
+        _write_decision(
+            root,
+            "inbox",
+            proposal,
+            [],
+            status="deferred",
+            reason="frontmatter_not_round_trippable",
+        )
+        return ApplyResult(
+            status="deferred",
+            verdict="defer",
+            message="frontmatter_not_round_trippable",
+        )
     if not apply:
         return ApplyResult(status=verdict.final, verdict=verdict.final, rule_results=rule_results)
 
@@ -306,7 +324,23 @@ def _apply_locked(
     new_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        prepared = store.prepare_ops(ops)
+        try:
+            prepared = store.prepare_ops(ops)
+        except FrontmatterNotRoundTrippableError:
+            shutil.rmtree(txn_dir, ignore_errors=True)
+            _write_decision(
+                root,
+                "inbox",
+                proposal,
+                [],
+                status="deferred",
+                reason="frontmatter_not_round_trippable",
+            )
+            return ApplyResult(
+                status="deferred",
+                verdict="defer",
+                message="frontmatter_not_round_trippable",
+            )
         created = [ref.locator for ref in prepared.created]
         modified = [ref.locator for ref in prepared.modified]
         file_hashes: dict[str, dict[str, str | None]] = {}
@@ -459,6 +493,32 @@ def _recover_locked(
 
     audit.mark_rolled_back(audit_path)
     return ApplyResult(status="rolled_back", audit_path=_rel(audit_path, root))
+
+
+def _add_alias_ops_round_trippable(root: Path, proposal: dict[str, Any]) -> bool:
+    simulated: dict[str, str] = {}
+    for op in proposal.get("operations") or []:
+        if not isinstance(op, dict) or op.get("op") != "add_alias":
+            continue
+        target = op.get("target_page")
+        alias = op.get("alias")
+        if not isinstance(target, str) or not isinstance(alias, str):
+            continue
+        try:
+            dest = contained_destination(root, target)
+        except VaultRootError:
+            continue
+        if target in simulated:
+            current = simulated[target]
+        else:
+            if not dest.is_file():
+                continue
+            current = dest.read_text(encoding="utf-8")
+        try:
+            simulated[target] = safe_add_alias_render(current, alias)
+        except FrontmatterNotRoundTrippableError:
+            return False
+    return True
 
 
 def _build_vault_state(vault: Path) -> VaultState:
