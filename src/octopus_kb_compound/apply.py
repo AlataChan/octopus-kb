@@ -25,7 +25,12 @@ from octopus_kb_compound.proposals import (
     load_proposal,
     safe_proposal_id,
 )
-from octopus_kb_compound.resolver import require_inside, resolve_vault
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    contained_destination,
+    require_inside,
+    resolve_vault,
+)
 from octopus_kb_compound.validators.declarative import (
     VaultState,
     Verdict,
@@ -322,7 +327,13 @@ def _build_vault_state(vault: Path) -> VaultState:
     pages = ObsidianStore(vault).list_page_records()
     canonical_keys = set(_canonical_pages_by_key(pages))
     page_titles = {page.title for page in pages}
-    return VaultState(canonical_keys=canonical_keys, page_titles=page_titles)
+    existing_paths = frozenset(page.path for page in pages)
+    return VaultState(
+        canonical_keys=canonical_keys,
+        page_titles=page_titles,
+        vault_root=vault.resolve(),
+        existing_paths=existing_paths,
+    )
 
 
 def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool:
@@ -352,19 +363,12 @@ def _severe_lint_signature(findings: list[LintFinding]) -> set[tuple[str, str, s
 
 
 def _path_write_boundary_error(vault: Path, target: str) -> str | None:
-    if not isinstance(target, str) or not target or "\\" in target:
+    if not isinstance(target, str) or not target:
         return f"operation target is invalid: {target!r}"
-    pure = PurePosixPath(target)
-    if pure.is_absolute():
-        return f"operation target is absolute: {target}"
-    if ".." in pure.parts or "." in pure.parts:
-        return f"operation target escapes vault: {target}"
-    if any(part.startswith(".") for part in pure.parts):
-        return f"operation target uses hidden path: {target}"
-    root = vault.resolve()
-    resolved = (vault / target).resolve()
-    if not resolved.is_relative_to(root) or resolved == root:
-        return f"operation target is outside vault: {target}"
+    try:
+        contained_destination(vault, target)
+    except VaultRootError as exc:
+        return f"operation target rejected ({exc.reason}): {target}"
     return None
 
 

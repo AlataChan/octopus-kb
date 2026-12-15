@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import os
 import tempfile
-from pathlib import Path
+import unicodedata
+from pathlib import Path, PurePosixPath
 
 from octopus_kb_compound.adapters.base import PreparedWrite, WriteReceipt
 from octopus_kb_compound.adapters.obsidian.codec import (
@@ -21,7 +23,14 @@ from octopus_kb_compound.links import build_alias_index, normalize_page_name
 from octopus_kb_compound.models import PageRecord, VaultProfile
 from octopus_kb_compound.profile import load_vault_profile
 from octopus_kb_compound.active import UNLEDGERED, load_view
-from octopus_kb_compound.resolver import VaultRootError, contained_leaf, is_revision_tree, require_inside, vault_relative
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    contained_destination,
+    contained_leaf,
+    is_revision_tree,
+    require_inside,
+    vault_relative,
+)
 
 
 class ObsidianStore:
@@ -102,28 +111,43 @@ class ObsidianStore:
 
     def prepare_ops(self, ops: list[CanonicalOp]) -> PreparedWrite:
         content_by_path: dict[str, str] = {}
+        seen_create_keys: set[str] = set()
+        planned_keys: set[str] = set()
+        create_locators: set[str] = set()
         for op in ops:
             if isinstance(op, AppendLogOp):
                 rel_path = require_obsidian_storage_ref(op.target).locator
+                dest = contained_destination(self.root, rel_path)
                 current = content_by_path.get(rel_path)
                 if current is None:
-                    path = self.root / rel_path
-                    current = path.read_text(encoding="utf-8") if path.exists() else ""
+                    current = dest.read_text(encoding="utf-8") if dest.exists() else ""
                 if current and not current.endswith("\n"):
                     current += "\n"
                 content_by_path[rel_path] = current + op.entry + "\n"
+                planned_keys.add(_normalize_target_key(rel_path))
                 continue
 
             if isinstance(op, CreatePageOp):
                 storage = require_obsidian_storage_ref(op.page.storage)
-                content_by_path[storage.locator] = canonical_page_to_markdown(op.page)
+                rel_path = storage.locator
+                dest = contained_destination(self.root, rel_path)
+                key = _normalize_target_key(rel_path)
+                if key in seen_create_keys or key in planned_keys:
+                    raise FileExistsError(f"duplicate create_page target: {rel_path}")
+                if _destination_exists(dest):
+                    raise FileExistsError(f"create_page target already exists: {rel_path}")
+                seen_create_keys.add(key)
+                planned_keys.add(key)
+                create_locators.add(rel_path)
+                content_by_path[rel_path] = canonical_page_to_markdown(op.page)
                 continue
 
             if isinstance(op, AddAliasOp):
                 rel_path = require_obsidian_storage_ref(op.target).locator
+                dest = contained_destination(self.root, rel_path)
                 current = content_by_path.get(rel_path)
                 if current is None:
-                    current = (self.root / rel_path).read_text(encoding="utf-8")
+                    current = dest.read_text(encoding="utf-8")
                 frontmatter, body = parse_document(current)
                 aliases = frontmatter.get("aliases")
                 if not isinstance(aliases, list):
@@ -132,6 +156,7 @@ class ObsidianStore:
                     aliases.append(op.alias)
                 frontmatter["aliases"] = aliases
                 content_by_path[rel_path] = _render_page(frontmatter, body)
+                planned_keys.add(_normalize_target_key(rel_path))
                 continue
 
             raise ValueError(f"unsupported canonical operation: {op!r}")
@@ -140,7 +165,10 @@ class ObsidianStore:
         modified: list[StorageRef] = []
         for rel_path in sorted(content_by_path):
             ref = storage_ref_from_path(rel_path)
-            if (self.root / rel_path).exists():
+            dest = contained_destination(self.root, rel_path)
+            if rel_path in create_locators:
+                created.append(ref)
+            elif dest.exists():
                 modified.append(ref)
             else:
                 created.append(ref)
@@ -158,10 +186,24 @@ class ObsidianStore:
         staged_dir: Path | None = None,
     ) -> WriteReceipt:
         prepared = prepared or self.prepare_ops(ops)
+        resolved_destinations = {
+            rel_path: contained_destination(self.root, rel_path)
+            for rel_path in prepared.content_by_path
+        }
+        created_paths = {ref.locator for ref in prepared.created}
+        for op in ops:
+            if isinstance(op, CreatePageOp):
+                created_paths.add(require_obsidian_storage_ref(op.page.storage).locator)
+
         for rel_path, content in prepared.content_by_path.items():
-            destination = self.root / rel_path
+            destination = resolved_destinations[rel_path]
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if staged_dir is not None:
+            if rel_path in created_paths:
+                if staged_dir is not None:
+                    _commit_create_from_staged(staged_dir / rel_path, destination)
+                else:
+                    _commit_create_text(destination, content)
+            elif staged_dir is not None:
                 os.replace(staged_dir / rel_path, destination)
             else:
                 _atomic_write_text(destination, content)
@@ -199,6 +241,86 @@ def _quote_scalar(value) -> str:
     text = str(value)
     escaped = text.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+_HARDLINK_FALLBACK_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EPERM,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        errno.EXDEV,
+    )
+)
+
+
+def _normalize_target_key(rel_path: str) -> str:
+    return unicodedata.normalize("NFC", PurePosixPath(rel_path).as_posix()).casefold()
+
+
+def _destination_exists(dest: Path) -> bool:
+    if dest.is_symlink() or dest.exists():
+        return True
+    parent = dest.parent
+    if parent.is_dir() and not parent.is_symlink():
+        want = unicodedata.normalize("NFC", dest.name).casefold()
+        try:
+            for child in parent.iterdir():
+                if unicodedata.normalize("NFC", child.name).casefold() == want:
+                    return True
+        except OSError:
+            return False
+    return False
+
+
+def _exclusive_create_bytes(destination: Path, payload: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(destination, flags, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def _commit_create_from_staged(staged_file: Path, destination: Path) -> None:
+    try:
+        os.link(staged_file, destination)
+    except OSError as exc:
+        if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
+            _exclusive_create_bytes(destination, staged_file.read_bytes())
+        else:
+            raise
+    staged_file.unlink(missing_ok=True)
+
+
+def _commit_create_text(destination: Path, content: str) -> None:
+    payload = content.encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{destination.stem}.",
+        suffix=".tmp",
+        dir=destination.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp_path, destination)
+        except OSError as exc:
+            if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
+                _exclusive_create_bytes(destination, payload)
+            else:
+                raise
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _atomic_write_text(destination: Path, content: str) -> None:

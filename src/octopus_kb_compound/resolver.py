@@ -16,7 +16,7 @@ import json
 import os
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 MANAGED_DIR = ".octopus-kb"
@@ -160,6 +160,86 @@ def contained_leaf(root: str | Path, candidate: str | Path) -> Path:
     if not _contained(target, boundary):
         raise VaultRootError("outside_root")
     return target
+
+
+def contained_destination(root: str | Path, rel: str | Path) -> Path:
+    """Validate and resolve a write destination inside ``root / 'wiki'``.
+
+    Resolves the deepest existing parent strictly, requires that parent to stay
+    inside ``root`` and ``wiki/`` (when under ``wiki/``), and rejects any symlink
+    component along the path or at the leaf itself.
+    """
+    boundary = Path(root).resolve()
+    rel_str = rel.as_posix() if isinstance(rel, Path) else str(rel)
+    if not rel_str or "\x00" in rel_str or "\\" in rel_str:
+        raise VaultRootError("outside_root")
+    pure = PurePosixPath(rel_str)
+    if pure.is_absolute():
+        raise VaultRootError("outside_root")
+    parts = pure.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise VaultRootError("outside_root")
+    if any(part.startswith(".") for part in parts):
+        raise VaultRootError("outside_root")
+
+    # Walk every component to reject symlinks before any mkdir or write.
+    cur = boundary
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if cur.is_symlink():
+            try:
+                target_real = cur.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise VaultRootError("outside_root") from exc
+            if not _contained(target_real, boundary):
+                raise VaultRootError("outside_root")
+            wiki_dir = boundary / "wiki"
+            if not _contained(target_real, wiki_dir):
+                raise VaultRootError("outside_wiki")
+            raise VaultRootError("symlink_in_path")
+        if idx < len(parts) - 1 and cur.exists() and not cur.is_dir():
+            raise VaultRootError("outside_root")
+
+    if len(parts) < 2 or parts[0] != "wiki":
+        raise VaultRootError("outside_wiki")
+
+    # Find deepest existing parent strictly, then join remaining non-existent parts.
+    candidate = boundary.joinpath(*parts)
+    trailing: list[str] = [parts[-1]]
+    parent = candidate.parent
+    while not parent.exists():
+        trailing.append(parent.name)
+        if parent == boundary or parent.parent == parent:
+            raise VaultRootError("outside_root")
+        parent = parent.parent
+
+    try:
+        real_parent = parent.resolve(strict=True)
+    except OSError as exc:
+        raise VaultRootError("outside_root") from exc
+    if not _contained(real_parent, boundary):
+        raise VaultRootError("outside_root")
+
+    wiki_path = boundary / "wiki"
+    if wiki_path.is_symlink():
+        raise VaultRootError("outside_root")
+    if wiki_path.exists():
+        if not wiki_path.is_dir():
+            raise VaultRootError("outside_wiki")
+        wiki_real = wiki_path.resolve(strict=True)
+        if not _contained(wiki_real, boundary):
+            raise VaultRootError("outside_root")
+        if not _contained(real_parent, wiki_real):
+            raise VaultRootError("outside_wiki")
+    else:
+        wiki_real = wiki_path
+
+    resolved = real_parent.joinpath(*reversed(trailing))
+    if not _contained(resolved, boundary) or resolved == boundary:
+        raise VaultRootError("outside_root")
+    if not _contained(resolved, wiki_real) or resolved == wiki_real:
+        raise VaultRootError("outside_wiki")
+    return resolved
 
 
 def _contained(path: Path, root: Path) -> bool:

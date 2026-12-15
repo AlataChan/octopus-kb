@@ -70,9 +70,17 @@ rules:
     reason_template: "operation target path escapes vault"
 
   - id: safety.forbidden_area
-    description: Reject operation targets in control or environment directories.
+    description: Reject operation targets outside the writable wiki/ area or in control directories.
     applies_to: [create_page, add_alias, append_log]
     check:
       op_target_in_forbidden_area: true
     verdict: reject
-    reason_template: "operation target is in a forbidden area (.git/, .octopus-kb/, .venv/)"
+    reason_template: "operation target is outside writable wiki/ area or in a forbidden area"
+
+  - id: safety.create_target_exists
+    description: Reject create_page operations targeting an existing or duplicated path.
+    applies_to: [create_page]
+    check:
+      op_target_exists: true
+    verdict: reject
+    reason_template: "create_page target already exists or is duplicated"

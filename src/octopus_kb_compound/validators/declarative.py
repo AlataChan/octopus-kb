@@ -7,6 +7,7 @@ unsupported operation such as `delete_page` cannot bypass the validator chain.
 from __future__ import annotations
 
 import json
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -16,6 +17,7 @@ import yaml
 
 from octopus_kb_compound.links import normalize_page_name
 from octopus_kb_compound.proposals import validate_proposal_dict
+from octopus_kb_compound.resolver import VaultRootError, contained_destination
 from octopus_kb_compound.schema import validate_frontmatter
 
 
@@ -28,6 +30,7 @@ SUPPORTED_PRIMITIVES = {
     "new_frontmatter_schema_invalid",
     "op_target_outside_vault",
     "op_target_in_forbidden_area",
+    "op_target_exists",
 }
 VERDICT_RANK = {"pass": 0, "downgrade": 1, "defer": 2, "reject": 3}
 FORBIDDEN_ROOTS = {".octopus-kb", ".git", ".venv"}
@@ -41,6 +44,8 @@ class RuleSchemaError(ValueError):
 class VaultState:
     canonical_keys: set[str]
     page_titles: set[str]
+    vault_root: Path | None = None
+    existing_paths: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -151,9 +156,11 @@ def _primitive_fires(
             if op.get("op") == "create_page"
         )
     if name == "op_target_outside_vault":
-        return bool(value) and any(_target_outside_vault(path) for path in _op_targets(proposal))
+        return bool(value) and any(_target_outside_vault(path, vault) for path in _op_targets(proposal))
     if name == "op_target_in_forbidden_area":
-        return bool(value) and any(_target_in_forbidden_area(path) for path in _op_targets(proposal))
+        return bool(value) and any(_target_in_forbidden_area(path, vault) for path in _op_targets(proposal))
+    if name == "op_target_exists":
+        return bool(value) and _op_target_exists(proposal, vault)
     raise RuleSchemaError(f"unsupported check primitive: {name}")
 
 
@@ -173,18 +180,81 @@ def _vault_has_canonical_key_for_new_page(proposal: dict[str, Any], vault: Vault
     return False
 
 
-def _target_outside_vault(path: str) -> bool:
-    if not path:
+def _normalize_target_key(path: str) -> str:
+    return unicodedata.normalize("NFC", PurePosixPath(path).as_posix()).casefold()
+
+
+def _op_target_exists(proposal: dict[str, Any], vault: VaultState) -> bool:
+    existing_keys = {_normalize_target_key(p) for p in vault.existing_paths}
+    seen_creates: set[str] = set()
+    for op in _ops(proposal):
+        if op.get("op") != "create_page":
+            continue
+        target = op.get("path")
+        if not isinstance(target, str) or not target:
+            continue
+        key = _normalize_target_key(target)
+        if key in seen_creates or key in existing_keys:
+            return True
+        seen_creates.add(key)
+        if vault.vault_root is not None:
+            if _disk_target_exists(vault.vault_root, target):
+                return True
+    return False
+
+
+def _disk_target_exists(vault_root: Path, target: str) -> bool:
+    if "\\" in target:
+        return False
+    pure = PurePosixPath(target)
+    if pure.is_absolute() or ".." in pure.parts or "." in pure.parts:
+        return False
+    candidate = vault_root.joinpath(*pure.parts)
+    if candidate.is_symlink() or candidate.exists():
+        return True
+    parent = candidate.parent
+    if parent.is_dir() and not parent.is_symlink():
+        want = unicodedata.normalize("NFC", candidate.name).casefold()
+        try:
+            for child in parent.iterdir():
+                if unicodedata.normalize("NFC", child.name).casefold() == want:
+                    return True
+        except OSError:
+            return False
+    return False
+
+
+def _target_outside_vault(path: str, vault: VaultState | None = None) -> bool:
+    if not path or "\\" in path or "\x00" in path:
         return True
     pure = PurePosixPath(path)
-    return pure.is_absolute() or ".." in pure.parts or any(part.startswith(".") for part in pure.parts)
+    if pure.is_absolute() or ".." in pure.parts or "." in pure.parts or any(part.startswith(".") for part in pure.parts):
+        return True
+    if vault is not None and vault.vault_root is not None:
+        try:
+            contained_destination(vault.vault_root, path)
+        except VaultRootError as exc:
+            if exc.reason in ("outside_root", "symlink_in_path"):
+                return True
+    return False
 
 
-def _target_in_forbidden_area(path: str) -> bool:
+def _target_in_forbidden_area(path: str, vault: VaultState | None = None) -> bool:
     if not path:
         return False
-    parts = PurePosixPath(path).parts
-    return any(part in FORBIDDEN_ROOTS for part in parts)
+    pure = PurePosixPath(path)
+    parts = pure.parts
+    if any(part in FORBIDDEN_ROOTS for part in parts):
+        return True
+    if len(parts) < 2 or parts[0] != "wiki":
+        return True
+    if vault is not None and vault.vault_root is not None:
+        try:
+            contained_destination(vault.vault_root, path)
+        except VaultRootError as exc:
+            if exc.reason == "outside_wiki":
+                return True
+    return False
 
 
 def _op_targets(proposal: dict[str, Any]) -> list[str]:
