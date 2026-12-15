@@ -88,6 +88,7 @@ def evaluate_chain(
     rules: list[Rule],
     *,
     human_override: bool = False,
+    allowed_override_ids: set[str] | None = None,
 ) -> Verdict:
     results: list[RuleResult] = []
     overridden: list[str] = []
@@ -99,7 +100,12 @@ def evaluate_chain(
         if not all(_primitive_fires(name, value, proposal, vault) for name, value in rule.check.items()):
             continue
 
-        if human_override and rule.human_overridable and rule.verdict in {"downgrade", "defer"}:
+        if (
+            human_override
+            and rule.human_overridable
+            and rule.verdict in {"downgrade", "defer"}
+            and (allowed_override_ids is None or rule.id in allowed_override_ids)
+        ):
             overridden.append(rule.id)
             continue
 

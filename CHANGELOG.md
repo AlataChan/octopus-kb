@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## [0.6.1] - Unreleased
 
 ### Changed
 
 - Rename the public project and distribution name to `octopus-kb` while keeping the Python import namespace unchanged.
 - Ship `validators/builtins.yaml`, `_prompts/propose.md`, and `_schemas/{llm,rules,eval}/*.json` as package data loaded via `importlib.resources`.
 - Change the `[ingest]` optional dependency to `markitdown[docx,pdf]>=0.1.5` so DOCX and PDF conversion work on clean wheel installs. PPTX is unsupported (converting a `.pptx` fails with a missing-dependency error).
+
+### Known limitations
+
+- **Threat model boundary (directory swaps):** `v0.6.1` defends against crashes at any point, cooperating `octopus-kb` processes, pre-planted symlinks or hard links in cloned/synced vaults (including inside `.octopus-kb/`), concurrent user edits in an editor, and case-insensitive filesystems (APFS). A hostile local process racing directory swaps between our path check and our filesystem syscall (e.g. swapping a checked subdirectory under `wiki/` for a symlink to `raw/` immediately before `os.replace`, tracked as xfail `test_wiki_swap`) is out of scope; `openat`/dirfd directory pinning is not implemented.
 
 ## [0.6.0] - 2026-04-18
 

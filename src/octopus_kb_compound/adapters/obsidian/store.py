@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
+import stat
 import tempfile
 import unicodedata
 from pathlib import Path, PurePosixPath
@@ -51,6 +53,7 @@ class ObsidianStore:
         self.profile = profile or load_vault_profile(self.root)
         self._view = view
         self._on_create_committed: Callable[[str, int, int], None] | None = None
+        self._expected_before_hashes: dict[str, str | None] | None = None
 
     def list_pages(self) -> list[CanonicalPage]:
         return [
@@ -197,6 +200,21 @@ class ObsidianStore:
 
         for rel_path, content in prepared.content_by_path.items():
             destination = resolved_destinations[rel_path]
+            if self._expected_before_hashes is not None and rel_path in self._expected_before_hashes:
+                expected_sha = self._expected_before_hashes[rel_path]
+                if rel_path in created_paths or expected_sha is None:
+                    if _destination_exists(destination):
+                        raise FileExistsError(f"stale_pre_image:{rel_path}")
+                else:
+                    try:
+                        dest_st = os.lstat(destination)
+                    except OSError as exc:
+                        raise RuntimeError(f"stale_pre_image:{rel_path}") from exc
+                    if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+                        raise RuntimeError(f"stale_pre_image:{rel_path}")
+                    actual_sha = hashlib.sha256(destination.read_bytes()).hexdigest()
+                    if actual_sha != expected_sha:
+                        raise RuntimeError(f"stale_pre_image:{rel_path}")
             destination.parent.mkdir(parents=True, exist_ok=True)
             if rel_path in created_paths:
                 if staged_dir is not None:

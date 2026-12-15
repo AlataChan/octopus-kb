@@ -229,11 +229,28 @@ def test_multi_source_requires_every_source_and_legacy_stays_unledgered(world, m
     extra = vault / ".octopus-kb" / "part-propose" / f"{part['part_digest']}.md"
     extra.parent.mkdir(parents=True, exist_ok=True)
     extra.write_bytes(part["body"].encode("utf-8"))
-    proposal["operations"][0]["source_span"] = {
-        "path": extra.relative_to(vault).as_posix(),
-        "start_line": 1,
-        "end_line": 1,
-    }
+    proposal["operations"] = [
+        {
+            "op": "create_page",
+            "path": "wiki/concepts/MultiSource.md",
+            "frontmatter": {
+                "title": "Multi Source",
+                "type": "concept",
+                "lang": "en",
+                "role": "concept",
+                "layer": "wiki",
+                "summary": "Multi-source concept.",
+            },
+            "body": "# Multi Source\n",
+            "rationale": "r",
+            "confidence": 1.0,
+            "source_span": {
+                "path": extra.relative_to(vault).as_posix(),
+                "start_line": 1,
+                "end_line": 1,
+            },
+        }
+    ]
     assert apply_proposal(vault, proposal, approval=built["approval"], now=NOW).message == "lineage_missing"
     write_lineage(vault, proposal)
     applied = apply_proposal(vault, proposal, approval=built["approval"], now=NOW)

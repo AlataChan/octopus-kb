@@ -10,12 +10,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from octopus_kb_compound import audit
 from octopus_kb_compound.apply import (
     ApplyResult,
     ValidateInputError,
     _apply_locked,
     _build_vault_state,
     _builtins_rules_path,
+    _rel,
     _rule_results_to_dicts,
     _vault_apply_lock,
 )
@@ -116,6 +118,19 @@ def accept_inbox(
         raw_record, inbox_path = _read_inbox_record(root, proposal_id)
         if _is_deferred_request(raw_record, inbox_path.stem):
             raise ValidateInputError(f"deferred_request cannot be applied: {proposal_id}")
+
+        existing_audit = audit.find_entry(root, proposal_id)
+        if existing_audit is not None:
+            entry = _read_json(existing_audit)
+            status = entry.get("status")
+            if status == "pending":
+                raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
+            if status == "applied":
+                inbox_path.unlink(missing_ok=True)
+                return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
+            if status != "rolled_back":
+                raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
+
         proposal = _strip_annotations(raw_record)
         verdict = _evaluate(root, proposal, human_override=True)
         if verdict.final != "pass":
@@ -141,6 +156,7 @@ def accept_inbox(
             override={"overridden_rules": verdict.overridden_rules},
             approval=approval,
             now=now,
+            human_override=True,
         )
         if result.status in ("applied", "already_applied"):
             inbox_path.unlink(missing_ok=True)

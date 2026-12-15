@@ -252,6 +252,16 @@ def _validate_proposal_unlocked(
     approval: dict[str, Any] | None,
     now: datetime | None,
 ) -> ApplyResult:
+    if apply:
+        return _apply_locked(
+            root,
+            proposal,
+            override=override,
+            approval=approval,
+            now=now,
+            from_validate=True,
+        )
+
     existing_audit = audit.find_entry(root, proposal_id)
     if existing_audit is not None:
         entry = _read_json(existing_audit)
@@ -284,10 +294,7 @@ def _validate_proposal_unlocked(
             verdict="defer",
             message="frontmatter_not_round_trippable",
         )
-    if not apply:
-        return ApplyResult(status=verdict.final, verdict=verdict.final, rule_results=rule_results)
-
-    return _apply_locked(root, proposal, verdict=verdict, override=override, approval=approval, now=now)
+    return ApplyResult(status=verdict.final, verdict=verdict.final, rule_results=rule_results)
 
 
 def apply_proposal(
@@ -320,6 +327,8 @@ def _apply_locked(
     override: dict[str, list[str]] | None = None,
     approval: dict[str, Any] | None = None,
     now: datetime | None = None,
+    human_override: bool = False,
+    from_validate: bool = False,
 ) -> ApplyResult:
     proposal_id = safe_proposal_id(proposal.get("id"))
 
@@ -336,6 +345,76 @@ def _apply_locked(
             attempt_num = audit.entry_attempt(existing_audit) + 1
         else:
             raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
+
+    allow_override = human_override
+    allowed_override_ids: set[str] | None = None
+    if (
+        not allow_override
+        and verdict is not None
+        and isinstance(override, dict)
+        and isinstance(override.get("overridden_rules"), list)
+        and override["overridden_rules"]
+        and verdict.overridden_rules
+    ):
+        requested = {r for r in override["overridden_rules"] if isinstance(r, str)}
+        if requested and requested.issubset(set(verdict.overridden_rules)):
+            allow_override = True
+            allowed_override_ids = requested
+
+    rules = load_rules(_builtins_rules_path())
+    evaluated = evaluate_chain(
+        proposal,
+        _build_vault_state(root),
+        rules,
+        human_override=allow_override,
+        allowed_override_ids=allowed_override_ids,
+    )
+    rule_results = _rule_results_to_dicts(evaluated)
+    if evaluated.final == "reject":
+        if not from_validate:
+            rejecting_ids = {r.rule_id for r in evaluated.rule_results if r.verdict == "reject"}
+            if rejecting_ids & {"safety.path_escape", "safety.forbidden_area"}:
+                boundary_error = _write_boundary_error(root, proposal)
+                if boundary_error is not None:
+                    _write_decision(
+                        root,
+                        "rejections",
+                        proposal,
+                        rule_results,
+                        status="rejected_write_boundary",
+                        reason=boundary_error,
+                    )
+                    return ApplyResult(
+                        status="rejected_write_boundary",
+                        verdict=evaluated.final,
+                        rule_results=rule_results,
+                        message=boundary_error,
+                    )
+        _write_decision(root, "rejections", proposal, rule_results, status="rejected")
+        return ApplyResult(status="rejected", verdict=evaluated.final, rule_results=rule_results)
+    if evaluated.final == "defer":
+        _write_decision(root, "inbox", proposal, rule_results, status="deferred")
+        return ApplyResult(status="deferred", verdict=evaluated.final, rule_results=rule_results)
+    if not _add_alias_ops_round_trippable(root, proposal):
+        _write_decision(
+            root,
+            "inbox",
+            proposal,
+            [],
+            status="deferred",
+            reason="frontmatter_not_round_trippable",
+        )
+        return ApplyResult(
+            status="deferred",
+            verdict="defer",
+            message="frontmatter_not_round_trippable",
+        )
+    verdict = evaluated
+    effective_override = (
+        {"overridden_rules": evaluated.overridden_rules}
+        if allow_override
+        else None
+    )
 
     lineage_dir = require_control_dir(root, "lineage", create=False)
     check_casefold_dir_collision(lineage_dir, proposal_id, suffix=".json")
@@ -450,11 +529,14 @@ def _apply_locked(
             proposal_id,
             ledger,
             proposal.get("source", {}),
-            override=override,
+            override=effective_override,
             authority=decision.authority,
             attempt=attempt_num,
         )
 
+        store._expected_before_hashes = {
+            rel: info["before_sha256"] for rel, info in file_hashes.items()
+        }
         store._on_create_committed = lambda rel, dev, ino: audit.record_created_inode(
             audit_path, rel, dev, ino
         )
