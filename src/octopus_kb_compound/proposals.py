@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from importlib.resources import files
 from pathlib import Path
@@ -86,10 +87,20 @@ def save_proposal(proposal: dict[str, Any], vault_root: Path | str) -> Path:
 
     proposal_id = safe_proposal_id(proposal.get("id"))
 
+    from octopus_kb_compound.resolver import fsync_dir, require_control_dir
+
     root = Path(vault_root)
-    proposal_dir = root / ".octopus-kb" / "proposals"
-    proposal_dir.mkdir(parents=True, exist_ok=True)
+    proposal_dir = require_control_dir(root, "proposals", create=True, sync_parent=True)
     target = proposal_dir / f"{proposal_id}.json"
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+        raise ValidateInputError(
+            f"control_tree_unsafe:.octopus-kb/proposals/{proposal_id}.json "
+            f"(control_dir_symlink:.octopus-kb/proposals/{proposal_id}.json)"
+        )
     payload = proposal_bytes(proposal)
     if _identical_or_collision(target, payload, proposal_id):
         return target
@@ -106,11 +117,13 @@ def save_proposal(proposal: dict[str, Any], vault_root: Path | str) -> Path:
             handle.flush()
             os.fsync(handle.fileno())
         if _identical_or_collision(target, payload, proposal_id):
+            tmp_path.unlink(missing_ok=True)
             return target
         os.replace(tmp_path, target)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    fsync_dir(proposal_dir)
 
     return target
 

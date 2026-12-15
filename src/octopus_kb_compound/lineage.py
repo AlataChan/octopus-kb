@@ -25,6 +25,7 @@ from octopus_kb_compound.approvals import (
 from octopus_kb_compound.envelope import revision_page_text
 from octopus_kb_compound.jsoncanon import canonical_bytes
 from octopus_kb_compound.proposals import safe_proposal_id
+from octopus_kb_compound.resolver import append_safe_inplace_line
 
 
 MANAGED = ("part-propose", "revisions")
@@ -347,9 +348,6 @@ def record_apply(
     attempt: int | None = None,
 ) -> None:
     proposal_id = safe_proposal_id(proposal_id)
-    directory = root / ".octopus-kb"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "apply-log.jsonl"
     record: dict[str, object] = {
         "proposal_id": proposal_id,
         "authority": authority,
@@ -358,8 +356,7 @@ def record_apply(
     if attempt is not None:
         record["attempt"] = attempt
     line = json.dumps(record, sort_keys=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
+    append_safe_inplace_line(root, "apply-log.jsonl", line + "\n")
 
 
 def _from_revision_page(root: Path, relpath: str) -> dict | None:

@@ -26,6 +26,19 @@ from octopus_kb_compound.proposals import ValidateInputError
 
 MANAGED_DIR = ".octopus-kb"
 _REVISION_TREES = {"activations", "revisions", "staging"}
+_CONTROL_WRITE_NAMESPACES = (
+    "txn",
+    "audit",
+    "inbox",
+    "rejections",
+    "deferred",
+    "locks",
+    "lineage",
+    "proposals",
+    "interpretations",
+    "part-propose",
+)
+_CONTROL_INPLACE_NAMESPACES = frozenset({"locks", "lineage"})
 
 
 class VaultRootError(Exception):
@@ -285,6 +298,10 @@ def fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _control_symlink_error(rel: str) -> ValidateInputError:
+    return ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
+
+
 def require_control_dir(
     root: str | Path,
     *parts: str,
@@ -295,8 +312,9 @@ def require_control_dir(
 
     Uses ``os.lstat`` on every component from ``.octopus-kb`` down, verifying none
     is a symlink and each resolves strictly inside ``root``. Raises
-    ``ValidateInputError("control_dir_symlink:<rel>")`` on violation without mutating
-    anything. When ``create=True``, creates missing components safely one by one.
+    ``ValidateInputError("control_tree_unsafe:<rel> (control_dir_symlink:<rel>)")``
+    on violation without mutating anything. When ``create=True``, creates missing
+    components safely one by one.
     """
     vault_real = Path(root).resolve()
     chain = (MANAGED_DIR, *parts)
@@ -305,7 +323,7 @@ def require_control_dir(
 
     for part in chain:
         if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
-            raise ValidateInputError(f"control_dir_symlink:{'/'.join([*rel_parts, part])}")
+            raise _control_symlink_error("/".join([*rel_parts, part]))
         cur = cur / part
         rel_parts.append(part)
         rel_str = "/".join(rel_parts)
@@ -324,17 +342,138 @@ def require_control_dir(
             st = os.lstat(cur)
 
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise ValidateInputError(f"control_dir_symlink:{rel_str}")
+            raise _control_symlink_error(rel_str)
         try:
             resolved_cur = cur.resolve(strict=True)
         except OSError as exc:
-            raise ValidateInputError(f"control_dir_symlink:{rel_str}") from exc
+            raise _control_symlink_error(rel_str) from exc
         if not resolved_cur.is_relative_to(vault_real) or resolved_cur == vault_real:
-            raise ValidateInputError(f"control_dir_symlink:{rel_str}")
+            raise _control_symlink_error(rel_str)
         if created_here and sync_parent:
             fsync_dir(cur.parent)
 
     return cur
+
+
+def require_safe_inplace_leaf(root: str | Path, *parts: str) -> Path:
+    """Validate an in-place/append leaf inside ``.octopus-kb`` via ``os.lstat``.
+
+    Refuses symlinks, non-regular files, and hard links (``st_nlink > 1``).
+    """
+    if not parts:
+        raise ValidateInputError(f"control_tree_unsafe:{MANAGED_DIR}")
+    parent = require_control_dir(root, *parts[:-1], create=False)
+    leaf_name = parts[-1]
+    rel = "/".join((MANAGED_DIR, *parts))
+    if not leaf_name or leaf_name in (".", "..") or "/" in leaf_name or "\\" in leaf_name or "\x00" in leaf_name:
+        raise ValidateInputError(f"control_tree_unsafe:{rel}")
+    leaf = parent / leaf_name
+    try:
+        st = os.lstat(leaf)
+    except FileNotFoundError:
+        return leaf
+    if stat.S_ISLNK(st.st_mode):
+        raise _control_symlink_error(rel)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValidateInputError(f"control_tree_unsafe:{rel}")
+    if st.st_nlink > 1:
+        raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
+    return leaf
+
+
+def append_safe_inplace_line(root: str | Path, leaf_name: str, text: str) -> Path:
+    """Safely append one line to a control leaf under ``.octopus-kb/``, refusing links."""
+    directory = require_control_dir(root, create=True, sync_parent=True)
+    target = require_safe_inplace_leaf(root, leaf_name)
+    rel = f"{MANAGED_DIR}/{leaf_name}"
+    existed = target.exists()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(target, flags, 0o666)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _control_symlink_error(rel) from exc
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{rel}")
+        if fst.st_nlink > 1:
+            raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
+        payload = text.encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not existed:
+        fsync_dir(directory)
+    return target
+
+
+def check_control_tree(root: str | Path) -> None:
+    """Verify integrity of every writable ``.octopus-kb`` namespace using ``lstat``.
+
+    Walks txn, audit, inbox, rejections, deferred, locks, lineage, proposals,
+    interpretations, part-propose, and the leaf ``apply-log.jsonl`` without
+    following links. Leaves ``revisions/``, ``staging/``, and ``activations/``
+    untouched because they hold frozen envelope evidence.
+    """
+    vault_real = Path(root).resolve()
+    meta = vault_real / MANAGED_DIR
+    try:
+        meta_st = os.lstat(meta)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(meta_st.st_mode) or not stat.S_ISDIR(meta_st.st_mode):
+        raise _control_symlink_error(MANAGED_DIR)
+    try:
+        meta_real = meta.resolve(strict=True)
+    except OSError as exc:
+        raise _control_symlink_error(MANAGED_DIR) from exc
+    if not meta_real.is_relative_to(vault_real) or meta_real == vault_real:
+        raise _control_symlink_error(MANAGED_DIR)
+
+    require_safe_inplace_leaf(vault_real, "apply-log.jsonl")
+
+    for ns in _CONTROL_WRITE_NAMESPACES:
+        ns_path = meta / ns
+        rel_ns = f"{MANAGED_DIR}/{ns}"
+        try:
+            ns_st = os.lstat(ns_path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(ns_st.st_mode) or not stat.S_ISDIR(ns_st.st_mode):
+            raise _control_symlink_error(rel_ns)
+        stack = [ns_path]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_path = Path(entry.path)
+                    try:
+                        rel = entry_path.relative_to(vault_real).as_posix()
+                    except ValueError:
+                        rel = entry_path.as_posix()
+                    est = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(est.st_mode):
+                        raise _control_symlink_error(rel)
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(entry_path)
+                    elif stat.S_ISREG(est.st_mode):
+                        if ns in _CONTROL_INPLACE_NAMESPACES or (
+                            ns == "interpretations" and entry.name == ".lock"
+                        ):
+                            if est.st_nlink > 1:
+                                raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
+                    else:
+                        raise ValidateInputError(f"control_tree_unsafe:{rel}")
 
 
 def check_casefold_dir_collision(

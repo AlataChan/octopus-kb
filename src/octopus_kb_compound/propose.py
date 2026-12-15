@@ -28,6 +28,7 @@ from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import (
     VaultRootError,
     atomic_write_bytes,
+    check_control_tree,
     deployment_tenant,
     fsync_dir,
     is_revision_tree,
@@ -112,6 +113,10 @@ def propose_from_raw(
     root = resolve_vault(vault)
     source = require_inside(root, raw_file)
     _validate_inputs(source, root)
+    try:
+        check_control_tree(root)
+    except ValidateInputError as exc:
+        raise ProposeInputError(str(exc)) from exc
 
     canonical = managed_source(root, source)
     relative = canonical if canonical is not None else vault_relative(root, source)
@@ -257,6 +262,10 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
     any raw file is written and before a model is called.
     """
     root = resolve_vault(vault)
+    try:
+        check_control_tree(root)
+    except ValidateInputError as exc:
+        raise ProposeInputError(str(exc)) from exc
     if not isinstance(part, dict):
         raise ProposeInputError("part_digest_mismatch")
     claimed = part.get("part_digest")
@@ -552,6 +561,7 @@ def _defer(
         payload["diagnostic"] = diagnostic
     target = directory / f"{proposal_id}.json"
     atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    fsync_dir(directory)
     raise ProposeDeferred(reason, measured_size, target.relative_to(vault.resolve()).as_posix())
 
 
@@ -597,6 +607,7 @@ def _write_rejection(vault: Path, suffix: str, payload: dict[str, Any]) -> Path:
     target = directory / f"{timestamp}-{suffix}.json"
     content = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     atomic_write_bytes(target, content)
+    fsync_dir(directory)
     return target
 
 

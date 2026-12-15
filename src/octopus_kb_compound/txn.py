@@ -27,6 +27,7 @@ from octopus_kb_compound.resolver import (
     VaultRootError,
     atomic_write_bytes,
     check_casefold_dir_collision,
+    check_control_tree,
     contained_destination,
     fsync_dir,
     require_control_dir,
@@ -71,7 +72,9 @@ def _held_vault_locks() -> set[str]:
 @contextmanager
 def _vault_apply_lock(root: Path) -> Iterator[None]:
     """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points."""
-    lock_dir = require_control_dir(root, "locks", create=True)
+    vault_root = Path(root).resolve()
+    check_control_tree(vault_root)
+    lock_dir = require_control_dir(vault_root, "locks", create=True)
     lock_path = lock_dir / "apply.lock"
     lock_key = lock_path.resolve().as_posix()
     held = _held_vault_locks()
@@ -81,19 +84,36 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         st = os.lstat(lock_path)
     except FileNotFoundError:
         st = None
-    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
-        raise ValidateInputError("control_dir_symlink:.octopus-kb/locks/apply.lock")
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidateInputError(
+                "control_tree_unsafe:.octopus-kb/locks/apply.lock "
+                "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+        if st.st_nlink > 1:
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
         fd = os.open(lock_path, flags, 0o666)
     except OSError as exc:
-        raise ValidateInputError("control_dir_symlink:.octopus-kb/locks/apply.lock") from exc
+        raise ValidateInputError(
+            "control_tree_unsafe:.octopus-kb/locks/apply.lock "
+            "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+        ) from exc
     try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+        if fst.st_nlink > 1:
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
         fcntl.flock(fd, fcntl.LOCK_EX)
         held.add(lock_key)
         try:
+            check_control_tree(vault_root)
             yield
         finally:
             held.discard(lock_key)
@@ -115,7 +135,9 @@ def _assert_no_symlinks_under(root: Path, directory: Path) -> None:
                         rel = entry_path.relative_to(vault_real).as_posix()
                     except ValueError:
                         rel = entry_path.as_posix()
-                    raise ValidateInputError(f"control_dir_symlink:{rel}")
+                    raise ValidateInputError(
+                        f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})"
+                    )
                 if entry.is_dir(follow_symlinks=False):
                     stack.append(entry_path)
 
@@ -128,17 +150,14 @@ def _safe_rmtree_control_dir(root: Path, *parts: str) -> None:
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         rel = "/".join((".octopus-kb", *parts))
-        raise ValidateInputError(f"control_dir_symlink:{rel}")
+        raise ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
     _assert_no_symlinks_under(root, target)
     shutil.rmtree(target)
 
 
 def _write_bytes_fsync(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
+    atomic_write_bytes(path, data)
 
 
 def _fsync_tree_dirs(root_dir: Path) -> None:
@@ -505,8 +524,13 @@ def _resolve_recovery_txn_dir(root: Path, proposal_id: str, raw_staging: object)
     base = require_control_dir(root, kind, create=False)
     check_casefold_dir_collision(base, proposal_id)
     txn_dir = require_control_dir(root, kind, proposal_id, create=False)
-    require_control_dir(root, kind, proposal_id, "backup", create=False)
-    require_control_dir(root, kind, proposal_id, "new", create=False)
+    backup_dir = require_control_dir(root, kind, proposal_id, "backup", create=False)
+    new_dir = require_control_dir(root, kind, proposal_id, "new", create=False)
+    if is_legacy:
+        if backup_dir.is_dir():
+            _assert_no_symlinks_under(root, backup_dir)
+        if new_dir.is_dir():
+            _assert_no_symlinks_under(root, new_dir)
 
     base_resolved = base.resolve()
     txn_resolved = txn_dir.resolve()
