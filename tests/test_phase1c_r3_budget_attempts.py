@@ -72,7 +72,7 @@ def _ok(proposal_id: str, usage: dict | None) -> dict:
 
 
 def _inbox(vault) -> dict:
-    files = list((vault / ".octopus-kb" / "inbox").glob("*.json"))
+    files = list((vault / ".octopus-kb" / "deferred").glob("*.json"))
     assert len(files) == 1
     return json.loads(files[0].read_text(encoding="utf-8"))
 

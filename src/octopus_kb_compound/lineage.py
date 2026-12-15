@@ -338,15 +338,26 @@ def file_sha256(root: Path, relpath: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def record_apply(root: Path, proposal_id: str, authority: dict, outcome: str) -> None:
+def record_apply(
+    root: Path,
+    proposal_id: str,
+    authority: dict,
+    outcome: str,
+    *,
+    attempt: int | None = None,
+) -> None:
     proposal_id = safe_proposal_id(proposal_id)
     directory = root / ".octopus-kb"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "apply-log.jsonl"
-    line = json.dumps(
-        {"proposal_id": proposal_id, "authority": authority, "outcome": outcome},
-        sort_keys=True,
-    )
+    record: dict[str, object] = {
+        "proposal_id": proposal_id,
+        "authority": authority,
+        "outcome": outcome,
+    }
+    if attempt is not None:
+        record["attempt"] = attempt
+    line = json.dumps(record, sort_keys=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(line + "\n")
 

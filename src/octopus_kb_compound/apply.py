@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterator
 
 from octopus_kb_compound import audit
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
@@ -74,6 +77,52 @@ class ApplyResult:
         return data
 
 
+@contextmanager
+def _vault_apply_lock(root: Path) -> Iterator[None]:
+    """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points."""
+    lock_dir = root / ".octopus-kb" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "apply.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _write_bytes_fsync(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _fsync_tree_dirs(root_dir: Path) -> None:
+    if not root_dir.is_dir():
+        return
+    dirs = [root_dir, *(p for p in root_dir.rglob("*") if p.is_dir() and not p.is_symlink())]
+    for directory in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+        _fsync_dir(directory)
+
+
 def validate_proposal_file(
     proposal_path: Path | str,
     vault: Path | str,
@@ -120,6 +169,38 @@ def validate_proposal_file(
         )
         raise
 
+    if apply:
+        with _vault_apply_lock(root):
+            return _validate_proposal_unlocked(
+                root,
+                proposal,
+                proposal_id,
+                apply=True,
+                override=override,
+                approval=approval,
+                now=now,
+            )
+    return _validate_proposal_unlocked(
+        root,
+        proposal,
+        proposal_id,
+        apply=False,
+        override=override,
+        approval=approval,
+        now=now,
+    )
+
+
+def _validate_proposal_unlocked(
+    root: Path,
+    proposal: dict[str, Any],
+    proposal_id: str,
+    *,
+    apply: bool,
+    override: dict[str, list[str]] | None,
+    approval: dict[str, Any] | None,
+    now: datetime | None,
+) -> ApplyResult:
     existing_audit = audit.find_entry(root, proposal_id)
     if existing_audit is not None:
         entry = _read_json(existing_audit)
@@ -128,8 +209,6 @@ def validate_proposal_file(
             return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
         if status == "pending":
             raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
-        if status == "rolled_back":
-            raise ValidateInputError(f"proposal {proposal_id} was previously rolled back")
 
     rules = load_rules(_builtins_rules_path())
     verdict = evaluate_chain(proposal, _build_vault_state(root), rules)
@@ -143,7 +222,7 @@ def validate_proposal_file(
     if not apply:
         return ApplyResult(status=verdict.final, verdict=verdict.final, rule_results=rule_results)
 
-    return apply_proposal(root, proposal, verdict=verdict, override=override, approval=approval, now=now)
+    return _apply_locked(root, proposal, verdict=verdict, override=override, approval=approval, now=now)
 
 
 def apply_proposal(
@@ -155,12 +234,48 @@ def apply_proposal(
     approval: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> ApplyResult:
+    safe_proposal_id(proposal.get("id"))
     root = Path(vault)
+    with _vault_apply_lock(root):
+        return _apply_locked(
+            root,
+            proposal,
+            verdict=verdict,
+            override=override,
+            approval=approval,
+            now=now,
+        )
+
+
+def _apply_locked(
+    root: Path,
+    proposal: dict[str, Any],
+    *,
+    verdict: Verdict | None = None,
+    override: dict[str, list[str]] | None = None,
+    approval: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> ApplyResult:
     proposal_id = safe_proposal_id(proposal.get("id"))
+
+    existing_audit = audit.find_entry(root, proposal_id)
+    attempt_num = 1
+    if existing_audit is not None:
+        entry = _read_json(existing_audit)
+        status = entry.get("status")
+        if status == "applied":
+            return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
+        if status == "pending":
+            raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
+        if status == "rolled_back":
+            attempt_num = audit.entry_attempt(existing_audit) + 1
+        else:
+            raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
+
     canonicalize_sources(root, proposal)
     decision = assess_lineage(root, proposal, approval=approval, now=now)
     if not decision.allowed:
-        record_apply(root, proposal_id, decision.authority, decision.reason)
+        record_apply(root, proposal_id, decision.authority, decision.reason, attempt=attempt_num)
         _write_decision(
             root,
             "rejections",
@@ -203,8 +318,7 @@ def apply_proposal(
                 before_bytes = target.read_bytes()
                 before_sha: str | None = hashlib.sha256(before_bytes).hexdigest()
                 backup_target = backup_dir / rel_path
-                backup_target.parent.mkdir(parents=True, exist_ok=True)
-                backup_target.write_bytes(before_bytes)
+                _write_bytes_fsync(backup_target, before_bytes)
             else:
                 before_sha = None
             file_hashes[rel_path] = {
@@ -212,13 +326,16 @@ def apply_proposal(
                 "after_sha256": after_sha,
             }
             staged_target = new_dir / rel_path
-            staged_target.parent.mkdir(parents=True, exist_ok=True)
-            staged_target.write_bytes(staged_bytes)
+            _write_bytes_fsync(staged_target, staged_bytes)
 
         if _introduces_severe_lint(root, prepared.content_by_path):
             shutil.rmtree(txn_dir, ignore_errors=True)
             _write_decision(root, "rejections", proposal, [], status="rejected_post_lint", reason="post-apply lint failed")
             return ApplyResult(status="rejected_post_lint", verdict=verdict.final if verdict else None)
+
+        # Durability order (F4): fsync backup/staged dirs and txn/ + audit/ before any target changes.
+        _fsync_tree_dirs(txn_dir)
+        _fsync_dir(txn_root)
 
         ledger = {
             "created": sorted(created),
@@ -233,12 +350,23 @@ def apply_proposal(
             proposal.get("source", {}),
             override=override,
             authority=decision.authority,
+            attempt=attempt_num,
         )
 
         store.apply_ops(ops, prepared=prepared, staged_dir=new_dir)
 
+        target_dirs: set[Path] = set()
+        root_resolved = root.resolve()
+        for rel_path in prepared.content_by_path:
+            parent = (root / rel_path).resolve().parent
+            while parent != root_resolved and parent.is_relative_to(root_resolved):
+                target_dirs.add(parent)
+                parent = parent.parent
+        for directory in sorted(target_dirs, key=lambda p: len(p.parts), reverse=True):
+            _fsync_dir(directory)
+
         audit.mark_applied(audit_path, audit.vault_markdown_sha(root))
-        record_apply(root, proposal_id, decision.authority, "applied")
+        record_apply(root, proposal_id, decision.authority, "applied", attempt=attempt_num)
         shutil.rmtree(txn_dir, ignore_errors=True)
         return ApplyResult(
             status="applied",
@@ -261,6 +389,16 @@ def recover_proposal(
     root = resolve_vault(vault)
     if not root.exists() or not root.is_dir():
         raise ValidateInputError(f"Vault is not a directory: {root}")
+    with _vault_apply_lock(root):
+        return _recover_locked(root, proposal_id, force_legacy=force_legacy)
+
+
+def _recover_locked(
+    root: Path,
+    proposal_id: str,
+    *,
+    force_legacy: bool = False,
+) -> ApplyResult:
     audit_path = audit.find_entry(root, proposal_id)
     if audit_path is None:
         return ApplyResult(status="nothing_to_recover")

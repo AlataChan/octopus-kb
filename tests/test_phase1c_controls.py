@@ -185,7 +185,7 @@ def test_large_legacy_raw_is_deferred(tmp_path, monkeypatch):
     assert caught.value.reason == "oversized_prompt"
     assert caught.value.measured_size > 1000
     assert calls == []
-    stored = json.loads(next((vault / ".octopus-kb" / "inbox").glob("*.json")).read_text(encoding="utf-8"))
+    stored = json.loads(next((vault / ".octopus-kb" / "deferred").glob("*.json")).read_text(encoding="utf-8"))
     assert stored["reason"] == "oversized_prompt"
     assert stored["measured_size"] == caught.value.measured_size
 

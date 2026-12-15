@@ -516,11 +516,12 @@ def _defer(
     source_path: str,
     diagnostic: str | None = None,
 ) -> None:
-    directory = vault / ".octopus-kb" / "inbox"
+    directory = vault / ".octopus-kb" / "deferred"
     directory.mkdir(parents=True, exist_ok=True)
     proposal_id = "deferred-" + uuid.uuid4().hex[:16]
     payload = {
         "id": proposal_id,
+        "kind": "deferred_request",
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reason": reason,
         "measured_size": measured_size,

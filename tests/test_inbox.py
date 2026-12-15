@@ -107,7 +107,7 @@ def test_inbox_accept_applies_when_only_overridable_defers_block(tmp_path):
 
     assert rc == 0
     assert "2026-04-18: medium" in (vault / "wiki" / "LOG.md").read_text(encoding="utf-8")
-    audit = list((vault / ".octopus-kb" / "audit").glob("*pd1.json"))
+    audit = list((vault / ".octopus-kb" / "audit").glob("pd1.a*.json"))
     assert audit, "audit entry must be written after override-apply"
     entry = json.loads(audit[0].read_text(encoding="utf-8"))
     assert "confidence.tier_gate_defer" in entry["override"]["overridden_rules"]
