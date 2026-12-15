@@ -153,3 +153,86 @@ def test_inbox_reject_moves_to_rejections_with_reason(tmp_path):
     assert entry["reason"] == "out of scope"
     assert entry["source"] == "human_rejected"
     assert not (vault / ".octopus-kb" / "inbox" / "pd1.json").exists()
+
+
+def _defer_via_validate(vault: Path) -> Path:
+    """Use the real writer; hand-seeding a bare proposal missed this regression."""
+    from octopus_kb_compound.apply import validate_proposal_file
+
+    proposal = _medium_conf_proposal()
+    directory = vault / ".octopus-kb" / "proposals"
+    directory.mkdir(parents=True)
+    path = directory / f"{proposal['id']}.json"
+    path.write_text(json.dumps(proposal), encoding="utf-8")
+    assert validate_proposal_file(path, vault).status == "deferred"
+    return vault / ".octopus-kb" / "inbox" / f"{proposal['id']}.json"
+
+
+def test_validate_generated_inbox_can_be_reviewed_without_mutation(tmp_path, capsys):
+    from octopus_kb_compound.cli import main
+
+    vault = _seed(tmp_path)
+    inbox_path = _defer_via_validate(vault)
+    before = inbox_path.read_bytes()
+    assert main(["inbox", "--vault", str(vault), "--list", "--json"]) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing["deferred"][0]["reason"] == "an operation has confidence in [0.4, 0.7)"
+
+    assert main(["inbox", "--vault", str(vault), "--review", "pd1", "--json"]) == 0
+    review = json.loads(capsys.readouterr().out)
+    assert review["current_verdict"] == "defer"
+    assert {r["rule_id"] for r in review["rule_results"]} == {"confidence.tier_gate_defer"}
+    assert inbox_path.read_bytes() == before
+
+
+def test_validate_generated_inbox_accept_applies_and_preserves_override_audit(tmp_path, capsys):
+    from octopus_kb_compound.cli import main
+
+    vault = _seed(tmp_path)
+    inbox_path = _defer_via_validate(vault)
+    proposal_path = vault / ".octopus-kb" / "proposals" / "pd1.json"
+    original_proposal = proposal_path.read_bytes()
+
+    assert main(["inbox", "--vault", str(vault), "--review", "pd1", "--accept", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "applied"
+    assert (vault / "wiki" / "LOG.md").read_text().count("2026-04-18: medium") == 1
+    audit = json.loads((vault / result["audit_path"]).read_text())
+    assert audit["status"] == "applied"
+    assert audit["override"]["overridden_rules"] == ["confidence.tier_gate_defer"]
+    assert not inbox_path.exists()
+    assert proposal_path.read_bytes() == original_proposal
+
+
+def test_validate_generated_inbox_accept_rechecks_hard_path_rule(tmp_path, capsys):
+    from octopus_kb_compound.cli import main
+
+    vault = _seed(tmp_path)
+    inbox_path = _defer_via_validate(vault)
+    record = json.loads(inbox_path.read_text())
+    record["operations"][0]["path"] = "../escape.md"
+    inbox_path.write_text(json.dumps(record), encoding="utf-8")
+
+    assert main(["inbox", "--vault", str(vault), "--review", "pd1", "--accept", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "rejected"
+    assert "safety.path_escape" in {r["rule_id"] for r in result["rule_results"]}
+    assert "schema.proposal_invalid" not in {r["rule_id"] for r in result["rule_results"]}
+    assert not (tmp_path / "escape.md").exists()
+    assert "medium" not in (vault / "wiki" / "LOG.md").read_text()
+
+
+def test_validate_generated_inbox_does_not_hide_unknown_proposal_fields(tmp_path, capsys):
+    from octopus_kb_compound.cli import main
+
+    vault = _seed(tmp_path)
+    inbox_path = _defer_via_validate(vault)
+    record = json.loads(inbox_path.read_text())
+    record["unexpected_proposal_field"] = "must remain invalid"
+    inbox_path.write_text(json.dumps(record), encoding="utf-8")
+
+    assert main(["inbox", "--vault", str(vault), "--review", "pd1", "--accept", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "rejected"
+    assert "schema.proposal_invalid" in {r["rule_id"] for r in result["rule_results"]}
+    assert "medium" not in (vault / "wiki" / "LOG.md").read_text()

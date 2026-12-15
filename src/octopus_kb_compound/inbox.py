@@ -106,7 +106,14 @@ def _load_inbox_proposal(vault: Path | str, proposal_id: str) -> tuple[Path, dic
     path = _inbox_dir(root) / f"{proposal_id}.json"
     if not path.exists() or not path.is_file():
         raise ValidateInputError(f"Inbox proposal does not exist: {proposal_id}")
-    return root, _read_json(path), path
+    proposal = _read_json(path)
+    # _write_decision stores review metadata alongside the original proposal.
+    # Keep that metadata on disk for list/review, but validate and apply only
+    # the proposal. Strip only the writer's known annotations: arbitrary extra
+    # fields and invalid operations must still fail the strict proposal schema.
+    for key in ("decision_status", "rule_results", "rule_id", "reason", "authority", "outcome"):
+        proposal.pop(key, None)
+    return root, proposal, path
 
 
 def _write_rejection(
