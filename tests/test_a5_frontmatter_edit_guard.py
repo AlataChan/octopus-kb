@@ -6,12 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 
-import pytest
 import yaml
 
-from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.apply import apply_proposal, validate_proposal_file
-from octopus_kb_compound.ckr.operations import operations_from_proposal
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.page_types import make_concept_meta
 from tests.test_apply import _append_log_proposal, _seed

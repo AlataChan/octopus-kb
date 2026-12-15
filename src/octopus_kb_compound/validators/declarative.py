@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import unicodedata
 from dataclasses import dataclass, field
+from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -74,8 +75,8 @@ class Verdict:
     overridden_rules: list[str] = field(default_factory=list)
 
 
-def load_rules(builtin_path: Path, user_rules_path: Path | None = None) -> list[Rule]:
-    rules = _load_rule_file(Path(builtin_path))
+def load_rules(builtin_path: Any, user_rules_path: Path | None = None) -> list[Rule]:
+    rules = _load_rule_file(builtin_path)
     if user_rules_path is not None:
         rules.extend(_load_rule_file(Path(user_rules_path)))
     return rules
@@ -296,9 +297,10 @@ def _render_reason(template: str, context: dict[str, Any]) -> str:
         return template
 
 
-def _load_rule_file(path: Path) -> list[Rule]:
+def _load_rule_file(path: Any) -> list[Rule]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8") if hasattr(path, "read_text") else Path(path).read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
     except OSError as exc:
         raise RuleSchemaError(f"cannot read rule file {path}: {exc}") from exc
     if data is None:
@@ -319,9 +321,9 @@ def _load_rule_file(path: Path) -> list[Rule]:
     ]
 
 
-def _validate_rule_file(data: Any, path: Path) -> None:
-    schema_path = Path(__file__).resolve().parents[3] / "schemas" / "rules" / "v1.json"
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+def _validate_rule_file(data: Any, path: Any) -> None:
+    schema_resource = files("octopus_kb_compound").joinpath("_schemas", "rules", "v1.json")
+    schema = json.loads(schema_resource.read_text(encoding="utf-8"))
     validator = jsonschema.Draft202012Validator(schema)
     errors = sorted(validator.iter_errors(data), key=lambda error: list(error.absolute_path))
     if errors:

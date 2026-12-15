@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -72,5 +73,5 @@ def _validate_task_suite(data: Any) -> None:
         raise EvalError(f"{prefix}{first.message}")
 
 
-def _schema_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "schemas" / "eval" / "tasks-v1.json"
+def _schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "eval", "tasks-v1.json")

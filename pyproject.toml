@@ -22,7 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-ingest = ["markitdown>=0.1"]
+ingest = ["markitdown[docx,pdf]>=0.1.5"]
 
 [project.scripts]
 octopus-kb = "octopus_kb_compound.cli:main"
@@ -32,4 +32,10 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-octopus_kb_compound = ["_schemas/*.json"]
+octopus_kb_compound = [
+  "_prompts/*",
+  "_schemas/*.json",
+  "_schemas/*/*.json",
+  "validators/*.yaml",
+]
+"octopus_kb_compound.validators" = ["*.yaml"]

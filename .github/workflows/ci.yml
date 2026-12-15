@@ -7,16 +7,153 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Install test dependencies
-        run: python -m pip install -e '.[dev]'
-      - name: Run tests
-        run: python -m pytest -q
-      - name: Smoke check CLI
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
         run: |
-          PYTHONPATH=src python -m octopus_kb_compound.cli --help
-          PYTHONPATH=src python -m octopus_kb_compound.cli lint examples/minimal-vault
+          python -m pip install --upgrade pip wheel
+          python -m pip install -e '.[dev]'
+          python -m pip install -e mcp
+          python -m pip install ruff
+      - name: Lint (pyflakes / F)
+        run: ruff check --select F
+      - name: Run core tests
+        run: python -m pytest -q
+      - name: Run MCP tests
+        run: python -m pytest mcp/tests -q
+      - name: Build wheel and run outside-checkout smoke checks
+        run: |
+          SMOKE="$(mktemp -d)"
+          python -m pip wheel --no-deps --no-build-isolation -w "$SMOKE/dist" .
+          WHL="$(find "$SMOKE/dist" -name 'octopus_kb-*.whl' -print -quit)"
+          python -m venv "$SMOKE/venv"
+          "$SMOKE/venv/bin/pip" install "octopus-kb[ingest] @ file://$WHL"
+          unset PYTHONPATH
+          cd "$SMOKE"
+          "$SMOKE/venv/bin/octopus-kb" --help
+          "$SMOKE/venv/bin/python" -I - <<'PY'
+          import hashlib, json, subprocess, sys, zipfile
+          from pathlib import Path
+          import octopus_kb_compound
+          from octopus_kb_compound import llm
+          from octopus_kb_compound.propose import propose_from_raw
+
+          prefix = Path(sys.prefix).resolve()
+          assert Path(octopus_kb_compound.__file__).resolve().is_relative_to(prefix)
+          kb_bin = str(prefix / "bin" / "octopus-kb")
+
+          vault = Path("vault")
+          (vault / "wiki").mkdir(parents=True)
+          (vault / "raw").mkdir(parents=True)
+          (vault / "AGENTS.md").write_text(
+              '---\ntitle: "AGENTS"\ntype: note\nlang: en\nrole: schema\nlayer: wiki\nsummary: "Schema."\n---\n# Schema\n',
+              encoding="utf-8",
+          )
+          (vault / "wiki" / "INDEX.md").write_text(
+              '---\ntitle: "INDEX"\ntype: note\nlang: en\nrole: index\nlayer: wiki\nsummary: "Index."\n---\n# Index\n',
+              encoding="utf-8",
+          )
+          (vault / "wiki" / "LOG.md").write_text(
+              '---\ntitle: "LOG"\ntype: log\nlang: en\nrole: log\nlayer: wiki\nsummary: "Log."\n---\n# Log\n',
+              encoding="utf-8",
+          )
+          raw = vault / "raw" / "source.md"
+          raw.write_text(
+              '---\ntitle: "Source"\ntype: raw_source\nlang: en\nrole: raw_source\nlayer: source\n---\nSmoke source.\n',
+              encoding="utf-8",
+          )
+
+          subprocess.run([kb_bin, "lint", str(vault), "--json"], check=True)
+
+          proposal = {
+              "id": "smoke-001",
+              "created_at": "2026-04-18T00:00:00+00:00",
+              "source": {
+                  "kind": "raw_file",
+                  "path": "raw/source.md",
+                  "sha256": hashlib.sha256(raw.read_bytes()).hexdigest(),
+              },
+              "produced_by": {
+                  "provider_profile": "local-small",
+                  "model": "qwen2.5:7b-instruct",
+                  "prompt_version": "prompts/propose.md@sha256:smoke",
+              },
+              "operations": [
+                  {
+                      "op": "append_log",
+                      "path": "wiki/LOG.md",
+                      "entry": "2026-04-18: wheel smoke",
+                      "rationale": "smoke",
+                      "confidence": 1.0,
+                  }
+              ],
+              "status": "pending",
+          }
+          prop_path = vault / "p.json"
+          prop_path.write_text(json.dumps(proposal), encoding="utf-8")
+          subprocess.run([kb_bin, "validate", str(prop_path.resolve()), "--vault", str(vault.resolve()), "--json"], check=True)
+
+          def stub_transport(method, url, headers, body, timeout):
+              return 200, {
+                  "choices": [{"message": {"content": json.dumps(proposal)}}],
+                  "model": body["model"],
+                  "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+              }
+
+          llm._default_transport = lambda: stub_transport
+          res = propose_from_raw(raw, vault)
+          assert (vault / res.path).is_file()
+
+          suite = Path("suite.yaml")
+          suite.write_text(
+              "version: 1\n"
+              f"corpus: {vault.resolve().as_posix()}\n"
+              "tasks:\n"
+              "  - id: smoke-lookup\n"
+              "    type: fact_lookup\n"
+              "    query: INDEX\n"
+              "    expected:\n"
+              "      canonical_path: wiki/INDEX.md\n",
+              encoding="utf-8",
+          )
+          subprocess.run([kb_bin, "eval", "run", "--tasks", str(suite), "--out", "eval-out"], check=True)
+
+          tiny_docx = Path("tiny.docx")
+          with zipfile.ZipFile(tiny_docx, "w") as zf:
+              zf.writestr(
+                  "[Content_Types].xml",
+                  '<?xml version="1.0" encoding="UTF-8"?>'
+                  '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                  '<Default Extension="xml" ContentType="application/xml"/>'
+                  '<Override PartName="/word/document.xml" '
+                  'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                  '</Types>',
+              )
+              zf.writestr(
+                  "_rels/.rels",
+                  '<?xml version="1.0" encoding="UTF-8"?>'
+                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                  '<Relationship Id="rId1" '
+                  'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                  'Target="word/document.xml"/>'
+                  '</Relationships>',
+              )
+              zf.writestr(
+                  "word/document.xml",
+                  '<?xml version="1.0" encoding="UTF-8"?>'
+                  '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                  '<w:body><w:p><w:r><w:t>Hello wheel smoke DOCX</w:t></w:r></w:p></w:body>'
+                  '</w:document>',
+              )
+          subprocess.run([kb_bin, "ingest-file", str(tiny_docx), "--vault", str(vault)], check=True)
+          assert (vault / "raw" / "tiny.md").is_file()
+          PY
+          "$SMOKE/venv/bin/octopus-kb" eval run --tasks "$SMOKE/suite.yaml" --out "$SMOKE/eval-out-cli"

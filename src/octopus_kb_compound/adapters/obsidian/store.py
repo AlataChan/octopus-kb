@@ -11,7 +11,6 @@ import yaml
 from octopus_kb_compound.adapters.base import PreparedWrite, WriteReceipt
 from octopus_kb_compound.adapters.obsidian.codec import (
     canonical_page_to_markdown,
-    canonical_to_page_record,
     page_record_to_canonical,
 )
 from octopus_kb_compound.adapters.obsidian.paths import (

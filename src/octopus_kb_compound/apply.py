@@ -11,6 +11,7 @@ import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -29,7 +30,6 @@ from octopus_kb_compound.lineage import assess_lineage, canonicalize_sources, re
 from octopus_kb_compound.proposals import (
     ValidateInputError,
     ValidateRuntimeError,
-    load_proposal,
     safe_proposal_id,
 )
 from octopus_kb_compound.resolver import (
@@ -760,8 +760,8 @@ def _rule_results_to_dicts(verdict: Verdict) -> list[dict[str, str]]:
     ]
 
 
-def _builtins_rules_path() -> Path:
-    return Path(__file__).resolve().parent / "validators" / "builtins.yaml"
+def _builtins_rules_path():
+    return files("octopus_kb_compound").joinpath("validators", "builtins.yaml")
 
 
 def _read_json(path: Path) -> dict[str, Any]:

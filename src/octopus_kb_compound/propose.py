@@ -10,6 +10,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -605,9 +606,9 @@ def _write_rejection(vault: Path, suffix: str, payload: dict[str, Any]) -> Path:
     return target
 
 
-def _prompt_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "prompts" / "propose.md"
+def _prompt_path():
+    return files("octopus_kb_compound").joinpath("_prompts", "propose.md")
 
 
-def _proposal_schema_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "schemas" / "llm" / "proposal.json"
+def _proposal_schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "llm", "proposal.json")

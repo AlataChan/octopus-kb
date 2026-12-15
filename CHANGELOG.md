@@ -5,6 +5,8 @@
 ### Changed
 
 - Rename the public project and distribution name to `octopus-kb` while keeping the Python import namespace unchanged.
+- Ship `validators/builtins.yaml`, `_prompts/propose.md`, and `_schemas/{llm,rules,eval}/*.json` as package data loaded via `importlib.resources`.
+- Change the `[ingest]` optional dependency to `markitdown[docx,pdf]>=0.1.5` so DOCX and PDF conversion work on clean wheel installs. PPTX is unsupported (converting a `.pptx` fails with a missing-dependency error).
 
 ## [0.6.0] - 2026-04-18
 

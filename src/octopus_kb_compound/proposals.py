@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,8 @@ def safe_proposal_id(value: object) -> str:
     return value
 
 
-def _schema_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "schemas" / "llm" / "proposal.json"
+def _schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "llm", "proposal.json")
 
 
 def _load_schema() -> dict[str, Any]:
