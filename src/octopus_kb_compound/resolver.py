@@ -12,6 +12,7 @@ The filesystem under those roots is trusted only for this service account.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -254,10 +255,41 @@ def _contained(path: Path, root: Path) -> bool:
     return True
 
 
+_UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    )
+)
+
+
+def fsync_dir(directory: Path) -> None:
+    """Fsync a directory descriptor, failing closed on I/O errors.
+
+    Only ``EINVAL`` / ``ENOTSUP`` / ``EOPNOTSUPP`` (returned by filesystems that
+    do not support directory fsync) are tolerated.
+    """
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(directory, flags)
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in _UNSUPPORTED_DIR_FSYNC_ERRNOS:
+                raise
+    finally:
+        os.close(fd)
+
+
 def require_control_dir(
     root: str | Path,
     *parts: str,
     create: bool = False,
+    sync_parent: bool = False,
 ) -> Path:
     """Validate that ``.octopus-kb`` and each component in ``parts`` is a real directory.
 
@@ -278,6 +310,7 @@ def require_control_dir(
         rel_parts.append(part)
         rel_str = "/".join(rel_parts)
 
+        created_here = False
         try:
             st = os.lstat(cur)
         except FileNotFoundError:
@@ -285,6 +318,7 @@ def require_control_dir(
                 return vault_real.joinpath(*chain)
             try:
                 os.mkdir(cur)
+                created_here = True
             except FileExistsError:
                 pass
             st = os.lstat(cur)
@@ -297,6 +331,8 @@ def require_control_dir(
             raise ValidateInputError(f"control_dir_symlink:{rel_str}") from exc
         if not resolved_cur.is_relative_to(vault_real) or resolved_cur == vault_real:
             raise ValidateInputError(f"control_dir_symlink:{rel_str}")
+        if created_here and sync_parent:
+            fsync_dir(cur.parent)
 
     return cur
 

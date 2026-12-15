@@ -44,6 +44,7 @@ from octopus_kb_compound.resolver import (
     check_casefold_dir_collision,
     contained_destination,
     contained_leaf,
+    fsync_dir,
     require_control_dir,
     require_inside,
     resolve_vault,
@@ -158,25 +159,12 @@ def _write_bytes_fsync(path: Path, data: bytes) -> None:
         os.fsync(handle.fileno())
 
 
-def _fsync_dir(directory: Path) -> None:
-    try:
-        fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
 def _fsync_tree_dirs(root_dir: Path) -> None:
     if not root_dir.is_dir():
         return
     dirs = [root_dir, *(p for p in root_dir.rglob("*") if p.is_dir() and not p.is_symlink())]
     for directory in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
-        _fsync_dir(directory)
+        fsync_dir(directory)
 
 
 def validate_proposal_file(
@@ -471,18 +459,18 @@ def _apply_locked(
 
     store = ObsidianStore(root)
     ops = operations_from_proposal(proposal)
-    txn_root = require_control_dir(root, "txn", create=True)
-    check_casefold_dir_collision(txn_root, proposal_id)
-    txn_dir = require_control_dir(root, "txn", proposal_id, create=False)
-    if txn_dir.exists():
-        require_control_dir(root, "txn", proposal_id, "backup", create=False)
-        require_control_dir(root, "txn", proposal_id, "new", create=False)
-        _safe_rmtree_control_dir(root, "txn", proposal_id)
-    txn_dir = require_control_dir(root, "txn", proposal_id, create=True)
-    backup_dir = require_control_dir(root, "txn", proposal_id, "backup", create=True)
-    new_dir = require_control_dir(root, "txn", proposal_id, "new", create=True)
-
     try:
+        txn_root = require_control_dir(root, "txn", create=True, sync_parent=True)
+        check_casefold_dir_collision(txn_root, proposal_id)
+        txn_dir = require_control_dir(root, "txn", proposal_id, create=False)
+        if txn_dir.exists():
+            require_control_dir(root, "txn", proposal_id, "backup", create=False)
+            require_control_dir(root, "txn", proposal_id, "new", create=False)
+            _safe_rmtree_control_dir(root, "txn", proposal_id)
+        txn_dir = require_control_dir(root, "txn", proposal_id, create=True, sync_parent=True)
+        backup_dir = require_control_dir(root, "txn", proposal_id, "backup", create=True, sync_parent=True)
+        new_dir = require_control_dir(root, "txn", proposal_id, "new", create=True, sync_parent=True)
+
         try:
             prepared = store.prepare_ops(ops)
         except FrontmatterNotRoundTrippableError:
@@ -526,9 +514,10 @@ def _apply_locked(
             _write_decision(root, "rejections", proposal, [], status="rejected_post_lint", reason="post-apply lint failed")
             return ApplyResult(status="rejected_post_lint", verdict=verdict.final if verdict else None)
 
-        # Durability order (F4): fsync backup/staged dirs and txn/ + audit/ before any target changes.
+        # Durability order (F4): fsync backup/staged dirs, txn/, .octopus-kb/, and audit/ before any target changes.
         _fsync_tree_dirs(txn_dir)
-        _fsync_dir(txn_root)
+        fsync_dir(txn_root)
+        fsync_dir(txn_root.parent)
 
         ledger = {
             "created": sorted(created),
@@ -562,11 +551,12 @@ def _apply_locked(
                 target_dirs.add(parent)
                 parent = parent.parent
         for directory in sorted(target_dirs, key=lambda p: len(p.parts), reverse=True):
-            _fsync_dir(directory)
+            fsync_dir(directory)
 
         audit.mark_applied(audit_path, audit.vault_markdown_sha(root))
         record_apply(root, proposal_id, decision.authority, "applied", attempt=attempt_num)
         _safe_rmtree_control_dir(root, "txn", proposal_id)
+        fsync_dir(txn_root)
         return ApplyResult(
             status="applied",
             verdict=verdict.final if verdict else None,
@@ -663,103 +653,129 @@ def _recover_locked(
             )
         has_hashes = True
 
-    for rel_path in modified:
-        source = backup / rel_path
-        destination = root / rel_path
-        if has_hashes:
-            assert isinstance(raw_hashes, dict)
-            before_sha = raw_hashes[rel_path]["before_sha256"]
-            after_sha = raw_hashes[rel_path]["after_sha256"]
-            try:
-                dest_st = os.lstat(destination)
-            except OSError:
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:changed_since_txn",
-                )
-            if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:changed_since_txn",
-                )
-            now_sha = _sha256_file(destination)
-            if now_sha == before_sha:
-                continue
-            if now_sha != after_sha:
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:changed_since_txn",
-                )
-            try:
-                src_st = os.lstat(source)
-            except OSError:
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
-                )
-            if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
-                )
-            backup_bytes = source.read_bytes()
-            if hashlib.sha256(backup_bytes).hexdigest() != before_sha:
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
-                )
+    touched_dirs: set[Path] = set()
+    root_resolved = root.resolve()
+
+    def _record_target_dirs(path: Path) -> None:
+        parent = path.resolve().parent
+        while parent != root_resolved and parent.is_relative_to(root_resolved):
+            touched_dirs.add(parent)
+            parent = parent.parent
+
+    try:
+        for rel_path in modified:
+            source = backup / rel_path
+            destination = root / rel_path
+            if has_hashes:
+                assert isinstance(raw_hashes, dict)
+                before_sha = raw_hashes[rel_path]["before_sha256"]
+                after_sha = raw_hashes[rel_path]["after_sha256"]
+                try:
+                    dest_st = os.lstat(destination)
+                except OSError:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
+                if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
+                now_sha = _sha256_file(destination)
+                if now_sha == before_sha:
+                    continue
+                if now_sha != after_sha:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
+                try:
+                    src_st = os.lstat(source)
+                except OSError:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                    )
+                if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                    )
+                backup_bytes = source.read_bytes()
+                if hashlib.sha256(backup_bytes).hexdigest() != before_sha:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                    )
+            else:
+                backup_bytes = source.read_bytes()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(destination, backup_bytes)
+            _record_target_dirs(destination)
+
+        for rel_path in created:
+            destination = root / rel_path
+            if has_hashes:
+                assert isinstance(raw_hashes, dict)
+                try:
+                    dest_st = os.lstat(destination)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
+                if (
+                    stat.S_ISLNK(dest_st.st_mode)
+                    or not stat.S_ISREG(dest_st.st_mode)
+                    or not _matches_created_inode(dest_st, rel_path, created_inodes)
+                    or _sha256_file(destination) != raw_hashes[rel_path]["after_sha256"]
+                ):
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
+                destination.unlink()
+                _record_target_dirs(destination)
+            else:
+                try:
+                    dest_st = os.lstat(destination)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISLNK(dest_st.st_mode) and stat.S_ISREG(dest_st.st_mode):
+                    destination.unlink(missing_ok=True)
+                    _record_target_dirs(destination)
+
+        # Durability (B12): fsync all restored/cleaned target dirs before marking rolled_back and removing backups.
+        for directory in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+            fsync_dir(directory)
+
+        audit.mark_rolled_back(audit_path)
+
+        if is_legacy_dir:
+            for child_name in ("backup", "new"):
+                _safe_rmtree_control_dir(root, "staging", proposal_id, child_name)
+            if txn_dir.is_dir():
+                fsync_dir(txn_dir)
         else:
-            backup_bytes = source.read_bytes()
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(destination, backup_bytes)
+            _safe_rmtree_control_dir(root, "txn", proposal_id)
+            if txn_dir.parent.is_dir():
+                fsync_dir(txn_dir.parent)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except Exception as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
 
-    for rel_path in created:
-        destination = root / rel_path
-        if has_hashes:
-            assert isinstance(raw_hashes, dict)
-            try:
-                dest_st = os.lstat(destination)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:changed_since_txn",
-                )
-            if (
-                stat.S_ISLNK(dest_st.st_mode)
-                or not stat.S_ISREG(dest_st.st_mode)
-                or not _matches_created_inode(dest_st, rel_path, created_inodes)
-                or _sha256_file(destination) != raw_hashes[rel_path]["after_sha256"]
-            ):
-                return ApplyResult(
-                    status="recovery_refused",
-                    audit_path=_rel(audit_path, root),
-                    message=f"recovery_refused:{rel_path}:changed_since_txn",
-                )
-            destination.unlink()
-        else:
-            try:
-                dest_st = os.lstat(destination)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISLNK(dest_st.st_mode) and stat.S_ISREG(dest_st.st_mode):
-                destination.unlink(missing_ok=True)
-
-    if is_legacy_dir:
-        for child_name in ("backup", "new"):
-            _safe_rmtree_control_dir(root, "staging", proposal_id, child_name)
-    else:
-        _safe_rmtree_control_dir(root, "txn", proposal_id)
-
-    audit.mark_rolled_back(audit_path)
     return ApplyResult(status="rolled_back", audit_path=_rel(audit_path, root))
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError, safe_proposal_id
-from octopus_kb_compound.resolver import require_control_dir
+from octopus_kb_compound.resolver import fsync_dir, require_control_dir
 
 
 _NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.json$")
@@ -37,19 +37,6 @@ _HARDLINK_FALLBACK_ERRNOS = frozenset(
         errno.EXDEV,
     )
 )
-
-
-def _fsync_dir(directory: Path) -> None:
-    try:
-        fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
 
 
 def is_legacy_filename(audit_path: Path | str) -> bool:
@@ -165,7 +152,7 @@ def write_pending(
 
     proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
-    audit_dir = require_control_dir(root, "audit", create=True)
+    audit_dir = require_control_dir(root, "audit", create=True, sync_parent=True)
     existing = find_entry(root, proposal_id)
     if existing is not None:
         existing_data = _read_entry(existing)
@@ -287,38 +274,20 @@ def _exclusive_write_json(
             ) from exc
         except OSError as exc:
             if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
-                _exclusive_open_write(target, payload, proposal_id=proposal_id, attempt=attempt)
+                try:
+                    os.lstat(target)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError(
+                        f"audit entry already exists for proposal {proposal_id} attempt {attempt}"
+                    ) from exc
+                os.rename(tmp_path, target)
             else:
                 raise
     finally:
         tmp_path.unlink(missing_ok=True)
-    _fsync_dir(target.parent)
-
-
-def _exclusive_open_write(
-    target: Path,
-    payload: bytes,
-    *,
-    proposal_id: str,
-    attempt: int,
-) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(target, flags, 0o666)
-    except FileExistsError as exc:
-        raise ValueError(
-            f"audit entry already exists for proposal {proposal_id} attempt {attempt}"
-        ) from exc
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except Exception:
-        target.unlink(missing_ok=True)
-        raise
+    fsync_dir(target.parent)
 
 
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
@@ -335,7 +304,7 @@ def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    _fsync_dir(target.parent)
+    fsync_dir(target.parent)
 
 
 def _now_utc() -> datetime:
