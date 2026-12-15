@@ -27,7 +27,12 @@ from octopus_kb_compound.ckr.operations import operations_from_proposal
 from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.models import LintFinding, PageRecord
-from octopus_kb_compound.lineage import assess_lineage, canonicalize_sources, record_apply
+from octopus_kb_compound.lineage import (
+    assess_lineage,
+    canonicalize_sources,
+    is_parser_managed,
+    record_apply,
+)
 from octopus_kb_compound.proposals import (
     ValidateInputError,
     ValidateRuntimeError,
@@ -433,7 +438,14 @@ def _apply_locked(
             outcome=decision.reason,
         )
         return ApplyResult(status="rejected", message=decision.reason)
-    if decision.reason == "unledgered":
+    primary_source = proposal.get("source")
+    primary_path = primary_source.get("path") if isinstance(primary_source, dict) else None
+    primary_is_managed = (
+        isinstance(primary_path, str)
+        and bool(primary_path)
+        and is_parser_managed(root, primary_path)
+    )
+    if not primary_is_managed:
         source_error = _unledgered_source_error(root, proposal)
         if source_error is not None:
             record_apply(root, proposal_id, decision.authority, source_error, attempt=attempt_num)

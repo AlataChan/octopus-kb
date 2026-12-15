@@ -15,7 +15,7 @@ from octopus_kb_compound.models import PageMeta
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _TRUNCATED_DATA_IMAGE_RE = re.compile(
-    r"!\[[^\]]*\]\(data:image/[^;)\s]+;base64\.\.\.\)"
+    r"\]\(data:image/[^;)\s]+;base64\.\.\.\)"
 )
 
 
