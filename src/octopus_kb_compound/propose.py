@@ -244,6 +244,9 @@ def _stamp_proposal(
     proposal["status"] = "pending"
 
 
+_PART_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
 def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = None) -> ProposeResult:
     """Propose one envelope part. The prompt contains that part and no others.
 
@@ -254,14 +257,19 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
     if not isinstance(part, dict):
         raise ProposeInputError("part_digest_mismatch")
     claimed = part.get("part_digest")
-    if not isinstance(claimed, str) or not claimed:
+    if not isinstance(claimed, str) or not _PART_DIGEST_RE.fullmatch(claimed):
         raise ProposeInputError("part_digest_mismatch")
     relpath = f".octopus-kb/part-propose/{claimed}.md"
     try:
         binding = trusted_part_binding(root, relpath, proposed=part)
     except PartBindingError as exc:
         raise ProposeInputError(exc.reason) from exc
-    source = root / (binding.raw_path if binding is not None else relpath)
+    source_candidate = root / (binding.raw_path if binding is not None else relpath)
+    part_dir = root / ".octopus-kb" / "part-propose"
+    if part_dir.is_symlink() or source_candidate.is_symlink():
+        raise ProposeInputError("unmanaged_part")
+    require_inside(root, source_candidate.parent)
+    source = require_inside(root, source_candidate)
     source.parent.mkdir(parents=True, exist_ok=True)
     if binding is None:
         source.write_text(str(part.get("body") or ""), encoding="utf-8")
