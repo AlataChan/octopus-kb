@@ -1,12 +1,19 @@
+import hashlib
 import io
 import json
 import sys
 from pathlib import Path
 
 
+_RAW_SOURCE_BYTES = b"source\n"
+_RAW_SOURCE_SHA = hashlib.sha256(_RAW_SOURCE_BYTES).hexdigest()
+
+
 def _seed(tmp_path: Path) -> Path:
     vault = tmp_path / "vault"
     (vault / "wiki").mkdir(parents=True)
+    (vault / "raw").mkdir(parents=True)
+    (vault / "raw" / "x.md").write_bytes(_RAW_SOURCE_BYTES)
     (vault / "AGENTS.md").write_text("# Schema\n", encoding="utf-8")
     (vault / "wiki" / "INDEX.md").write_text("# Index\n", encoding="utf-8")
     (vault / "wiki" / "LOG.md").write_text("# Log\n", encoding="utf-8")
@@ -17,7 +24,7 @@ def _medium_conf_proposal():
     return {
         "id": "pd1",
         "created_at": "2026-04-18T00:00:00+00:00",
-        "source": {"kind": "raw_file", "path": "raw/x.md", "sha256": "a" * 64},
+        "source": {"kind": "raw_file", "path": "raw/x.md", "sha256": _RAW_SOURCE_SHA},
         "produced_by": {"provider_profile": "p", "model": "m", "prompt_version": "p@x"},
         "operations": [
             {

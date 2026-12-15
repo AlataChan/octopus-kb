@@ -224,13 +224,17 @@ def test_convert_file_to_markdown_uses_markitdown(tmp_path: Path, monkeypatch: p
 
     body, metadata = ingest.convert_file_to_markdown(str(source_file))
 
+    import hashlib
+
     assert body == "Converted body without heading.\n"
     assert calls["file_path"] == str(source_file)
     assert metadata == {
         "source_file": "Q3-report.pdf",
+        "source_sha256": hashlib.sha256(b"ignored").hexdigest(),
         "original_format": "pdf",
         "converted_at": "2026-04-06T16:30:00+08:00",
         "ingest_method": "markitdown",
+        "images_dropped": "unknown",
         "title": "Q3-report",
     }
 

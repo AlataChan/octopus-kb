@@ -272,6 +272,22 @@ def _main(argv: list[str] | None = None) -> int:
             return 2
 
         print(output_path)
+        if metadata.get("source_sha256"):
+            print(f"source_sha256: {metadata['source_sha256']}")
+        images_dropped = metadata.get("images_dropped")
+        if images_dropped is not None:
+            print(f"images_dropped: {images_dropped}")
+            if images_dropped == "unknown":
+                fmt = metadata.get("original_format") or "file"
+                print(
+                    f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)",
+                    file=sys.stderr,
+                )
+            elif isinstance(images_dropped, int) and images_dropped > 0:
+                print(
+                    f"warning: {images_dropped} embedded image(s) dropped during DOCX conversion (images_dropped: {images_dropped})",
+                    file=sys.stderr,
+                )
         return 0
 
     if args.command == "ingest-envelope":

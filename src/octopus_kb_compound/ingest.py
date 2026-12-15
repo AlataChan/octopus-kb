@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import ipaddress
 from pathlib import Path
+import re
+from typing import Any
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -11,6 +14,9 @@ from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.models import PageMeta
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_TRUNCATED_DATA_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\(data:image/[^;)\s]+;base64\.\.\.\)"
+)
 
 
 class OptionalDependencyMissing(RuntimeError):
@@ -65,7 +71,7 @@ def fetch_url_as_markdown(url: str, *, timeout: int = 30) -> tuple[str, dict[str
     }
 
 
-def convert_file_to_markdown(file_path: str) -> tuple[str, dict[str, str]]:
+def convert_file_to_markdown(file_path: str) -> tuple[str, dict[str, Any]]:
     try:
         from markitdown import MarkItDown
     except ImportError as exc:
@@ -75,21 +81,29 @@ def convert_file_to_markdown(file_path: str) -> tuple[str, dict[str, str]]:
         ) from exc
 
     source_path = Path(file_path)
+    source_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
     result = MarkItDown().convert(str(source_path))
     body = result.text_content
     title = _extract_title(body) or source_path.stem
+    original_format = source_path.suffix.lstrip(".").lower()
+    if original_format == "docx":
+        images_dropped: int | str = len(_TRUNCATED_DATA_IMAGE_RE.findall(body))
+    else:
+        images_dropped = "unknown"
     return body, {
         "source_file": source_path.name,
-        "original_format": source_path.suffix.lstrip("."),
+        "source_sha256": source_sha256,
+        "original_format": original_format,
         "converted_at": _now_iso(),
         "ingest_method": "markitdown",
+        "images_dropped": images_dropped,
         "title": title,
     }
 
 
 def generate_raw_page(
     body: str,
-    metadata: dict[str, str],
+    metadata: dict[str, Any],
     dest_dir: Path,
     *,
     lang: str = "zh",
@@ -108,8 +122,10 @@ def generate_raw_page(
         summary=_first_paragraph(body),
         source_url=metadata.get("source_url"),
         source_file=metadata.get("source_file"),
+        source_sha256=metadata.get("source_sha256"),
         original_format=metadata.get("original_format"),
         ingest_method=metadata.get("ingest_method"),
+        images_dropped=metadata.get("images_dropped"),
         fetched_at=metadata.get("fetched_at"),
         converted_at=metadata.get("converted_at"),
     )

@@ -330,6 +330,8 @@ def test_f3_inbox_retains_on_non_terminal_failure_and_second_retry_succeeds(tmp_
     assert not inbox_path.exists()
 
     # Non-terminal rejected_post_lint also retains the inbox item with last_attempt
+    (vault / "raw").mkdir(exist_ok=True)
+    (vault / "raw" / "x.md").write_bytes(b"src\n")
     bad_lint = _append_log_proposal("p-postlint")
     bad_lint["source"]["sha256"] = hashlib.sha256(b"src\n").hexdigest()
     bad_lint["operations"] = [

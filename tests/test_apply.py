@@ -1,10 +1,17 @@
+import hashlib
 import json
 from pathlib import Path
+
+
+_RAW_SOURCE_BYTES = b"source\n"
+_RAW_SOURCE_SHA = hashlib.sha256(_RAW_SOURCE_BYTES).hexdigest()
 
 
 def _seed(tmp_path: Path) -> Path:
     vault = tmp_path / "vault"
     (vault / "wiki").mkdir(parents=True)
+    (vault / "raw").mkdir(parents=True)
+    (vault / "raw" / "x.md").write_bytes(_RAW_SOURCE_BYTES)
     (vault / "AGENTS.md").write_text("# Schema\n", encoding="utf-8")
     (vault / "wiki" / "INDEX.md").write_text("# Index\n", encoding="utf-8")
     (vault / "wiki" / "LOG.md").write_text("# Log\n", encoding="utf-8")
@@ -23,7 +30,7 @@ def _append_log_proposal(id_="p1"):
     return {
         "id": id_,
         "created_at": "2026-04-18T00:00:00+00:00",
-        "source": {"kind": "raw_file", "path": "raw/x.md", "sha256": "a" * 64},
+        "source": {"kind": "raw_file", "path": "raw/x.md", "sha256": _RAW_SOURCE_SHA},
         "produced_by": {"provider_profile": "p", "model": "m", "prompt_version": "p@x"},
         "operations": [
             {
@@ -140,7 +147,7 @@ def test_validate_apply_creates_new_concept_page_with_audit(tmp_path):
     entry = json.loads(audit[0].read_text(encoding="utf-8"))
     assert entry["status"] == "applied"
     assert entry["proposal_id"] == "p-create"
-    assert entry["source"]["sha256"] == "a" * 64
+    assert entry["source"]["sha256"] == _RAW_SOURCE_SHA
     assert entry["source"]["path"] == "raw/x.md"
     assert "wiki/concepts/Late Chunking.md" in entry["applied_pages"]
     assert entry["applied_at"] is not None

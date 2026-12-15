@@ -35,6 +35,7 @@ from octopus_kb_compound.proposals import (
 from octopus_kb_compound.resolver import (
     VaultRootError,
     contained_destination,
+    contained_leaf,
     require_inside,
     resolve_vault,
 )
@@ -305,6 +306,25 @@ def _apply_locked(
             outcome=decision.reason,
         )
         return ApplyResult(status="rejected", message=decision.reason)
+    if decision.reason == "unledgered":
+        source_error = _unledgered_source_error(root, proposal)
+        if source_error is not None:
+            record_apply(root, proposal_id, decision.authority, source_error, attempt=attempt_num)
+            _write_decision(
+                root,
+                "rejections",
+                proposal,
+                [],
+                status="rejected",
+                reason=source_error,
+                authority=decision.authority,
+                outcome=source_error,
+            )
+            return ApplyResult(
+                status="rejected",
+                verdict=verdict.final if verdict else None,
+                message=source_error,
+            )
     boundary_error = _write_boundary_error(root, proposal)
     if boundary_error is not None:
         _write_decision(root, "rejections", proposal, [], status="rejected_write_boundary", reason=boundary_error)
@@ -558,6 +578,30 @@ def _severe_lint_signature(findings: list[LintFinding]) -> set[tuple[str, str, s
         for finding in findings
         if finding.code in SEVERE_LINT_CODES
     }
+
+
+def _unledgered_source_error(root: Path, proposal: dict[str, Any]) -> str | None:
+    source = proposal.get("source")
+    if not isinstance(source, dict):
+        return "source_missing"
+    raw_path = source.get("path")
+    expected_sha = source.get("sha256")
+    if not isinstance(raw_path, str) or not raw_path:
+        return "source_missing"
+    try:
+        candidate = require_inside(root, raw_path)
+        real_target = contained_leaf(root, candidate)
+    except VaultRootError:
+        return "source_missing"
+    if not real_target.is_file():
+        return "source_missing"
+    try:
+        actual_sha = hashlib.sha256(real_target.read_bytes()).hexdigest()
+    except OSError:
+        return "source_missing"
+    if not isinstance(expected_sha, str) or actual_sha.lower() != expected_sha.lower():
+        return "source_changed"
+    return None
 
 
 def _path_write_boundary_error(vault: Path, target: str) -> str | None:

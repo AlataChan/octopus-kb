@@ -239,10 +239,17 @@ def test_multi_source_requires_every_source_and_legacy_stays_unledgered(world, m
     applied = apply_proposal(vault, proposal, approval=built["approval"], now=NOW)
     assert applied.status == "applied"
 
+    legacy_raw = vault / "raw" / "x.md"
+    legacy_raw.parent.mkdir(parents=True, exist_ok=True)
+    legacy_raw.write_text("legacy source\n", encoding="utf-8")
     legacy = {
         "id": "legacy-1",
         "created_at": "2026-04-18T00:00:00+00:00",
-        "source": {"kind": "raw_file", "path": "raw/x.md", "sha256": "a" * 64},
+        "source": {
+            "kind": "raw_file",
+            "path": "raw/x.md",
+            "sha256": hashlib.sha256(legacy_raw.read_bytes()).hexdigest(),
+        },
         "produced_by": {"provider_profile": "p", "model": "m", "prompt_version": "p@x"},
         "operations": [{
             "op": "append_log",
@@ -316,10 +323,17 @@ def test_deleted_managed_source_is_refused_by_apply_and_inbox(world, monkeypatch
     _park_inbox(vault, proposal)
     inbox = accept_inbox(vault, proposal["id"], now=NOW)
     assert inbox.status == "rejected"
+    legacy_raw = vault / "raw" / "x.md"
+    legacy_raw.parent.mkdir(parents=True, exist_ok=True)
+    legacy_raw.write_text("legacy source\n", encoding="utf-8")
     legacy = {
         "id": "legacy-deleted-source",
         "created_at": "2026-04-18T00:00:00+00:00",
-        "source": {"kind": "raw_file", "path": "raw/x.md", "sha256": "a" * 64},
+        "source": {
+            "kind": "raw_file",
+            "path": "raw/x.md",
+            "sha256": hashlib.sha256(legacy_raw.read_bytes()).hexdigest(),
+        },
         "produced_by": {"provider_profile": "p", "model": "m", "prompt_version": "p@x"},
         "operations": [{
             "op": "append_log",
