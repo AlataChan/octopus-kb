@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -19,6 +21,9 @@ from octopus_kb_compound import audit
 from octopus_kb_compound.adapters.obsidian.store import (
     FrontmatterNotRoundTrippableError,
     ObsidianStore,
+    _HARDLINK_FALLBACK_ERRNOS,
+    _destination_exists,
+    _exclusive_create_bytes,
 )
 from octopus_kb_compound.ckr.operations import CanonicalOp
 from octopus_kb_compound.lineage import record_apply
@@ -35,6 +40,183 @@ from octopus_kb_compound.resolver import (
 
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_LEGACY_UNCHECKED = object()
+
+
+@dataclass(frozen=True, slots=True)
+class MutationOutcome:
+    """Result of a guarded page mutation (replace/create or unlink)."""
+
+    ok: bool
+    reason: str | None = None
+    dev_ino: tuple[int, int] | None = None
+    skipped: bool = False
+    actual_sha: str | None = None
+
+
+def _read_fd_all(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_regular_nofollow(path: Path) -> tuple[os.stat_result, bytes] | None:
+    """Open ``path`` with ``O_NOFOLLOW``, verify regular file, and return ``(fstat, bytes)``."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None
+        return fst, _read_fd_all(fd)
+    finally:
+        os.close(fd)
+
+
+def guarded_replace(
+    path: Path,
+    expected: str | None | object,
+    data: bytes,
+) -> MutationOutcome:
+    """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
+
+    Follows Rule (b) strictly:
+      1. Write and fsync the temp file in ``path.parent``.
+      2. Perform the final comparison against ``expected`` (SHA-256 hex or ``"absent"``).
+      3. Immediately invoke ``os.replace`` / ``os.link`` with no other I/O in between.
+      4. Fsync ``path.parent``.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.stem}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_stat = os.lstat(tmp_path)
+
+        if expected is None or expected == "absent":
+            if _destination_exists(path):
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="target_already_exists")
+            try:
+                os.link(tmp_path, path)
+                dev_ino = (tmp_stat.st_dev, tmp_stat.st_ino)
+            except FileExistsError:
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="target_already_exists")
+            except OSError as exc:
+                if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
+                    tmp_path.unlink(missing_ok=True)
+                    try:
+                        dev_ino = _exclusive_create_bytes(path, data)
+                    except FileExistsError:
+                        return MutationOutcome(ok=False, reason="target_already_exists")
+                else:
+                    raise
+            else:
+                tmp_path.unlink(missing_ok=True)
+            fsync_dir(path.parent)
+            return MutationOutcome(ok=True, dev_ino=dev_ino)
+
+        if expected is not _LEGACY_UNCHECKED:
+            if not isinstance(expected, str):
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+            read_res = _read_regular_nofollow(path)
+            if read_res is None:
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+            fst, actual_bytes = read_res
+            actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+            if actual_sha != expected:
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="changed_since_txn", actual_sha=actual_sha)
+            try:
+                cur_st = os.lstat(path)
+            except OSError:
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+            if (
+                stat.S_ISLNK(cur_st.st_mode)
+                or not stat.S_ISREG(cur_st.st_mode)
+                or (cur_st.st_dev, cur_st.st_ino) != (fst.st_dev, fst.st_ino)
+            ):
+                tmp_path.unlink(missing_ok=True)
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+
+        os.replace(tmp_path, path)
+        fsync_dir(path.parent)
+        return MutationOutcome(ok=True, dev_ino=(tmp_stat.st_dev, tmp_stat.st_ino))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def guarded_unlink(
+    path: Path,
+    expected_ident: tuple[int, int],
+    *,
+    expected_sha: str | None = None,
+) -> MutationOutcome:
+    """Unlink ``path`` iff its identity matches ``expected_ident`` (and optional content hash).
+
+    Follows Rule (b) strictly: any content hash verification runs BEFORE the final
+    ``os.lstat`` identity check, which is immediately followed by ``os.unlink``.
+    """
+    if expected_sha is not None:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            rfd = os.open(path, flags)
+        except FileNotFoundError:
+            return MutationOutcome(ok=True, skipped=True)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return MutationOutcome(ok=False, reason="identity_mismatch")
+            return MutationOutcome(ok=False, reason="changed_since_txn")
+        try:
+            fst = os.fstat(rfd)
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != expected_ident:
+                return MutationOutcome(ok=False, reason="identity_mismatch")
+            raw = _read_fd_all(rfd)
+        finally:
+            os.close(rfd)
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            return MutationOutcome(ok=False, reason="changed_since_txn")
+
+    # Final comparison immediately before os.unlink (Rule b).
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return MutationOutcome(ok=True, skipped=True)
+    except OSError:
+        return MutationOutcome(ok=False, reason="changed_since_txn")
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or (st.st_dev, st.st_ino) != expected_ident
+    ):
+        return MutationOutcome(ok=False, reason="identity_mismatch")
+
+    os.unlink(path)
+    fsync_dir(path.parent)
+    return MutationOutcome(ok=True)
 
 
 @dataclass
@@ -216,14 +398,13 @@ def execute_apply_txn(
         modified = [ref.locator for ref in prepared.modified]
         file_hashes: dict[str, dict[str, str | None]] = {}
         for rel_path, content in prepared.content_by_path.items():
-            target = root / rel_path
             staged_bytes = content.encode("utf-8")
             after_sha = hashlib.sha256(staged_bytes).hexdigest()
-            if target.exists():
-                before_bytes = target.read_bytes()
-                before_sha: str | None = hashlib.sha256(before_bytes).hexdigest()
+            snap = prepared.snapshots.get(rel_path)
+            if snap is not None and snap.exists and snap.raw_bytes is not None:
+                before_sha: str | None = snap.before_sha256
                 backup_target = backup_dir / rel_path
-                _write_bytes_fsync(backup_target, before_bytes)
+                _write_bytes_fsync(backup_target, snap.raw_bytes)
             else:
                 before_sha = None
             file_hashes[rel_path] = {
@@ -390,21 +571,15 @@ def recover_locked(
                 assert isinstance(raw_hashes, dict)
                 before_sha = raw_hashes[rel_path]["before_sha256"]
                 after_sha = raw_hashes[rel_path]["after_sha256"]
-                try:
-                    dest_st = os.lstat(destination)
-                except OSError:
+                read_res = _read_regular_nofollow(destination)
+                if read_res is None:
                     return ApplyResult(
                         status="recovery_refused",
                         audit_path=_rel(audit_path, root),
                         message=f"recovery_refused:{rel_path}:changed_since_txn",
                     )
-                if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
-                    return ApplyResult(
-                        status="recovery_refused",
-                        audit_path=_rel(audit_path, root),
-                        message=f"recovery_refused:{rel_path}:changed_since_txn",
-                    )
-                now_sha = _sha256_file(destination)
+                _, cur_bytes = read_res
+                now_sha = hashlib.sha256(cur_bytes).hexdigest()
                 if now_sha == before_sha:
                     continue
                 if now_sha != after_sha:
@@ -413,39 +588,39 @@ def recover_locked(
                         audit_path=_rel(audit_path, root),
                         message=f"recovery_refused:{rel_path}:changed_since_txn",
                     )
-                try:
-                    src_st = os.lstat(source)
-                except OSError:
+                backup_res = _read_regular_nofollow(source)
+                if backup_res is None:
                     return ApplyResult(
                         status="recovery_refused",
                         audit_path=_rel(audit_path, root),
                         message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
                     )
-                if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
-                    return ApplyResult(
-                        status="recovery_refused",
-                        audit_path=_rel(audit_path, root),
-                        message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
-                    )
-                backup_bytes = source.read_bytes()
+                _, backup_bytes = backup_res
                 if hashlib.sha256(backup_bytes).hexdigest() != before_sha:
                     return ApplyResult(
                         status="recovery_refused",
                         audit_path=_rel(audit_path, root),
                         message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
                     )
+                outcome = guarded_replace(destination, after_sha, backup_bytes)
+                if not outcome.ok:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
             else:
                 backup_bytes = source.read_bytes()
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(destination, backup_bytes)
+                guarded_replace(destination, _LEGACY_UNCHECKED, backup_bytes)
             _record_target_dirs(destination)
 
         for rel_path in created:
             destination = root / rel_path
             if has_hashes:
                 assert isinstance(raw_hashes, dict)
+                ident = _recorded_created_ident(rel_path, created_inodes)
                 try:
-                    dest_st = os.lstat(destination)
+                    os.lstat(destination)
                 except FileNotFoundError:
                     continue
                 except OSError:
@@ -454,27 +629,34 @@ def recover_locked(
                         audit_path=_rel(audit_path, root),
                         message=f"recovery_refused:{rel_path}:changed_since_txn",
                     )
-                if (
-                    stat.S_ISLNK(dest_st.st_mode)
-                    or not stat.S_ISREG(dest_st.st_mode)
-                    or not _matches_created_inode(dest_st, rel_path, created_inodes)
-                    or _sha256_file(destination) != raw_hashes[rel_path]["after_sha256"]
-                ):
+                if ident is None:
                     return ApplyResult(
                         status="recovery_refused",
                         audit_path=_rel(audit_path, root),
                         message=f"recovery_refused:{rel_path}:changed_since_txn",
                     )
-                destination.unlink()
-                _record_target_dirs(destination)
+                outcome = guarded_unlink(
+                    destination,
+                    ident,
+                    expected_sha=raw_hashes[rel_path]["after_sha256"],
+                )
+                if not outcome.ok:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:changed_since_txn",
+                    )
+                if not outcome.skipped:
+                    _record_target_dirs(destination)
             else:
                 try:
                     dest_st = os.lstat(destination)
                 except FileNotFoundError:
                     continue
                 if not stat.S_ISLNK(dest_st.st_mode) and stat.S_ISREG(dest_st.st_mode):
-                    destination.unlink(missing_ok=True)
-                    _record_target_dirs(destination)
+                    outcome = guarded_unlink(destination, (dest_st.st_dev, dest_st.st_ino))
+                    if outcome.ok and not outcome.skipped:
+                        _record_target_dirs(destination)
 
         # Durability (B12): fsync all restored/cleaned target dirs before marking rolled_back and removing backups.
         for directory in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
@@ -612,16 +794,15 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _matches_created_inode(
-    st: os.stat_result,
+def _recorded_created_ident(
     rel_path: str,
     created_inodes: object,
-) -> bool:
+) -> tuple[int, int] | None:
     if not isinstance(created_inodes, dict):
-        return False
+        return None
     info = created_inodes.get(rel_path)
     if not isinstance(info, dict):
-        return False
+        return None
     rec_dev = info.get("st_dev")
     rec_ino = info.get("st_ino")
     if (
@@ -630,8 +811,17 @@ def _matches_created_inode(
         or isinstance(rec_ino, bool)
         or not isinstance(rec_ino, int)
     ):
-        return False
-    return st.st_dev == rec_dev and st.st_ino == rec_ino
+        return None
+    return (rec_dev, rec_ino)
+
+
+def _matches_created_inode(
+    st: os.stat_result,
+    rel_path: str,
+    created_inodes: object,
+) -> bool:
+    ident = _recorded_created_ident(rel_path, created_inodes)
+    return ident is not None and (st.st_dev, st.st_ino) == ident
 
 
 def _check_recovery_hashes(

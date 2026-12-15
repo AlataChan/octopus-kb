@@ -22,6 +22,17 @@ class WriteReceipt:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class TargetSnapshot:
+    """Single-read pre-image snapshot captured during ``prepare_ops``."""
+
+    exists: bool
+    raw_bytes: bytes | None
+    before_sha256: str | None
+    st_dev: int | None = None
+    st_ino: int | None = None
+
+
 @dataclass(slots=True)
 class PreparedWrite:
     """Adapter write plan prepared before audit-first commit."""
@@ -29,6 +40,7 @@ class PreparedWrite:
     content_by_path: dict[str, str]
     created: list[StorageRef] = field(default_factory=list)
     modified: list[StorageRef] = field(default_factory=list)
+    snapshots: dict[str, TargetSnapshot] = field(default_factory=dict)
 
 
 class KnowledgeStore(Protocol):

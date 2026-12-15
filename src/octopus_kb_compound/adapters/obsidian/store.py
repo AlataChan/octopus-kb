@@ -4,14 +4,13 @@ import errno
 import hashlib
 import os
 import stat
-import tempfile
 import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
 import yaml
 
-from octopus_kb_compound.adapters.base import PreparedWrite, WriteReceipt
+from octopus_kb_compound.adapters.base import PreparedWrite, TargetSnapshot, WriteReceipt
 from octopus_kb_compound.adapters.obsidian.codec import (
     canonical_page_to_markdown,
     page_record_to_canonical,
@@ -121,6 +120,7 @@ class ObsidianStore:
 
     def prepare_ops(self, ops: list[CanonicalOp]) -> PreparedWrite:
         content_by_path: dict[str, str] = {}
+        snapshots: dict[str, TargetSnapshot] = {}
         seen_create_keys: set[str] = set()
         planned_keys: set[str] = set()
         create_locators: set[str] = set()
@@ -130,7 +130,9 @@ class ObsidianStore:
                 dest = contained_destination(self.root, rel_path)
                 current = content_by_path.get(rel_path)
                 if current is None:
-                    current = dest.read_text(encoding="utf-8") if dest.exists() else ""
+                    snap = _snapshot_target(dest)
+                    snapshots[rel_path] = snap
+                    current = snap.raw_bytes.decode("utf-8") if snap.exists and snap.raw_bytes is not None else ""
                 if current and not current.endswith("\n"):
                     current += "\n"
                 content_by_path[rel_path] = current + op.entry + "\n"
@@ -149,6 +151,7 @@ class ObsidianStore:
                 seen_create_keys.add(key)
                 planned_keys.add(key)
                 create_locators.add(rel_path)
+                snapshots[rel_path] = TargetSnapshot(exists=False, raw_bytes=None, before_sha256=None)
                 content_by_path[rel_path] = canonical_page_to_markdown(op.page)
                 continue
 
@@ -157,7 +160,16 @@ class ObsidianStore:
                 dest = contained_destination(self.root, rel_path)
                 current = content_by_path.get(rel_path)
                 if current is None:
-                    current = read_utf8_raw(dest)
+                    snap = _snapshot_target(dest)
+                    if not snap.exists or snap.raw_bytes is None:
+                        raise FileNotFoundError(dest)
+                    snapshots[rel_path] = snap
+                    try:
+                        current = snap.raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise FrontmatterNotRoundTrippableError(
+                            "frontmatter_not_round_trippable"
+                        ) from exc
                 content_by_path[rel_path] = safe_add_alias_render(current, op.alias)
                 planned_keys.add(_normalize_target_key(rel_path))
                 continue
@@ -168,17 +180,16 @@ class ObsidianStore:
         modified: list[StorageRef] = []
         for rel_path in sorted(content_by_path):
             ref = storage_ref_from_path(rel_path)
-            dest = contained_destination(self.root, rel_path)
-            if rel_path in create_locators:
+            snap = snapshots[rel_path]
+            if rel_path in create_locators or not snap.exists:
                 created.append(ref)
-            elif dest.exists():
-                modified.append(ref)
             else:
-                created.append(ref)
+                modified.append(ref)
         return PreparedWrite(
             content_by_path=content_by_path,
             created=created,
             modified=modified,
+            snapshots=snapshots,
         )
 
     def apply_ops(
@@ -188,6 +199,8 @@ class ObsidianStore:
         prepared: PreparedWrite | None = None,
         staged_dir: Path | None = None,
     ) -> WriteReceipt:
+        from octopus_kb_compound.txn import _LEGACY_UNCHECKED, guarded_replace
+
         prepared = prepared or self.prepare_ops(ops)
         resolved_destinations = {
             rel_path: contained_destination(self.root, rel_path)
@@ -200,33 +213,30 @@ class ObsidianStore:
 
         for rel_path, content in prepared.content_by_path.items():
             destination = resolved_destinations[rel_path]
-            if self._expected_before_hashes is not None and rel_path in self._expected_before_hashes:
+            is_create = rel_path in created_paths
+            if is_create:
+                expected: object = "absent"
+            elif self._expected_before_hashes is not None and rel_path in self._expected_before_hashes:
                 expected_sha = self._expected_before_hashes[rel_path]
-                if rel_path in created_paths or expected_sha is None:
-                    if _destination_exists(destination):
-                        raise FileExistsError(f"stale_pre_image:{rel_path}")
-                else:
-                    try:
-                        dest_st = os.lstat(destination)
-                    except OSError as exc:
-                        raise RuntimeError(f"stale_pre_image:{rel_path}") from exc
-                    if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
-                        raise RuntimeError(f"stale_pre_image:{rel_path}")
-                    actual_sha = hashlib.sha256(destination.read_bytes()).hexdigest()
-                    if actual_sha != expected_sha:
-                        raise RuntimeError(f"stale_pre_image:{rel_path}")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if rel_path in created_paths:
-                if staged_dir is not None:
-                    dev_ino = _commit_create_from_staged(staged_dir / rel_path, destination)
-                else:
-                    dev_ino = _commit_create_text(destination, content)
-                if self._on_create_committed is not None:
-                    self._on_create_committed(rel_path, dev_ino[0], dev_ino[1])
-            elif staged_dir is not None:
-                os.replace(staged_dir / rel_path, destination)
+                expected = "absent" if expected_sha is None else expected_sha
+            elif rel_path in prepared.snapshots:
+                snap = prepared.snapshots[rel_path]
+                expected = "absent" if not snap.exists else snap.before_sha256
             else:
-                _atomic_write_text(destination, content)
+                expected = _LEGACY_UNCHECKED
+
+            payload = (
+                (staged_dir / rel_path).read_bytes()
+                if staged_dir is not None
+                else content.encode("utf-8")
+            )
+            outcome = guarded_replace(destination, expected, payload)
+            if not outcome.ok:
+                if is_create or expected == "absent":
+                    raise FileExistsError(f"stale_pre_image:{rel_path}")
+                raise RuntimeError(f"stale_pre_image:{rel_path}")
+            if is_create and self._on_create_committed is not None and outcome.dev_ino is not None:
+                self._on_create_committed(rel_path, outcome.dev_ino[0], outcome.dev_ino[1])
         return WriteReceipt(
             created=list(prepared.created),
             modified=list(prepared.modified),
@@ -444,6 +454,41 @@ _HARDLINK_FALLBACK_ERRNOS = frozenset(
 )
 
 
+def _snapshot_target(dest: Path) -> TargetSnapshot:
+    """Read ``dest`` once via ``O_NOFOLLOW`` and capture bytes, SHA-256, and inode identity."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(dest, flags)
+    except FileNotFoundError:
+        return TargetSnapshot(exists=False, raw_bytes=None, before_sha256=None)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise VaultRootError("symlink_in_path") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultRootError("outside_root")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    return TargetSnapshot(
+        exists=True,
+        raw_bytes=raw,
+        before_sha256=hashlib.sha256(raw).hexdigest(),
+        st_dev=st.st_dev,
+        st_ino=st.st_ino,
+    )
+
+
 def _normalize_target_key(rel_path: str) -> str:
     return unicodedata.normalize("NFC", PurePosixPath(rel_path).as_posix()).casefold()
 
@@ -492,63 +537,3 @@ def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int
                 destination.unlink(missing_ok=True)
             raise
     return dev_ino
-
-
-def _commit_create_from_staged(staged_file: Path, destination: Path) -> tuple[int, int]:
-    try:
-        staged_stat = os.lstat(staged_file)
-        os.link(staged_file, destination)
-        dev_ino = (staged_stat.st_dev, staged_stat.st_ino)
-    except OSError as exc:
-        if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
-            dev_ino = _exclusive_create_bytes(destination, staged_file.read_bytes())
-        else:
-            raise
-    staged_file.unlink(missing_ok=True)
-    return dev_ino
-
-
-def _commit_create_text(destination: Path, content: str) -> tuple[int, int]:
-    payload = content.encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{destination.stem}.",
-        suffix=".tmp",
-        dir=destination.parent,
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            tmp_stat = os.lstat(tmp_path)
-            os.link(tmp_path, destination)
-            dev_ino = (tmp_stat.st_dev, tmp_stat.st_ino)
-        except OSError as exc:
-            if exc.errno in _HARDLINK_FALLBACK_ERRNOS:
-                dev_ino = _exclusive_create_bytes(destination, payload)
-            else:
-                raise
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return dev_ino
-
-
-def _atomic_write_text(destination: Path, content: str) -> None:
-    payload = content.encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{destination.stem}.",
-        suffix=".tmp",
-        dir=destination.parent,
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, destination)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
