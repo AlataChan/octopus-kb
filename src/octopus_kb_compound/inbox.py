@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ from octopus_kb_compound.apply import (
     _rule_results_to_dicts,
     apply_proposal,
 )
+from octopus_kb_compound.proposals import safe_proposal_id
 from octopus_kb_compound.resolver import resolve_vault
 from octopus_kb_compound.validators.declarative import evaluate_chain, load_rules
 
@@ -39,6 +41,7 @@ def list_inbox(vault: Path | str) -> dict[str, Any]:
 
 
 def review_inbox(vault: Path | str, proposal_id: str) -> dict[str, Any]:
+    proposal_id = safe_proposal_id(proposal_id)
     root, proposal, _ = _load_inbox_proposal(vault, proposal_id)
     verdict = _evaluate(root, proposal, human_override=False)
     return {
@@ -54,6 +57,7 @@ def accept_inbox(
     approval: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> ApplyResult:
+    proposal_id = safe_proposal_id(proposal_id)
     root, proposal, inbox_path = _load_inbox_proposal(vault, proposal_id)
     verdict = _evaluate(root, proposal, human_override=True)
     if verdict.final != "pass":
@@ -85,6 +89,7 @@ def accept_inbox(
 
 
 def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, Any]:
+    proposal_id = safe_proposal_id(proposal_id)
     root, proposal, inbox_path = _load_inbox_proposal(vault, proposal_id)
     _write_rejection(root, proposal, source="human_rejected", reason=reason)
     inbox_path.unlink(missing_ok=True)
@@ -102,6 +107,7 @@ def _evaluate(root: Path, proposal: dict[str, Any], *, human_override: bool):
 
 
 def _load_inbox_proposal(vault: Path | str, proposal_id: str) -> tuple[Path, dict[str, Any], Path]:
+    proposal_id = safe_proposal_id(proposal_id)
     root = _require_vault(vault)
     path = _inbox_dir(root) / f"{proposal_id}.json"
     if not path.exists() or not path.is_file():
@@ -126,7 +132,14 @@ def _write_rejection(
 ) -> Path:
     rejection_dir = root / ".octopus-kb" / "rejections"
     rejection_dir.mkdir(parents=True, exist_ok=True)
-    target = rejection_dir / f"{proposal.get('id')}.json"
+    try:
+        safe_id = safe_proposal_id(proposal.get("id"))
+        filename = f"{safe_id}.json"
+    except ValidateInputError:
+        raw_bytes = json.dumps(proposal, sort_keys=True).encode("utf-8")
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        filename = f"invalid-{digest}.json"
+    target = rejection_dir / filename
     entry: dict[str, Any] = {
         "proposal_id": proposal.get("id"),
         "source": source,

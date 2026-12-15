@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from octopus_kb_compound.proposals import ValidateRuntimeError, safe_proposal_id
+
 
 def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
     """Return the audit entry for `proposal_id`, if one exists.
@@ -22,6 +24,7 @@ def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
     through this helper rather than deriving paths from the proposal id.
     """
 
+    proposal_id = safe_proposal_id(proposal_id)
     audit_dir = Path(vault) / ".octopus-kb" / "audit"
     if not audit_dir.exists():
         return None
@@ -29,8 +32,10 @@ def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
     for path in sorted(audit_dir.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidateRuntimeError(f"audit_unreadable:{path.name}") from exc
+        if not isinstance(data, dict):
+            raise ValidateRuntimeError(f"audit_unreadable:{path.name}")
         if data.get("proposal_id") == proposal_id:
             matches.append(path)
     if not matches:
@@ -51,6 +56,7 @@ def write_pending(
 ) -> Path:
     """Create a pending audit entry before the commit phase starts."""
 
+    proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
     audit_dir = root / ".octopus-kb" / "audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
@@ -74,6 +80,14 @@ def write_pending(
         "authority": authority,
         "outcome": None,
     }
+    if "file_hashes" in ledger:
+        entry["file_hashes"] = {
+            rel_path: {
+                "before_sha256": info.get("before_sha256"),
+                "after_sha256": info.get("after_sha256"),
+            }
+            for rel_path, info in ledger["file_hashes"].items()
+        }
     target = audit_dir / f"{timestamp}-{proposal_id}.json"
     _atomic_write_json(target, entry)
     return target

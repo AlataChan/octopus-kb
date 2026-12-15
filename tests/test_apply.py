@@ -347,9 +347,11 @@ def test_validate_rejects_proposal_with_unsupported_op(tmp_path):
 
 
 def test_recover_restores_modified_and_removes_created(tmp_path):
+    import hashlib
+
     vault = _seed(tmp_path)
-    staging = vault / ".octopus-kb" / "staging" / "p1"
-    backup = staging / "backup"
+    txn = vault / ".octopus-kb" / "txn" / "p1"
+    backup = txn / "backup"
     backup.mkdir(parents=True)
     (backup / "wiki").mkdir()
     (backup / "wiki" / "LOG.md").write_text("# Log\n", encoding="utf-8")
@@ -358,16 +360,26 @@ def test_recover_restores_modified_and_removes_created(tmp_path):
     (vault / "wiki" / "concepts").mkdir(exist_ok=True)
     (vault / "wiki" / "concepts" / "NewPage.md").write_text("junk", encoding="utf-8")
 
+    entry = _pending_audit_entry(
+        "p1",
+        modified=["wiki/LOG.md"],
+        created=["wiki/concepts/NewPage.md"],
+    )
+    entry["staging_path"] = ".octopus-kb/txn/p1"
+    entry["file_hashes"] = {
+        "wiki/LOG.md": {
+            "before_sha256": hashlib.sha256(b"# Log\n").hexdigest(),
+            "after_sha256": hashlib.sha256(b"# Partial\n").hexdigest(),
+        },
+        "wiki/concepts/NewPage.md": {
+            "before_sha256": None,
+            "after_sha256": hashlib.sha256(b"junk").hexdigest(),
+        },
+    }
     audit_dir = vault / ".octopus-kb" / "audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
     (audit_dir / "20260418000000-p1.json").write_text(
-        json.dumps(
-            _pending_audit_entry(
-                "p1",
-                modified=["wiki/LOG.md"],
-                created=["wiki/concepts/NewPage.md"],
-            )
-        ),
+        json.dumps(entry),
         encoding="utf-8",
     )
 
@@ -378,7 +390,7 @@ def test_recover_restores_modified_and_removes_created(tmp_path):
     assert rc == 0
     assert (vault / "wiki" / "LOG.md").read_text(encoding="utf-8") == "# Log\n"
     assert not (vault / "wiki" / "concepts" / "NewPage.md").exists()
-    assert not staging.exists()
+    assert not txn.exists()
     audit = json.loads((audit_dir / "20260418000000-p1.json").read_text(encoding="utf-8"))
     assert audit["status"] == "rolled_back"
 

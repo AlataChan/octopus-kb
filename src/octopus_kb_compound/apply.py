@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,7 +19,12 @@ from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.models import LintFinding, PageRecord
 from octopus_kb_compound.lineage import assess_lineage, canonicalize_sources, record_apply
-from octopus_kb_compound.proposals import load_proposal
+from octopus_kb_compound.proposals import (
+    ValidateInputError,
+    ValidateRuntimeError,
+    load_proposal,
+    safe_proposal_id,
+)
 from octopus_kb_compound.resolver import require_inside, resolve_vault
 from octopus_kb_compound.validators.declarative import (
     VaultState,
@@ -38,12 +45,7 @@ SEVERE_LINT_CODES = {
 }
 
 
-class ValidateInputError(ValueError):
-    """Raised for invalid user input or unsafe retry state."""
-
-
-class ValidateRuntimeError(RuntimeError):
-    """Raised for unexpected apply/runtime failures."""
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass
@@ -83,10 +85,35 @@ def validate_proposal_file(
     if not path.exists() or not path.is_file():
         raise ValidateInputError(f"Proposal file does not exist: {path}")
 
-    proposal = load_proposal(path)
-    proposal_id = str(proposal.get("id", ""))
-    if not proposal_id:
-        raise ValidateInputError("proposal is missing id")
+    raw_bytes = path.read_bytes()
+    try:
+        proposal = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidateInputError(f"Invalid proposal JSON: {exc}") from exc
+    if not isinstance(proposal, dict):
+        _write_decision(
+            root,
+            "rejections",
+            {"raw": None},
+            [],
+            status="rejected",
+            reason="invalid_proposal_id",
+            raw_bytes=raw_bytes,
+        )
+        raise ValidateInputError("invalid_proposal_id")
+    try:
+        proposal_id = safe_proposal_id(proposal.get("id"))
+    except ValidateInputError:
+        _write_decision(
+            root,
+            "rejections",
+            proposal,
+            [],
+            status="rejected",
+            reason="invalid_proposal_id",
+            raw_bytes=raw_bytes,
+        )
+        raise
 
     existing_audit = audit.find_entry(root, proposal_id)
     if existing_audit is not None:
@@ -124,7 +151,7 @@ def apply_proposal(
     now: datetime | None = None,
 ) -> ApplyResult:
     root = Path(vault)
-    proposal_id = str(proposal["id"])
+    proposal_id = safe_proposal_id(proposal.get("id"))
     canonicalize_sources(root, proposal)
     decision = assess_lineage(root, proposal, approval=approval, now=now)
     if not decision.allowed:
@@ -147,11 +174,14 @@ def apply_proposal(
 
     store = ObsidianStore(root)
     ops = operations_from_proposal(proposal)
-    staging = root / ".octopus-kb" / "staging" / proposal_id
-    if staging.exists():
-        shutil.rmtree(staging)
-    backup_dir = staging / "backup"
-    new_dir = staging / "new"
+    txn_root = root / ".octopus-kb" / "txn"
+    txn_dir = txn_root / proposal_id
+    if txn_dir.is_symlink():
+        raise ValidateInputError("invalid_staging_path")
+    if txn_dir.exists():
+        shutil.rmtree(txn_dir)
+    backup_dir = txn_dir / "backup"
+    new_dir = txn_dir / "new"
     backup_dir.mkdir(parents=True, exist_ok=True)
     new_dir.mkdir(parents=True, exist_ok=True)
 
@@ -159,25 +189,37 @@ def apply_proposal(
         prepared = store.prepare_ops(ops)
         created = [ref.locator for ref in prepared.created]
         modified = [ref.locator for ref in prepared.modified]
+        file_hashes: dict[str, dict[str, str | None]] = {}
         for rel_path, content in prepared.content_by_path.items():
             target = root / rel_path
+            staged_bytes = content.encode("utf-8")
+            after_sha = hashlib.sha256(staged_bytes).hexdigest()
             if target.exists():
+                before_bytes = target.read_bytes()
+                before_sha: str | None = hashlib.sha256(before_bytes).hexdigest()
                 backup_target = backup_dir / rel_path
                 backup_target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup_target)
+                backup_target.write_bytes(before_bytes)
+            else:
+                before_sha = None
+            file_hashes[rel_path] = {
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+            }
             staged_target = new_dir / rel_path
             staged_target.parent.mkdir(parents=True, exist_ok=True)
-            staged_target.write_text(content, encoding="utf-8")
+            staged_target.write_bytes(staged_bytes)
 
         if _introduces_severe_lint(root, prepared.content_by_path):
-            shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(txn_dir, ignore_errors=True)
             _write_decision(root, "rejections", proposal, [], status="rejected_post_lint", reason="post-apply lint failed")
             return ApplyResult(status="rejected_post_lint", verdict=verdict.final if verdict else None)
 
         ledger = {
             "created": sorted(created),
             "modified": sorted(modified),
-            "staging_path": staging.relative_to(root).as_posix(),
+            "staging_path": txn_dir.relative_to(root).as_posix(),
+            "file_hashes": file_hashes,
         }
         audit_path = audit.write_pending(
             root,
@@ -192,17 +234,25 @@ def apply_proposal(
 
         audit.mark_applied(audit_path, audit.vault_markdown_sha(root))
         record_apply(root, proposal_id, decision.authority, "applied")
-        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(txn_dir, ignore_errors=True)
         return ApplyResult(
             status="applied",
             verdict=verdict.final if verdict else None,
             audit_path=_rel(audit_path, root),
         )
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
     except Exception as exc:
         raise ValidateRuntimeError(str(exc)) from exc
 
 
-def recover_proposal(proposal_id: str, vault: Path | str) -> ApplyResult:
+def recover_proposal(
+    proposal_id: str,
+    vault: Path | str,
+    *,
+    force_legacy: bool = False,
+) -> ApplyResult:
+    proposal_id = safe_proposal_id(proposal_id)
     root = resolve_vault(vault)
     if not root.exists() or not root.is_dir():
         raise ValidateInputError(f"Vault is not a directory: {root}")
@@ -218,17 +268,52 @@ def recover_proposal(proposal_id: str, vault: Path | str) -> ApplyResult:
     if status != "pending":
         return ApplyResult(status="nothing_to_recover", audit_path=_rel(audit_path, root))
 
-    staging = root / entry.get("staging_path", "")
-    backup = staging / "backup"
-    for rel_path in entry.get("modified", []):
+    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(root, proposal_id, entry.get("staging_path"))
+    backup = txn_dir / "backup"
+
+    modified = entry.get("modified", [])
+    created = entry.get("created", [])
+    if not isinstance(modified, list) or not isinstance(created, list):
+        raise ValidateInputError("invalid_ledger_path")
+    _validate_recovery_paths(root, txn_dir, modified, created)
+
+    raw_hashes = entry.get("file_hashes")
+    has_hashes = _has_valid_file_hashes(raw_hashes, modified, created)
+    if not has_hashes:
+        if not force_legacy:
+            return ApplyResult(
+                status="recovery_refused",
+                audit_path=_rel(audit_path, root),
+                message="recovery_refused:legacy_ledger_requires_force_legacy",
+            )
+    else:
+        assert isinstance(raw_hashes, dict)
+        refusal = _check_recovery_hashes(root, backup, modified, created, raw_hashes)
+        if refusal is not None:
+            return ApplyResult(
+                status="recovery_refused",
+                audit_path=_rel(audit_path, root),
+                message=refusal,
+            )
+
+    for rel_path in modified:
         source = backup / rel_path
         destination = root / rel_path
         if source.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
-    for rel_path in entry.get("created", []):
+    for rel_path in created:
         (root / rel_path).unlink(missing_ok=True)
-    shutil.rmtree(staging, ignore_errors=True)
+
+    if is_legacy_dir:
+        for child_name in ("backup", "new"):
+            child = txn_dir / child_name
+            if child.exists() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+    else:
+        if txn_dir.exists() and not txn_dir.is_symlink():
+            shutil.rmtree(txn_dir, ignore_errors=True)
+
     audit.mark_rolled_back(audit_path)
     return ApplyResult(status="rolled_back", audit_path=_rel(audit_path, root))
 
@@ -266,22 +351,154 @@ def _severe_lint_signature(findings: list[LintFinding]) -> set[tuple[str, str, s
     }
 
 
-def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
+def _path_write_boundary_error(vault: Path, target: str) -> str | None:
+    if not isinstance(target, str) or not target or "\\" in target:
+        return f"operation target is invalid: {target!r}"
+    pure = PurePosixPath(target)
+    if pure.is_absolute():
+        return f"operation target is absolute: {target}"
+    if ".." in pure.parts or "." in pure.parts:
+        return f"operation target escapes vault: {target}"
+    if any(part.startswith(".") for part in pure.parts):
+        return f"operation target uses hidden path: {target}"
     root = vault.resolve()
+    resolved = (vault / target).resolve()
+    if not resolved.is_relative_to(root) or resolved == root:
+        return f"operation target is outside vault: {target}"
+    return None
+
+
+def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
     for op in proposal.get("operations", []):
         target = _op_target(op)
         if not target:
             continue
-        pure = PurePosixPath(target)
-        if pure.is_absolute():
-            return f"operation target is absolute: {target}"
-        if ".." in pure.parts:
-            return f"operation target escapes vault: {target}"
-        if any(part.startswith(".") for part in pure.parts):
-            return f"operation target uses hidden path: {target}"
-        resolved = (vault / target).resolve()
-        if not resolved.is_relative_to(root):
-            return f"operation target is outside vault: {target}"
+        err = _path_write_boundary_error(vault, target)
+        if err is not None:
+            return err
+    return None
+
+
+def _resolve_recovery_txn_dir(root: Path, proposal_id: str, raw_staging: object) -> tuple[Path, bool]:
+    expected_txn = f".octopus-kb/txn/{proposal_id}"
+    expected_legacy = f".octopus-kb/staging/{proposal_id}"
+    if raw_staging == expected_legacy:
+        is_legacy = True
+        base = root / ".octopus-kb" / "staging"
+    elif raw_staging == expected_txn:
+        is_legacy = False
+        base = root / ".octopus-kb" / "txn"
+    else:
+        raise ValidateInputError(f"invalid_staging_path: {raw_staging!r}")
+
+    txn_dir = base / proposal_id
+    if txn_dir.is_symlink():
+        raise ValidateInputError("invalid_staging_path")
+    base_resolved = base.resolve()
+    txn_resolved = txn_dir.resolve()
+    if not txn_resolved.is_relative_to(base_resolved) or txn_resolved == base_resolved:
+        raise ValidateInputError("invalid_staging_path")
+    return txn_dir, is_legacy
+
+
+def _has_symlink_component(base: Path, rel_parts: tuple[str, ...]) -> bool:
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _validate_recovery_paths(
+    root: Path,
+    txn_dir: Path,
+    modified: list[Any],
+    created: list[Any],
+) -> None:
+    root_resolved = root.resolve()
+    backup_resolved = (txn_dir / "backup").resolve()
+    for rel_path in [*modified, *created]:
+        if not isinstance(rel_path, str):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path!r}")
+        err = _path_write_boundary_error(root, rel_path)
+        if err is not None:
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        parts = PurePosixPath(rel_path).parts
+        if _has_symlink_component(root, parts):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        dest_resolved = (root / rel_path).resolve()
+        if not dest_resolved.is_relative_to(root_resolved) or dest_resolved == root_resolved:
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        if _has_symlink_component(txn_dir / "backup", parts):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        backup_target_resolved = (txn_dir / "backup" / rel_path).resolve()
+        if (
+            not backup_target_resolved.is_relative_to(backup_resolved)
+            or backup_target_resolved == backup_resolved
+        ):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _has_valid_file_hashes(
+    raw_hashes: object,
+    modified: list[str],
+    created: list[str],
+) -> bool:
+    if not isinstance(raw_hashes, dict):
+        return False
+    for rel_path in modified:
+        info = raw_hashes.get(rel_path)
+        if not isinstance(info, dict):
+            return False
+        if not _is_sha256(info.get("before_sha256")) or not _is_sha256(info.get("after_sha256")):
+            return False
+    for rel_path in created:
+        info = raw_hashes.get(rel_path)
+        if not isinstance(info, dict):
+            return False
+        if info.get("before_sha256") is not None or not _is_sha256(info.get("after_sha256")):
+            return False
+    return True
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _check_recovery_hashes(
+    root: Path,
+    backup: Path,
+    modified: list[str],
+    created: list[str],
+    file_hashes: dict[str, dict[str, str | None]],
+) -> str | None:
+    for rel_path in modified:
+        dest = root / rel_path
+        if dest.is_symlink() or not dest.is_file():
+            return f"recovery_refused:{rel_path}:changed_since_txn"
+        current_sha = _sha256_file(dest)
+        before_sha = file_hashes[rel_path]["before_sha256"]
+        after_sha = file_hashes[rel_path]["after_sha256"]
+        if current_sha not in (before_sha, after_sha):
+            return f"recovery_refused:{rel_path}:changed_since_txn"
+        if current_sha != before_sha:
+            source = backup / rel_path
+            if source.is_symlink() or not source.is_file() or _sha256_file(source) != before_sha:
+                return f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
+    for rel_path in created:
+        dest = root / rel_path
+        if dest.exists() or dest.is_symlink():
+            if dest.is_symlink() or not dest.is_file():
+                return f"recovery_refused:{rel_path}:changed_since_txn"
+            current_sha = _sha256_file(dest)
+            after_sha = file_hashes[rel_path]["after_sha256"]
+            if current_sha != after_sha:
+                return f"recovery_refused:{rel_path}:changed_since_txn"
     return None
 
 
@@ -300,10 +517,24 @@ def _write_decision(
     reason: str | None = None,
     authority: dict[str, Any] | None = None,
     outcome: str | None = None,
+    raw_bytes: bytes | None = None,
 ) -> Path:
     decision_dir = vault / ".octopus-kb" / directory
     decision_dir.mkdir(parents=True, exist_ok=True)
-    target = decision_dir / f"{proposal.get('id')}.json"
+    try:
+        proposal_id = safe_proposal_id(proposal.get("id"))
+        filename = f"{proposal_id}.json"
+    except ValidateInputError:
+        if directory != "rejections":
+            raise
+        digest_source = (
+            raw_bytes
+            if raw_bytes is not None
+            else json.dumps(proposal, sort_keys=True).encode("utf-8")
+        )
+        digest = hashlib.sha256(digest_source).hexdigest()[:16]
+        filename = f"invalid-{digest}.json"
+    target = decision_dir / filename
     payload = dict(proposal)
     payload["decision_status"] = status
     if rule_results:

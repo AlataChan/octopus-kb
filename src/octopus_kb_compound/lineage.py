@@ -24,6 +24,7 @@ from octopus_kb_compound.approvals import (
 )
 from octopus_kb_compound.envelope import revision_page_text
 from octopus_kb_compound.jsoncanon import canonical_bytes
+from octopus_kb_compound.proposals import safe_proposal_id
 
 
 MANAGED = ("part-propose", "revisions")
@@ -246,6 +247,7 @@ def proposal_sources(proposal: dict) -> list[dict]:
 
 def write_lineage(root: Path, proposal: dict) -> Path | None:
     """Write lineage when every managed source resolves. Otherwise write nothing."""
+    proposal_id = safe_proposal_id(proposal.get("id"))
     managed = _managed_items(root, proposal)
     if not managed:
         return None
@@ -257,12 +259,12 @@ def write_lineage(root: Path, proposal: dict) -> Path | None:
         sources.append(resolved)
     payload = {
         "schema_version": "lineage/0.1.0",
-        "proposal_id": str(proposal.get("id") or ""),
+        "proposal_id": proposal_id,
         "sources": sources,
     }
     directory = root / ".octopus-kb" / "lineage"
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"{payload['proposal_id']}.json"
+    target = directory / f"{proposal_id}.json"
     target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return target
 
@@ -283,9 +285,10 @@ def assess_lineage(
     approval: dict | None,
     now: datetime | None = None,
 ) -> LineageDecision:
+    proposal_id = safe_proposal_id(proposal.get("id"))
     moment = now or datetime.now(timezone.utc)
     managed = _managed_items(root, proposal)
-    path = root / ".octopus-kb" / "lineage" / f"{proposal.get('id')}.json"
+    path = root / ".octopus-kb" / "lineage" / f"{proposal_id}.json"
     if not managed:
         if path.is_file():
             return LineageDecision(False, "lineage_stale", {"kind": "missing"})
@@ -296,7 +299,7 @@ def assess_lineage(
         lineage = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return LineageDecision(False, "lineage_mismatch", {"kind": "missing"})
-    if lineage.get("proposal_id") != proposal.get("id"):
+    if lineage.get("proposal_id") != proposal_id:
         return LineageDecision(False, "lineage_mismatch", {"kind": "missing"})
     entries = {item.get("raw_path"): item for item in lineage.get("sources") or [] if isinstance(item, dict)}
     authority = {"kind": "unledgered"}
@@ -336,6 +339,7 @@ def file_sha256(root: Path, relpath: str) -> str:
 
 
 def record_apply(root: Path, proposal_id: str, authority: dict, outcome: str) -> None:
+    proposal_id = safe_proposal_id(proposal_id)
     directory = root / ".octopus-kb"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "apply-log.jsonl"

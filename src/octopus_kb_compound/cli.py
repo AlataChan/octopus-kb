@@ -146,6 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
     recover_parser = subparsers.add_parser("recover", help="Recover a proposal apply interrupted mid-commit.")
     recover_parser.add_argument("proposal_id")
     recover_parser.add_argument("--vault", required=True, type=Path)
+    recover_parser.add_argument(
+        "--force-legacy",
+        action="store_true",
+        help="Allow recovering a legacy pending audit entry without file hashes.",
+    )
 
     inbox_parser = subparsers.add_parser("inbox", help="List, review, accept, or reject deferred proposals.")
     inbox_parser.add_argument("--vault", required=True, type=Path)
@@ -478,7 +483,11 @@ def _main(argv: list[str] | None = None) -> int:
 
     if args.command == "recover":
         try:
-            result = recover_proposal(args.proposal_id, args.vault).to_dict()
+            result = recover_proposal(
+                args.proposal_id,
+                args.vault,
+                force_legacy=args.force_legacy,
+            ).to_dict()
         except ValidateInputError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -486,6 +495,8 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         _print_apply_result(result)
+        if result["status"] == "recovery_refused":
+            return 1
         return 0
 
     if args.command == "inbox":
