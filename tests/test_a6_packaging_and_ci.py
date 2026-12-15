@@ -123,6 +123,13 @@ def test_ci_workflow_covers_matrix_mcp_ruff_and_wheel_smoke():
     for needle in (
         "pytest mcp/tests",
         "ruff check --select F",
+        "setuptools>=68",
+        'Path("vault").resolve()',
+        "two.docx",
+        "alt.docx",
+        "one.pdf",
+        "images_dropped: 2",
+        "images_dropped: unknown",
         "--help",
         "lint",
         "validate",
@@ -132,6 +139,20 @@ def test_ci_workflow_covers_matrix_mcp_ruff_and_wheel_smoke():
         "wheel",
     ):
         assert needle in raw, f"CI workflow missing {needle!r}"
+
+
+def test_pyproject_declares_build_backend_in_dev_and_narrow_ruff_ignore():
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    build_requires = set(data["build-system"]["requires"])
+    dev_deps = set(data["project"]["optional-dependencies"]["dev"])
+    assert build_requires.issubset(dev_deps), (
+        f"dev extra must include declared build backend {sorted(build_requires)} for non-isolated builds"
+    )
+    ignores = data.get("tool", {}).get("ruff", {}).get("lint", {}).get("per-file-ignores", {})
+    assert ignores.get("src/octopus_kb_compound/lineage.py") == ["F841"]
+    assert (REPO_ROOT / "tests" / "fixtures" / "one.pdf").is_file()
+    assert (REPO_ROOT / "tests" / "fixtures" / "two.docx").is_file()
+    assert (REPO_ROOT / "tests" / "fixtures" / "alt.docx").is_file()
 
 
 def test_changelog_documents_pptx_unsupported():

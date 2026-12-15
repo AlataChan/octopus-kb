@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "setuptools>=68", "wheel"]
 ingest = ["markitdown[docx,pdf]>=0.1.5"]
 
 [project.scripts]
@@ -39,3 +39,7 @@ octopus_kb_compound = [
   "validators/*.yaml",
 ]
 "octopus_kb_compound.validators" = ["*.yaml"]
+
+[tool.ruff.lint.per-file-ignores]
+# Governance freeze (§9.4): src/octopus_kb_compound/lineage.py is frozen; keep F841 ignored narrowly here.
+"src/octopus_kb_compound/lineage.py" = ["F841"]

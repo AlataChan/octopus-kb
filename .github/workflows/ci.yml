@@ -18,7 +18,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip wheel
+          python -m pip install --upgrade pip "setuptools>=68" wheel
           python -m pip install -e '.[dev]'
           python -m pip install -e mcp
           python -m pip install ruff
@@ -31,6 +31,8 @@ jobs:
       - name: Build wheel and run outside-checkout smoke checks
         run: |
           SMOKE="$(mktemp -d)"
+          mkdir -p "$SMOKE/fixtures"
+          cp tests/fixtures/two.docx tests/fixtures/alt.docx tests/fixtures/one.pdf "$SMOKE/fixtures/"
           python -m pip wheel --no-deps --no-build-isolation -w "$SMOKE/dist" .
           WHL="$(find "$SMOKE/dist" -name 'octopus_kb-*.whl' -print -quit)"
           python -m venv "$SMOKE/venv"
@@ -41,6 +43,7 @@ jobs:
           "$SMOKE/venv/bin/python" -I - <<'PY'
           import hashlib, json, subprocess, sys, zipfile
           from pathlib import Path
+          import yaml
           import octopus_kb_compound
           from octopus_kb_compound import llm
           from octopus_kb_compound.propose import propose_from_raw
@@ -49,7 +52,7 @@ jobs:
           assert Path(octopus_kb_compound.__file__).resolve().is_relative_to(prefix)
           kb_bin = str(prefix / "bin" / "octopus-kb")
 
-          vault = Path("vault")
+          vault = Path("vault").resolve()
           (vault / "wiki").mkdir(parents=True)
           (vault / "raw").mkdir(parents=True)
           (vault / "AGENTS.md").write_text(
@@ -155,5 +158,35 @@ jobs:
               )
           subprocess.run([kb_bin, "ingest-file", str(tiny_docx), "--vault", str(vault)], check=True)
           assert (vault / "raw" / "tiny.md").is_file()
+
+          fixtures = Path("fixtures").resolve()
+          for docx_name in ("two.docx", "alt.docx"):
+              docx_fixture = fixtures / docx_name
+              proc = subprocess.run(
+                  [kb_bin, "ingest-file", str(docx_fixture), "--vault", str(vault)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert "images_dropped: 2" in proc.stdout, proc.stdout
+              assert proc.stderr.strip(), f"expected image-loss warning for {docx_name}"
+              out_md = Path(proc.stdout.splitlines()[0].strip())
+              fm = yaml.safe_load(out_md.read_text(encoding="utf-8").split("---\n", 2)[1])
+              assert fm["images_dropped"] == 2
+              assert fm["source_sha256"] == hashlib.sha256(docx_fixture.read_bytes()).hexdigest()
+
+          pdf_fixture = fixtures / "one.pdf"
+          pdf_proc = subprocess.run(
+              [kb_bin, "ingest-file", str(pdf_fixture), "--vault", str(vault)],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          assert "images_dropped: unknown" in pdf_proc.stdout, pdf_proc.stdout
+          assert pdf_proc.stderr.strip(), "expected image-loss warning for one.pdf"
+          pdf_md = Path(pdf_proc.stdout.splitlines()[0].strip())
+          pdf_fm = yaml.safe_load(pdf_md.read_text(encoding="utf-8").split("---\n", 2)[1])
+          assert pdf_fm["images_dropped"] == "unknown"
+          assert pdf_fm["source_sha256"] == hashlib.sha256(pdf_fixture.read_bytes()).hexdigest()
           PY
           "$SMOKE/venv/bin/octopus-kb" eval run --tasks "$SMOKE/suite.yaml" --out "$SMOKE/eval-out-cli"

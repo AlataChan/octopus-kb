@@ -7,7 +7,7 @@ def test_run_suite_writes_per_task_json_and_summary(tmp_path):
 
     tasks_file = Path("eval/tasks.yaml")  # committed by prior task
     out = tmp_path / "run"
-    summary = run_suite(tasks_file, out)
+    run_suite(tasks_file, out)
     assert (out / "fact-001.json").exists()
     assert (out / "summary.md").exists()
     data = json.loads((out / "fact-001.json").read_text(encoding="utf-8"))

@@ -1,8 +1,6 @@
 import json
 from pathlib import Path
 
-import pytest
-
 
 def _load_schema():
     path = Path(__file__).resolve().parent.parent / "schemas" / "page-meta.json"

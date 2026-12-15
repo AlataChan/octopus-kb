@@ -1,6 +1,3 @@
-from pathlib import Path
-
-
 def test_validate_frontmatter_returns_empty_for_valid_concept():
     from octopus_kb_compound.schema import validate_frontmatter
 
@@ -18,7 +15,7 @@ def test_validate_frontmatter_returns_empty_for_valid_concept():
 
 
 def test_validate_frontmatter_reports_missing_required_field():
-    from octopus_kb_compound.schema import SchemaFinding, validate_frontmatter
+    from octopus_kb_compound.schema import validate_frontmatter
 
     findings = validate_frontmatter({"type": "concept", "lang": "en", "role": "concept"})
     codes = {f.code for f in findings}
