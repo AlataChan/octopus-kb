@@ -222,7 +222,9 @@ def apply_proposal(
     now: datetime | None = None,
 ) -> ApplyResult:
     safe_proposal_id(proposal.get("id"))
-    root = Path(vault)
+    root = resolve_vault(vault)
+    if not root.exists() or not root.is_dir():
+        raise ValidateInputError(f"Vault is not a directory: {root}")
     with _vault_apply_lock(root):
         return _apply_locked(
             root,
@@ -244,6 +246,7 @@ def _apply_locked(
     now: datetime | None = None,
     human_override: bool = False,
     from_validate: bool = False,
+    from_inbox: bool = False,
 ) -> ApplyResult:
     proposal_id = safe_proposal_id(proposal.get("id"))
 
@@ -297,27 +300,14 @@ def _apply_locked(
     )
     rule_results = _rule_results_to_dicts(evaluated)
     if evaluated.final == "reject":
-        if not from_validate:
-            rejecting_ids = {r.rule_id for r in evaluated.rule_results if r.verdict == "reject"}
-            if rejecting_ids & {"safety.path_escape", "safety.forbidden_area"}:
-                boundary_error = _write_boundary_error(root, proposal)
-                if boundary_error is not None:
-                    _write_decision(
-                        root,
-                        "rejections",
-                        proposal,
-                        rule_results,
-                        status="rejected_write_boundary",
-                        reason=boundary_error,
-                    )
-                    return ApplyResult(
-                        status="rejected_write_boundary",
-                        verdict=evaluated.final,
-                        rule_results=rule_results,
-                        message=boundary_error,
-                    )
-        _write_decision(root, "rejections", proposal, rule_results, status="rejected")
-        return ApplyResult(status="rejected", verdict=evaluated.final, rule_results=rule_results)
+        return _handle_hard_reject(
+            root,
+            proposal,
+            evaluated,
+            rule_results,
+            from_validate=from_validate,
+            from_inbox=from_inbox,
+        )
     if evaluated.final == "defer":
         _write_decision(root, "inbox", proposal, rule_results, status="deferred")
         return ApplyResult(status="deferred", verdict=evaluated.final, rule_results=rule_results)
@@ -544,6 +534,54 @@ def _op_target(op: dict[str, Any]) -> str | None:
     return target if isinstance(target, str) else None
 
 
+def _handle_hard_reject(
+    root: Path,
+    proposal: dict[str, Any],
+    evaluated: Verdict,
+    rule_results: list[dict[str, str]],
+    *,
+    from_validate: bool,
+    from_inbox: bool,
+) -> ApplyResult:
+    """Single terminal handler for every hard rule rejection under the vault lock."""
+    if from_inbox:
+        _write_decision(
+            root,
+            "rejections",
+            proposal,
+            rule_results,
+            status="rejected",
+            reason="blocked_by_hard_reject",
+        )
+        return ApplyResult(
+            status="rejected",
+            verdict=evaluated.final,
+            rule_results=rule_results,
+            message="blocked_by_hard_reject",
+        )
+    if not from_validate:
+        rejecting_ids = {r.rule_id for r in evaluated.rule_results if r.verdict == "reject"}
+        if rejecting_ids & {"safety.path_escape", "safety.forbidden_area"}:
+            boundary_error = _write_boundary_error(root, proposal)
+            if boundary_error is not None:
+                _write_decision(
+                    root,
+                    "rejections",
+                    proposal,
+                    rule_results,
+                    status="rejected_write_boundary",
+                    reason=boundary_error,
+                )
+                return ApplyResult(
+                    status="rejected_write_boundary",
+                    verdict=evaluated.final,
+                    rule_results=rule_results,
+                    message=boundary_error,
+                )
+    _write_decision(root, "rejections", proposal, rule_results, status="rejected")
+    return ApplyResult(status="rejected", verdict=evaluated.final, rule_results=rule_results)
+
+
 def _write_decision(
     vault: Path,
     directory: str,
@@ -556,7 +594,7 @@ def _write_decision(
     outcome: str | None = None,
     raw_bytes: bytes | None = None,
 ) -> Path:
-    decision_dir = require_control_dir(vault, directory, create=True)
+    decision_dir = require_control_dir(vault, directory, create=True, sync_parent=True)
     try:
         proposal_id = safe_proposal_id(proposal.get("id"))
         check_casefold_dir_collision(decision_dir, proposal_id, suffix=".json")
@@ -579,7 +617,7 @@ def _write_decision(
     if rule_results:
         payload["rule_results"] = rule_results
         payload["rule_id"] = rule_results[0]["rule_id"]
-        payload["reason"] = rule_results[0]["reason"]
+        payload["reason"] = reason if reason is not None else rule_results[0]["reason"]
     elif reason is not None:
         payload["reason"] = reason
     if authority is not None:
@@ -588,6 +626,7 @@ def _write_decision(
         payload["outcome"] = outcome
     raw_payload = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     atomic_write_bytes(target, raw_payload)
+    fsync_dir(decision_dir)
     return target
 
 

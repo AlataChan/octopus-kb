@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.resources as resources
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -74,6 +75,17 @@ def test_pyproject_declares_package_data_and_docx_pdf_ingest_extra():
 
 
 def test_built_wheel_contains_all_runtime_resources(tmp_path):
+    src_copy = tmp_path / "src_tree"
+    src_copy.mkdir()
+    shutil.copytree(
+        REPO_ROOT / "src",
+        src_copy / "src",
+        ignore=shutil.ignore_patterns("*.egg-info", "__pycache__", "*.pyc"),
+    )
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        candidate = REPO_ROOT / name
+        if candidate.exists():
+            shutil.copy2(candidate, src_copy / name)
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     proc = subprocess.run(
@@ -87,7 +99,7 @@ def test_built_wheel_contains_all_runtime_resources(tmp_path):
             "--no-cache-dir",
             "-w",
             str(dist_dir),
-            str(REPO_ROOT),
+            str(src_copy),
         ],
         capture_output=True,
         text=True,

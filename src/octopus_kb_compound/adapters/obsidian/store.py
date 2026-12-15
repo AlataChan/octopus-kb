@@ -244,12 +244,28 @@ class ObsidianStore:
 
 
 class _UniqueKeyBaseLoader(yaml.BaseLoader):
-    """PyYAML BaseLoader subclass that rejects duplicate mapping keys."""
+    """PyYAML BaseLoader subclass that rejects duplicate or unhashable mapping keys."""
 
     def construct_mapping(self, node, deep: bool = False):
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
         mapping: dict = {}
         for key_node, value_node in node.value:
             key = self.construct_object(key_node, deep=deep)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unacceptable key (unhashable)",
+                    key_node.start_mark,
+                ) from exc
             if key in mapping:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",

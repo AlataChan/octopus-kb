@@ -247,7 +247,7 @@ def guarded_unlink(
 _THREAD_LOCKS = threading.local()
 
 
-def _held_vault_locks() -> set[str]:
+def _held_vault_locks() -> set[tuple[int, int]]:
     held = getattr(_THREAD_LOCKS, "held", None)
     if held is None:
         held = set()
@@ -268,10 +268,6 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         raise ValidateRuntimeError(str(exc)) from exc
 
     lock_path = lock_dir / "apply.lock"
-    lock_key = lock_path.resolve().as_posix()
-    held = _held_vault_locks()
-    if lock_key in held:
-        raise ValidateRuntimeError("vault_lock_already_held")
     try:
         st = os.lstat(lock_path)
     except FileNotFoundError:
@@ -308,6 +304,10 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
             raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
         if fst.st_nlink > 1:
             raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+        lock_key = (fst.st_dev, fst.st_ino)
+        held = _held_vault_locks()
+        if lock_key in held:
+            raise ValidateRuntimeError("vault_lock_already_held")
         fcntl.flock(fd, fcntl.LOCK_EX)
         held.add(lock_key)
         try:

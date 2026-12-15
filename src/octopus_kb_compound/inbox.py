@@ -10,14 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from octopus_kb_compound import audit
 from octopus_kb_compound.apply import (
     ApplyResult,
     ValidateInputError,
     _apply_locked,
     _build_vault_state,
     _builtins_rules_path,
-    _rel,
     _rule_results_to_dicts,
     _vault_apply_lock,
 )
@@ -25,6 +23,7 @@ from octopus_kb_compound.proposals import safe_proposal_id
 from octopus_kb_compound.resolver import (
     atomic_write_bytes,
     check_casefold_dir_collision,
+    fsync_dir,
     require_control_dir,
     resolve_vault,
 )
@@ -119,47 +118,18 @@ def accept_inbox(
         if _is_deferred_request(raw_record, inbox_path.stem):
             raise ValidateInputError(f"deferred_request cannot be applied: {proposal_id}")
 
-        existing_audit = audit.find_entry(root, proposal_id)
-        if existing_audit is not None:
-            entry = _read_json(existing_audit)
-            status = entry.get("status")
-            if status == "pending":
-                raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
-            if status == "applied":
-                inbox_path.unlink(missing_ok=True)
-                return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
-            if status != "rolled_back":
-                raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
-
         proposal = _strip_annotations(raw_record)
-        verdict = _evaluate(root, proposal, human_override=True)
-        if verdict.final != "pass":
-            _write_rejection(
-                root,
-                proposal,
-                source="blocked_by_hard_reject",
-                reason="blocked_by_hard_reject",
-                rule_results=_rule_results_to_dicts(verdict),
-            )
-            inbox_path.unlink(missing_ok=True)
-            return ApplyResult(
-                status="rejected",
-                verdict=verdict.final,
-                rule_results=_rule_results_to_dicts(verdict),
-                message="blocked_by_hard_reject",
-            )
-
         result = _apply_locked(
             root,
             proposal,
-            verdict=verdict,
-            override={"overridden_rules": verdict.overridden_rules},
             approval=approval,
             now=now,
             human_override=True,
+            from_inbox=True,
         )
-        if result.status in ("applied", "already_applied"):
+        if result.status in ("applied", "already_applied") or result.verdict == "reject":
             inbox_path.unlink(missing_ok=True)
+            fsync_dir(inbox_path.parent)
         else:
             updated = dict(raw_record)
             updated["last_attempt"] = {
@@ -168,6 +138,7 @@ def accept_inbox(
                 "message": result.message,
             }
             _atomic_write_json(inbox_path, updated)
+            fsync_dir(inbox_path.parent)
         return result
 
 
@@ -179,6 +150,7 @@ def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, 
         proposal = _strip_annotations(raw_record)
         _write_rejection(root, proposal, source="human_rejected", reason=reason)
         inbox_path.unlink(missing_ok=True)
+        fsync_dir(inbox_path.parent)
     return {"status": "rejected", "proposal_id": proposal_id, "reason": reason}
 
 
@@ -235,7 +207,7 @@ def _write_rejection(
     reason: str,
     rule_results: list[dict[str, str]] | None = None,
 ) -> Path:
-    rejection_dir = require_control_dir(root, "rejections", create=True)
+    rejection_dir = require_control_dir(root, "rejections", create=True, sync_parent=True)
     try:
         safe_id = safe_proposal_id(proposal.get("id"))
         check_casefold_dir_collision(rejection_dir, safe_id, suffix=".json")
@@ -257,6 +229,7 @@ def _write_rejection(
     if rule_results:
         entry["rule_results"] = rule_results
     _atomic_write_json(target, entry)
+    fsync_dir(rejection_dir)
     return target
 
 

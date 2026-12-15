@@ -10,7 +10,9 @@
 
 ### Known limitations
 
-- **Threat model boundary (directory swaps):** `v0.6.1` defends against crashes at any point, cooperating `octopus-kb` processes, pre-planted symlinks or hard links in cloned/synced vaults (including inside `.octopus-kb/`), concurrent user edits in an editor, and case-insensitive filesystems (APFS). A hostile local process racing directory swaps between our path check and our filesystem syscall (e.g. swapping a checked subdirectory under `wiki/` for a symlink to `raw/` immediately before `os.replace`, tracked as xfail `test_wiki_swap`) is out of scope; `openat`/dirfd directory pinning is not implemented.
+- **Threat model guarantee and boundaries:** `octopus-kb` guarantees it never silently loses bytes it did not write; any conflict detected before a mutation is preserved and reported (`rolled_back_with_conflicts` with retained conflicting backups). In scope: crashes at any point, cooperating `octopus-kb` processes, vaults cloned or synced with pre-planted symlinks or hard links anywhere (including inside `.octopus-kb/`), concurrent user edits in an editor, case-insensitive filesystems (APFS), and I/O errors. Explicitly out of scope:
+  - **(a) Hostile concurrent directory swaps:** A hostile local process racing directory swaps between our path check and our filesystem syscall (e.g. swapping a checked subdirectory under `wiki/` for a symlink to `raw/` immediately before `os.replace`, tracked as xfail `test_wiki_swap`); `openat`/dirfd directory pinning is not implemented.
+  - **(b) Irreducible POSIX compare-then-mutate window:** A concurrent write landing in the irreducible window between our final comparison (SHA-256 content check or `(st_dev, st_ino)` identity check, performed *after* temp file preparation and `fsync`) and the immediately following `os.replace` / `os.unlink` syscall (tracked as xfail `test_write_in_irreducible_replace_window_xfail`). POSIX has no compare-and-swap for regular files, and git and text editors share this window; every mutation prepares and fsyncs its temp file first so writes landing before the final comparison are always detected.
 
 ## [0.6.0] - 2026-04-18
 
