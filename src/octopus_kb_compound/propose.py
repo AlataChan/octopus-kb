@@ -24,10 +24,12 @@ from octopus_kb_compound.controls import (
 )
 from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import (
     VaultRootError,
     atomic_write_bytes,
     deployment_tenant,
+    fsync_dir,
     is_revision_tree,
     require_control_dir,
     require_inside,
@@ -265,19 +267,28 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
         binding = trusted_part_binding(root, relpath, proposed=part)
     except PartBindingError as exc:
         raise ProposeInputError(exc.reason) from exc
-    source_candidate = root / (binding.raw_path if binding is not None else relpath)
-    part_dir = root / ".octopus-kb" / "part-propose"
-    if part_dir.is_symlink() or source_candidate.is_symlink():
+    source_rel = binding.raw_path if binding is not None else relpath
+    source_candidate = root / source_rel
+    try:
+        rel_parts = Path(source_rel).parts
+        if len(rel_parts) >= 2 and rel_parts[0] == ".octopus-kb":
+            require_control_dir(root, *rel_parts[1:-1], create=True)
+        else:
+            require_control_dir(root, "part-propose", create=True)
+    except ValidateInputError as exc:
+        raise ProposeInputError(str(exc)) from exc
+    if source_candidate.is_symlink():
         raise ProposeInputError("unmanaged_part")
     require_inside(root, source_candidate.parent)
     source = require_inside(root, source_candidate)
-    source.parent.mkdir(parents=True, exist_ok=True)
     if binding is None:
-        source.write_text(str(part.get("body") or ""), encoding="utf-8")
+        payload = str(part.get("body") or "").encode("utf-8")
         provenance = claimed
     else:
-        source.write_bytes(binding.raw_bytes)
+        payload = binding.raw_bytes
         provenance = str(binding.part.get("part_digest") or claimed)
+    atomic_write_bytes(source, payload)
+    fsync_dir(source.parent)
     if managed_source(root, source) is None:
         raise ProposeInputError("unmanaged_part")
     return propose_from_raw(source, root, profile_name=profile_name, provenance=provenance)

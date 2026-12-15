@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -20,6 +21,7 @@ from octopus_kb_compound import audit
 from octopus_kb_compound.adapters.obsidian.store import (
     FrontmatterNotRoundTrippableError,
     ObsidianStore,
+    read_utf8_raw,
     safe_add_alias_render,
 )
 from octopus_kb_compound.canonical import _canonical_pages_by_key
@@ -92,11 +94,26 @@ class ApplyResult:
         return data
 
 
+_THREAD_LOCKS = threading.local()
+
+
+def _held_vault_locks() -> set[str]:
+    held = getattr(_THREAD_LOCKS, "held", None)
+    if held is None:
+        held = set()
+        _THREAD_LOCKS.held = held
+    return held
+
+
 @contextmanager
 def _vault_apply_lock(root: Path) -> Iterator[None]:
     """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points."""
     lock_dir = require_control_dir(root, "locks", create=True)
     lock_path = lock_dir / "apply.lock"
+    lock_key = lock_path.resolve().as_posix()
+    held = _held_vault_locks()
+    if lock_key in held:
+        raise ValidateRuntimeError("vault_lock_already_held")
     try:
         st = os.lstat(lock_path)
     except FileNotFoundError:
@@ -112,9 +129,11 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         raise ValidateInputError("control_dir_symlink:.octopus-kb/locks/apply.lock") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(lock_key)
         try:
             yield
         finally:
+            held.discard(lock_key)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
@@ -797,7 +816,10 @@ def _add_alias_ops_round_trippable(root: Path, proposal: dict[str, Any]) -> bool
         else:
             if not dest.is_file():
                 continue
-            current = dest.read_text(encoding="utf-8")
+            try:
+                current = read_utf8_raw(dest)
+            except FrontmatterNotRoundTrippableError:
+                return False
         try:
             simulated[target] = safe_add_alias_render(current, alias)
         except FrontmatterNotRoundTrippableError:

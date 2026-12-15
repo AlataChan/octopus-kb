@@ -173,9 +173,12 @@ def accept_inbox(
 
 def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, Any]:
     proposal_id = safe_proposal_id(proposal_id)
-    root, proposal, inbox_path = _load_inbox_proposal(vault, proposal_id)
-    _write_rejection(root, proposal, source="human_rejected", reason=reason)
-    inbox_path.unlink(missing_ok=True)
+    root = _require_vault(vault)
+    with _vault_apply_lock(root):
+        raw_record, inbox_path = _read_inbox_record(root, proposal_id)
+        proposal = _strip_annotations(raw_record)
+        _write_rejection(root, proposal, source="human_rejected", reason=reason)
+        inbox_path.unlink(missing_ok=True)
     return {"status": "rejected", "proposal_id": proposal_id, "reason": reason}
 
 
@@ -201,7 +204,17 @@ def _read_inbox_record(root: Path, proposal_id: str) -> tuple[dict[str, Any], Pa
         raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
     if not stat.S_ISREG(st.st_mode):
         raise ValidateInputError(f"Inbox proposal does not exist: {proposal_id}")
-    return _read_json(path), path
+    raw = _read_json(path)
+    if not isinstance(raw, dict):
+        raise ValidateInputError("inbox_id_mismatch")
+    record_id = raw.get("id")
+    if not isinstance(record_id, str) or not record_id:
+        raise ValidateInputError("inbox_id_mismatch")
+    if record_id.casefold() != path.stem.casefold():
+        raise ValidateInputError("inbox_id_mismatch")
+    if record_id != path.stem:
+        raise ValidateInputError("proposal_id_casefold_collision")
+    return raw, path
 
 
 def _load_inbox_proposal(vault: Path | str, proposal_id: str) -> tuple[Path, dict[str, Any], Path]:

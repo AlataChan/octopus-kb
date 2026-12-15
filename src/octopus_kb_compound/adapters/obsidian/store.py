@@ -157,7 +157,7 @@ class ObsidianStore:
                 dest = contained_destination(self.root, rel_path)
                 current = content_by_path.get(rel_path)
                 if current is None:
-                    current = dest.read_text(encoding="utf-8")
+                    current = read_utf8_raw(dest)
                 content_by_path[rel_path] = safe_add_alias_render(current, op.alias)
                 planned_keys.add(_normalize_target_key(rel_path))
                 continue
@@ -233,19 +233,56 @@ class ObsidianStore:
         )
 
 
+class _UniqueKeyBaseLoader(yaml.BaseLoader):
+    """PyYAML BaseLoader subclass that rejects duplicate mapping keys."""
+
+    def construct_mapping(self, node, deep: bool = False):
+        mapping: dict = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+_UniqueKeyBaseLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _UniqueKeyBaseLoader.construct_mapping,
+)
+
+
+def read_utf8_raw(path: Path) -> str:
+    """Read UTF-8 text without universal-newline translation so CRLF is preserved."""
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
+
+
 def _split_frontmatter_raw(text: str) -> tuple[str, str]:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if not normalized.startswith("---\n"):
+    if text.startswith("---\r\n"):
+        pos = 5
+    elif text.startswith("---\n"):
+        pos = 4
+    else:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
-    pos = 4
+
+    fm_start = pos
     while True:
-        nl = normalized.find("\n", pos)
+        nl = text.find("\n", pos)
         if nl == -1:
-            if normalized[pos:] == "---":
-                return normalized[4:pos], ""
+            if text[pos:] == "---":
+                return text[fm_start:pos], ""
             raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
-        if normalized[pos:nl] == "---":
-            return normalized[4:pos], normalized[nl + 1 :]
+        line_end = nl - 1 if nl > pos and text[nl - 1] == "\r" else nl
+        if text[pos:line_end] == "---":
+            return text[fm_start:pos], text[nl + 1 :]
         pos = nl + 1
 
 
@@ -304,7 +341,7 @@ def safe_add_alias_render(original: str, alias: str) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     try:
-        orig_fm = yaml.load(orig_fm_text, Loader=yaml.BaseLoader)
+        orig_fm = yaml.load(orig_fm_text, Loader=_UniqueKeyBaseLoader)
     except yaml.YAMLError as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
     if not isinstance(orig_fm, dict):
@@ -340,13 +377,13 @@ def safe_add_alias_render(original: str, alias: str) -> str:
 
     cand_fm_text, cand_body = _split_frontmatter_raw(candidate)
     try:
-        cand_fm = yaml.load(cand_fm_text, Loader=yaml.BaseLoader)
+        cand_fm = yaml.load(cand_fm_text, Loader=_UniqueKeyBaseLoader)
     except yaml.YAMLError as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
     if not isinstance(cand_fm, dict):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
-    if cand_body != orig_body:
+    if cand_body.encode("utf-8") != orig_body.encode("utf-8"):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
     if cand_fm.get("aliases") != expected_aliases:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
@@ -499,16 +536,16 @@ def _commit_create_text(destination: Path, content: str) -> tuple[int, int]:
 
 
 def _atomic_write_text(destination: Path, content: str) -> None:
+    payload = content.encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{destination.stem}.",
         suffix=".tmp",
         dir=destination.parent,
-        text=True,
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, destination)
