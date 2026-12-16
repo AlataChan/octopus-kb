@@ -711,7 +711,21 @@ def _print_neighbors_result(result: dict) -> None:
 def _load_approval(path: Path | None) -> dict | None:
     if path is None:
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        raise ValidateInputError(f"Approval file does not exist: {path}") from exc
+    except OSError as exc:
+        raise ValidateRuntimeError(f"Cannot read approval file {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValidateInputError(f"Invalid approval JSON: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidateInputError(f"Invalid approval JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValidateInputError("Invalid approval JSON: expected JSON object")
+    return data
 
 
 _UNRESOLVED_RESULT_STATUSES = frozenset(
@@ -772,6 +786,9 @@ def _print_inbox_result(result: dict) -> None:
         print(f"verdict\t{result['current_verdict']}")
         if "status" in result:
             print(f"status\t{result['status']}")
+        preflight_info = result.get("preflight")
+        if isinstance(preflight_info, dict) and preflight_info.get("status"):
+            print(f"accept_preflight\t{preflight_info['status']}")
         if result.get("message"):
             print(f"message\t{result['message']}")
         if result.get("open_transaction") is not None:

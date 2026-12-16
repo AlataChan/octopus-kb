@@ -44,7 +44,7 @@ _VALID_TEXT_F4_MODES = frozenset({"observe", "enforce"})
 _D, _AN = r"[0-9\uff10-\uff19]", r"A-Za-z0-9\uff10-\uff19"
 # Explicit boundaries (never \b / \w, which treat CJK characters as word chars).
 _EMAIL_RE = re.compile(
-    rf"(?<![{_AN}._%+-])[{_AN}._%+-]+[@\uff20][A-Za-z0-9-]+(?:[.\uff0e][A-Za-z0-9-]+)*[.\uff0e][A-Za-z]{{2,}}(?![A-Za-z0-9-])"
+    rf"(?<![{_AN}._%+-])[{_AN}._%+-]+[@\uff20][{_AN}-]+(?:[.\uff0e][{_AN}-]+)*[.\uff0e][A-Za-z]{{2,}}(?![{_AN}-])"
 )
 _NUMERIC_PII_RES = (
     (re.compile(rf"(?<![{_AN}])(?:{_D}{{15}}|{_D}{{17}}[0-9\uff10-\uff19Xx])(?![{_AN}])"), "[REDACTED_ID]", 2),
@@ -55,7 +55,7 @@ _GENERIC_PHONE_RE = re.compile(
     rf"(?<![{_AN}])(?:"
     rf"(?:[+\uff0b]{_D}{{1,3}}[ \t\-\uff0d.\uff0e]?)?[\(\uff08]{_D}{{2,4}}[\)\uff09][ \t\-\uff0d.\uff0e]?{_D}(?:[ \t\-\uff0d.\uff0e]?{_D}){{5,}}"
     rf"|(?:[+\uff0b]{_D}{{1,3}}[ \t\-\uff0d])?{_D}(?:[ \t\-\uff0d]?{_D}){{9,}}"
-    rf"|(?<![.\uff0e])(?:[+\uff0b]{_D}{{1,3}}[.\uff0e])?{_D}{{2,4}}[.\uff0e]{_D}{{3,4}}[.\uff0e]{_D}{{4}}(?![.\uff0e])"
+    rf"|(?<![.\uff0e])(?:[+\uff0b]{_D}{{1,3}}[.\uff0e])?{_D}{{2,4}}[.\uff0e]{_D}{{3,4}}[.\uff0e]{_D}{{4}}(?![.\uff0e]{_D})"
     rf")(?![{_AN}])"
 )
 _DATE_OR_TIME_RE = re.compile(
@@ -80,12 +80,19 @@ _SPLIT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*:[ \t]*((?:Bearer|Basic|Token)(?:[ \t]+[^\r\n]+|[ \t]*\r?\n[ \t]*[A-Za-z0-9._~+/-]+=*)|[^\r\n]+)",
+    r"(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*:[ \t]*("
+    r"(?:Bearer|Basic|Token)(?:[ \t]+[^\r\n\s][^\r\n]*|[ \t]*\r?\n(?:[ \t]+[^\r\n\s][^\r\n]*|[A-Za-z0-9._~+/-]+=*))"
+    r"|(?:[ \t]*\r?\n[ \t]+)?[^\r\n\s][^\r\n]*"
+    r")",
     re.IGNORECASE,
 )
 _VAL_PAT = r"(?P<quote>[\"']?)(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])(?P=quote)(?![A-Za-z0-9_~+/=-])"
+_AUTH_SCHEME_START_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)(?=[ \t]|\\[nrt])", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(rf"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic|Token)(?:[ \t]+|\\[nrt]){_VAL_PAT}", re.IGNORECASE)
-_API_KEY_HEADER_RE = re.compile(rf"(?<![A-Za-z0-9_-])(?:X-)?(?:API-Key|Auth-Token|Access-Token)[ \t]*:[ \t]*{_VAL_PAT}", re.IGNORECASE)
+_API_KEY_HEADER_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-])(?:X-)?(?:API-Key|Auth-Token|Access-Token)[ \t]*:[ \t]*(?:[ \t]*\r?\n[ \t]+)?{_VAL_PAT}",
+    re.IGNORECASE,
+)
 _CRED_CHAR_RE = re.compile(r"[0-9._~+/=-]")
 _SENSITIVE_QUERY_TOKENS = frozenset({"key", "token", "secret", "sig", "auth", "pass", "cred"})
 _QUERY_TOKEN_SPLIT_RE = re.compile(r"[_.\-]+")
@@ -460,19 +467,22 @@ def load_budget() -> RunBudget:
 def scan_text(value: str, mode: str) -> tuple[str, int]:
     """Count F4 hits and redact in a single right-to-left pass over original spans.
 
-    Secret patterns are always enforced (masked) regardless of ``mode``.
-    PII patterns are masked when ``mode == "enforce"`` and logged/counted only
-    when ``mode == "observe"``. Any other mode raises ``PolicyError``.
+    Secret patterns (and active secrets in ``secret_scope``) are always enforced
+    (masked) regardless of ``mode``. PII patterns are merged in one sorted pass
+    with secrets when ``mode == "enforce"``, and logged/counted only when
+    ``mode == "observe"``. Any other mode raises ``PolicyError``.
     """
     _validate_text_f4_mode(mode)
-    secret_spans = _merge_spans(_secret_spans(value))
-    pii_spans = _merge_spans([span for span in _pii_spans(value) if not _overlaps_any(span, secret_spans)])
-    hits = len(secret_spans) + len(pii_spans)
+    raw_secrets = _secret_spans(value)
+    raw_pii = _pii_spans(value)
     if mode == "observe":
+        secret_spans = _merge_spans(raw_secrets)
+        pii_spans = _filter_non_overlapping(_merge_spans(raw_pii), secret_spans)
         if pii_spans:
             _LOG.info("text_f4 observe: detected %d PII match(es); leaving PII unmasked", len(pii_spans))
-        return _apply_spans(value, secret_spans), hits
-    return _apply_spans(value, _merge_spans(secret_spans + pii_spans)), hits
+        return _apply_spans(value, secret_spans), len(secret_spans) + len(pii_spans)
+    merged = _merge_spans(raw_secrets + raw_pii)
+    return _apply_spans(value, merged), len(merged)
 
 
 def accounted_input(texts, schema, images, accounting: dict) -> int:
@@ -735,8 +745,9 @@ def _secret_spans(value: str, *, extra_secrets: Iterable[str | None] = (), inclu
             prefixed_ranges.add((m.start(), end))
             spans.append((m.start(), end, "[REDACTED_SECRET]", 0))
     spans.extend((m.start(1), m.end(1), "[REDACTED_SECRET]", 0) for m in _AUTH_HEADER_RE.finditer(value))
-    for m in _AUTH_SCHEME_RE.finditer(value):
-        if not _is_credential_like(m.group("val")):
+    for start_match in _AUTH_SCHEME_START_RE.finditer(value):
+        m = _AUTH_SCHEME_RE.match(value, start_match.start())
+        if m is None or not _is_credential_like(m.group("val")):
             continue
         if m.group("scheme").lower() == "token" and not m.group("quote") and (m.start("val"), m.end("val")) in prefixed_ranges:
             continue
@@ -803,9 +814,21 @@ def _merge_spans(spans: list[_Span]) -> list[_Span]:
     return merged
 
 
-def _overlaps_any(span: _Span, others: list[_Span]) -> bool:
-    s_start, s_end = span[0], span[1]
-    return any(s_start < o_end and o_start < s_end for o_start, o_end, _, _ in others)
+def _filter_non_overlapping(spans: list[_Span], blockers: list[_Span]) -> list[_Span]:
+    """Drop sorted disjoint ``spans`` that touch any sorted disjoint ``blockers`` in O(len(spans)+len(blockers))."""
+    if not spans or not blockers:
+        return spans
+    out: list[_Span] = []
+    j = 0
+    n_blockers = len(blockers)
+    for span in spans:
+        s_start, s_end = span[0], span[1]
+        while j < n_blockers and blockers[j][1] <= s_start:
+            j += 1
+        if j < n_blockers and blockers[j][0] < s_end:
+            continue
+        out.append(span)
+    return out
 
 
 def _apply_spans(value: str, spans: list[_Span]) -> str:

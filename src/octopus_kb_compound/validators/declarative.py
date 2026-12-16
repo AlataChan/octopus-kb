@@ -389,15 +389,32 @@ def _validate_reason_template(template: str, path: Any) -> None:
 
 
 def _reject_nonfinite(value: Any, path: Any) -> None:
-    if isinstance(value, float) and not math.isfinite(value):
-        raise RuleSchemaError(f"{path}: non-finite numeric value is not allowed in rules")
-    if isinstance(value, dict):
-        for k, v in value.items():
-            _reject_nonfinite(k, path)
-            _reject_nonfinite(v, path)
-    elif isinstance(value, list):
-        for item in value:
-            _reject_nonfinite(item, path)
+    active: set[int] = set()
+    visited: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(value, True)]
+    while stack:
+        cur, entering = stack.pop()
+        if not entering:
+            active.discard(id(cur))
+            visited.add(id(cur))
+            continue
+        if isinstance(cur, float) and not math.isfinite(cur):
+            raise RuleSchemaError(f"{path}: non-finite numeric value is not allowed in rules")
+        if isinstance(cur, (dict, list)):
+            obj_id = id(cur)
+            if obj_id in active:
+                raise RuleSchemaError(f"{path}: cyclic alias structure is not allowed in rules")
+            if obj_id in visited:
+                continue
+            active.add(obj_id)
+            stack.append((cur, False))
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    stack.append((v, True))
+                    stack.append((k, True))
+            else:
+                for item in cur:
+                    stack.append((item, True))
 
 
 def _load_rule_file(path: Any) -> list[Rule]:

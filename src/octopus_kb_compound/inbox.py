@@ -76,14 +76,24 @@ def list_inbox(vault: Path | str) -> dict[str, Any]:
                 entries = sorted(it, key=lambda item: item.name)
         except FileNotFoundError:
             entries = []
+        except OSError as exc:
+            raise ValidateRuntimeError(str(exc)) from exc
         for entry in entries:
             if not entry.name.casefold().endswith(".json"):
                 continue
             path = Path(entry.path)
-            st = os.lstat(path)
+            try:
+                st = os.lstat(path)
+            except OSError as exc:
+                raise ValidateRuntimeError(str(exc)) from exc
             if stat.S_ISLNK(st.st_mode):
                 raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
-            proposal = _read_json(path)
+            try:
+                proposal = _read_json(path)
+            except OSError as exc:
+                raise ValidateRuntimeError(str(exc)) from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValidateInputError(f"Invalid inbox proposal JSON: {exc}") from exc
             kind = "deferred_request" if _is_deferred_request(proposal, path.stem) else "proposal"
             deferred.append(
                 {
@@ -286,12 +296,17 @@ def _evaluate(root: Path, proposal: dict[str, Any], *, human_override: bool):
 
 def _read_inbox_record(root: Path, proposal_id: str) -> tuple[dict[str, Any], Path]:
     inbox_dir = _inbox_dir(root, create=False)
-    check_casefold_dir_collision(inbox_dir, proposal_id, suffix=".json")
+    try:
+        check_casefold_dir_collision(inbox_dir, proposal_id, suffix=".json")
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     path = inbox_dir / f"{proposal_id}.json"
     try:
         st = os.lstat(path)
     except FileNotFoundError as exc:
         raise ValidateInputError(f"Inbox proposal does not exist: {proposal_id}") from exc
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     if stat.S_ISLNK(st.st_mode):
         raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
     if not stat.S_ISREG(st.st_mode):
@@ -371,6 +386,8 @@ def _unlink_validated_inbox_item(root: Path, inbox_path: Path) -> None:
         st = os.lstat(inbox_path)
     except FileNotFoundError:
         return
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     if stat.S_ISLNK(st.st_mode):
         raise ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
     if not stat.S_ISREG(st.st_mode):
