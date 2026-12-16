@@ -1055,7 +1055,7 @@ def execute_apply_txn(
                 status="rejected_post_lint",
                 reason="post-apply lint failed",
             )
-            return ApplyResult(status="rejected_post_lint", verdict=verdict_final)
+            return ApplyResult(status="rejected_post_lint", verdict="reject")
 
         try:
             os.mkdir(txn_dir)

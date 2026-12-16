@@ -20,6 +20,7 @@ from octopus_kb_compound.apply import (
     _load_vault_rules,
     _rule_results_to_dicts,
     _vault_apply_lock,
+    preflight,
 )
 from octopus_kb_compound.proposals import safe_proposal_id
 from octopus_kb_compound.resolver import (
@@ -104,7 +105,13 @@ def list_inbox(vault: Path | str) -> dict[str, Any]:
     return result
 
 
-def review_inbox(vault: Path | str, proposal_id: str) -> dict[str, Any]:
+def review_inbox(
+    vault: Path | str,
+    proposal_id: str,
+    *,
+    approval: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     proposal_id = safe_proposal_id(proposal_id)
     root = _require_vault(vault)
     raw_record, inbox_path = _read_inbox_record(root, proposal_id)
@@ -113,15 +120,45 @@ def review_inbox(vault: Path | str, proposal_id: str) -> dict[str, Any]:
             "proposal_id": proposal_id,
             "kind": "deferred_request",
             "current_verdict": "defer",
+            "status": "deferred",
             "reason": raw_record.get("reason"),
             "rule_results": [],
         }
     proposal = _strip_annotations(raw_record)
     verdict = _evaluate(root, proposal, human_override=False)
+    rule_results = _rule_results_to_dicts(verdict)
+    if verdict.final == "reject":
+        return {
+            "proposal_id": proposal_id,
+            "current_verdict": "reject",
+            "status": "rejected",
+            "rule_results": rule_results,
+        }
+    accept_pf = preflight(
+        proposal,
+        root,
+        approval=approval,
+        now=now,
+        human_override=True,
+    )
+    preflight_dict = accept_pf.result.to_dict()
+    if not accept_pf.ok:
+        out: dict[str, Any] = {
+            "proposal_id": proposal_id,
+            "current_verdict": accept_pf.result.verdict or "reject",
+            "status": accept_pf.result.status,
+            "rule_results": rule_results or accept_pf.rule_results,
+            "preflight": preflight_dict,
+        }
+        if accept_pf.result.message is not None:
+            out["message"] = accept_pf.result.message
+        return out
     return {
         "proposal_id": proposal_id,
         "current_verdict": verdict.final,
-        "rule_results": _rule_results_to_dicts(verdict),
+        "status": "deferred" if verdict.final == "defer" else accept_pf.result.status,
+        "rule_results": rule_results,
+        "preflight": preflight_dict,
     }
 
 
@@ -148,7 +185,7 @@ def accept_inbox(
             human_override=True,
             from_inbox=True,
         )
-        if result.status in ("applied", "already_applied") or result.verdict == "reject":
+        if result.status in ("applied", "already_applied") or result.message == "blocked_by_hard_reject":
             # B7 minimal mitigation: re-fsync metadata parents before dropping inbox item.
             meta_dir = root / ".octopus-kb"
             rej_dir = meta_dir / "rejections"

@@ -770,6 +770,10 @@ def _print_inbox_result(result: dict) -> None:
     if "current_verdict" in result:
         print(f"proposal\t{result['proposal_id']}")
         print(f"verdict\t{result['current_verdict']}")
+        if "status" in result:
+            print(f"status\t{result['status']}")
+        if result.get("message"):
+            print(f"message\t{result['message']}")
         for rule in result.get("rule_results", []):
             print(f"rule\t{rule['rule_id']}\t{rule['verdict']}\t{rule['reason']}")
         return
