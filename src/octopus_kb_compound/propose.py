@@ -24,6 +24,7 @@ from octopus_kb_compound.controls import (
     request_digest,
     sanitize_diagnostic,
     sanitize_endpoint,
+    secret_scope,
 )
 from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
@@ -161,76 +162,77 @@ def propose_from_raw(
 
     client = ChatClient(**profile.as_client_kwargs())
     source_provenance = provenance or raw_rel_path
-    try:
-        proposal, raw_response, response_key, replayed, producing_attempt, base_digest, served_model = _request_proposal_json(
-            client,
-            prompt,
-            root,
-            provenance=source_provenance,
-            prompt_digest=prompt_sha,
-            endpoint=profile.base_url,
-            model=profile.model,
-            profile_name=profile_key,
-            source_sha256=raw_sha,
-        )
-    except LLMError as exc:
-        raise ProposeRuntimeError(str(exc)) from exc
-    if not isinstance(proposal, dict):
-        _write_rejection(
-            root,
-            "schema_invalid",
-            {"reason": "schema_invalid", "errors": ["proposal must be a JSON object"], "proposal": proposal},
-        )
-        raise ProposeRuntimeError("proposal schema invalid")
-
-    _stamp_proposal(
-        proposal,
-        proposal_id=proposal_id_from_key(response_key),
-        raw_rel_path=raw_rel_path,
-        raw_sha=raw_sha,
-        profile_key=profile_key,
-        model=profile.model,
-        prompt_sha=prompt_sha,
-    )
-
-    errors = validate_proposal_dict(proposal)
-    if errors:
-        _write_rejection(
-            root,
-            "schema_invalid",
-            {"reason": "schema_invalid", "errors": errors, "proposal": proposal},
-        )
-        raise ProposeRuntimeError("proposal schema invalid")
-
-    if not replayed:
-        stored = InterpretationStore(root).publish(
-            response_key,
-            raw_response,
-            provenance=source_provenance,
-            request_digest_hex=base_digest,
-            attempt=producing_attempt,
-            served_model=served_model,
-        )
-        if stored != raw_response:
-            proposal = json.loads(stored)
-            raw_response = stored
-            _stamp_proposal(
-                proposal,
-                proposal_id=proposal_id_from_key(response_key),
-                raw_rel_path=raw_rel_path,
-                raw_sha=raw_sha,
-                profile_key=profile_key,
+    with secret_scope((profile.api_key,)):
+        try:
+            proposal, raw_response, response_key, replayed, producing_attempt, base_digest, served_model = _request_proposal_json(
+                client,
+                prompt,
+                root,
+                provenance=source_provenance,
+                prompt_digest=prompt_sha,
+                endpoint=profile.base_url,
                 model=profile.model,
-                prompt_sha=prompt_sha,
+                profile_name=profile_key,
+                source_sha256=raw_sha,
             )
-    saved = save_proposal(proposal, root)
-    write_lineage(root, proposal)
-    return ProposeResult(
-        proposal_id=str(proposal["id"]),
-        path=saved.relative_to(root).as_posix(),
-        operations=len(proposal.get("operations", [])),
-        replayed=replayed,
-    )
+        except LLMError as exc:
+            raise ProposeRuntimeError(str(exc)) from exc
+        if not isinstance(proposal, dict):
+            _write_rejection(
+                root,
+                "schema_invalid",
+                {"reason": "schema_invalid", "errors": ["proposal must be a JSON object"], "proposal": proposal},
+            )
+            raise ProposeRuntimeError("proposal schema invalid")
+
+        _stamp_proposal(
+            proposal,
+            proposal_id=proposal_id_from_key(response_key),
+            raw_rel_path=raw_rel_path,
+            raw_sha=raw_sha,
+            profile_key=profile_key,
+            model=profile.model,
+            prompt_sha=prompt_sha,
+        )
+
+        errors = validate_proposal_dict(proposal)
+        if errors:
+            _write_rejection(
+                root,
+                "schema_invalid",
+                {"reason": "schema_invalid", "errors": errors, "proposal": proposal},
+            )
+            raise ProposeRuntimeError("proposal schema invalid")
+
+        if not replayed:
+            stored = InterpretationStore(root).publish(
+                response_key,
+                raw_response,
+                provenance=source_provenance,
+                request_digest_hex=base_digest,
+                attempt=producing_attempt,
+                served_model=served_model,
+            )
+            if stored != raw_response:
+                proposal = json.loads(stored)
+                raw_response = stored
+                _stamp_proposal(
+                    proposal,
+                    proposal_id=proposal_id_from_key(response_key),
+                    raw_rel_path=raw_rel_path,
+                    raw_sha=raw_sha,
+                    profile_key=profile_key,
+                    model=profile.model,
+                    prompt_sha=prompt_sha,
+                )
+        saved = save_proposal(proposal, root)
+        write_lineage(root, proposal)
+        return ProposeResult(
+            proposal_id=str(proposal["id"]),
+            path=saved.relative_to(root).as_posix(),
+            operations=len(proposal.get("operations", [])),
+            replayed=replayed,
+        )
 
 
 def _stamp_proposal(

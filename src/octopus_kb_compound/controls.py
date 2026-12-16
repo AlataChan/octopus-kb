@@ -28,7 +28,9 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -70,31 +72,102 @@ _DATE_OR_TIME_RE = re.compile(
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-# Minimum 8-char suffix after sk-/rk- (11 chars total) is the smallest real format
-# that masks short provider/test keys and line-wrapped 8-char prefixes (e.g.
-# "sk-01234567\n89abcdef") while avoiding short non-secret labels like "sk-dev"
-# or "sk-local". Trailing "-" and "_" are permitted because base64url-encoded
-# sk-proj-/sk-ant- keys may end with either character.
+# Allow preceding "_" for Markdown emphasis (_sk-proj-..._); forbid alnum or "-".
 _API_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}(?![A-Za-z0-9_-])",
+    r"(?<![A-Za-z0-9-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 _GITHUB_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9-])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_-])"
 )
 _AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")
-# RFC 6750 b64token alphabet: ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" plus trailing "=".
-# Runs after prefixed API-key patterns so "token sk-..." masks the key and preserves the label.
-_AUTH_SCHEME_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+"
-    r"(?=[A-Za-z0-9._~+/=-]{4,})(?=[A-Za-z0-9._~+/-]*[A-Za-z0-9])"
-    r"[A-Za-z0-9._~+/-]+=*",
+_PREFIXED_KEY_RES = (_API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE)
+# Line-wrapped / Markdown-wrapped continuation fragment (>= 8 key chars) after a prefixed key.
+_PREFIXED_KEY_CONT_RE = re.compile(
+    r"[ \t]*\\?[ \t]*\r?\n[ \t]*(?:>[ \t]*)?"
+    r"(?!\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![A-Za-z0-9_]))"
+    r"(?!(?:sk|rk)-|ghp_|github_pat_|AKIA)"
+    r"(?:"
+    r"(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]|[ \t]*[=:])"
+    r"|"
+    r"[A-Za-z]{8,}(?=[`\"'*_.,;:)\]]*(?:\r?\n|$))"
+    r")",
     re.IGNORECASE,
 )
-_SECRET_RES = (_PRIVATE_KEY_RE, _API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE, _AUTH_SCHEME_RE)
-
-
+_SPLIT_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:sk|rk)-[ \t]*\\?[ \t]*\r?\n[ \t]*(?:>[ \t]*)?"
+    r"(?!\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![A-Za-z0-9_]))"
+    r"(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]|[ \t]*[=:])",
+    re.IGNORECASE,
+)
+# Authorization / Proxy-Authorization headers mask to end of line (plus single-line folded b64token).
+_AUTH_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*:[ \t]*"
+    r"("
+    r"(?:Bearer|Basic|Token)(?:[ \t]+[^\r\n]+|[ \t]*\r?\n[ \t]*[A-Za-z0-9._~+/-]+=*)"
+    r"|"
+    r"[^\r\n]+"
+    r")",
+    re.IGNORECASE,
+)
+# Standalone auth scheme: same line (or JSON-escaped whitespace) + credential-like b64token.
+_AUTH_SCHEME_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic|Token)(?:[ \t]+|\\[nrt])"
+    r"(?P<quote>[\"']?)"
+    r"(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])"
+    r"(?P=quote)"
+    r"(?![A-Za-z0-9_~+/=-])",
+    re.IGNORECASE,
+)
+_API_KEY_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:X-)?(?:API-Key|Auth-Token|Access-Token)[ \t]*:[ \t]*"
+    r"(?P<quote>[\"']?)"
+    r"(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])"
+    r"(?P=quote)"
+    r"(?![A-Za-z0-9_~+/=-])",
+    re.IGNORECASE,
+)
+_CRED_CHAR_RE = re.compile(r"[0-9._~+/=-]")
+_SENSITIVE_QUERY_KEY_RE = re.compile(r"(?i)key|token|secret|sig|auth|pass|cred")
+_QUERY_PAIR_RE = re.compile(r"(?:^|[?&;])([^=&#;\s]+)=([^&#;\s]+)")
 _URL_RE = re.compile(r"https?://(?:\?<redacted>|[^\s\"'<>])+", re.IGNORECASE)
+
+_ACTIVE_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_ACTIVE_SECRETS", default=())
+
+
+def _normalize_secrets(values: Iterable[str | None]) -> tuple[str, ...]:
+    collected: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if len(text) >= 3:
+            collected.add(text)
+            parts = text.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token"} and len(parts[1].strip()) >= 3:
+                collected.add(parts[1].strip())
+    return tuple(sorted(collected, key=len, reverse=True))
+
+
+@contextmanager
+def secret_scope(values: Iterable[str | None]):
+    """Bind known process/request secrets for ``scrub`` within this scope."""
+    current = _ACTIVE_SECRETS.get()
+    merged = _normalize_secrets((*current, *values))
+    token = _ACTIVE_SECRETS.set(merged)
+    try:
+        yield
+    finally:
+        _ACTIVE_SECRETS.reset(token)
+
+
+def scrub(text: str, *, secrets: Iterable[str | None] = ()) -> str:
+    """Remove known runtime secrets and R-A secret spans in a single right-to-left pass."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    spans = _merge_spans(_secret_spans(raw, extra_secrets=secrets))
+    return _apply_spans(raw, spans) if spans else raw
 
 
 def sanitize_endpoint(endpoint: str) -> str:
@@ -117,14 +190,15 @@ def sanitize_endpoint(endpoint: str) -> str:
 
 
 def sanitize_diagnostic(text: str, *, max_chars: int | None = None) -> str:
-    """Sanitize URLs and redact secrets/PII in diagnostic text."""
+    """Sanitize URLs and redact known secrets, secret spans, and PII in diagnostic text."""
     def _replace_url(match: re.Match[str]) -> str:
         raw = match.group(0)
         stripped = raw.rstrip("),.;")
         suffix = raw[len(stripped):]
         return sanitize_endpoint(stripped) + suffix
 
-    cleaned = _URL_RE.sub(_replace_url, str(text or ""))
+    cleaned = scrub(str(text or ""))
+    cleaned = _URL_RE.sub(_replace_url, cleaned)
     cleaned, _ = scan_text(cleaned, "enforce")
     if max_chars is not None:
         cleaned = " ".join(cleaned.split())[:max_chars]
@@ -318,21 +392,21 @@ def load_budget() -> RunBudget:
 
 
 def scan_text(value: str, mode: str) -> tuple[str, int]:
-    """Count F4 hits and redact.
+    """Count F4 hits and redact in a single right-to-left pass over original spans.
 
     Secret patterns are always enforced (masked) regardless of ``mode``.
     PII patterns are masked when ``mode == "enforce"`` and logged/counted only
     when ``mode == "observe"``. Any other mode raises ``PolicyError``.
     """
     _validate_text_f4_mode(mode, allow_none=False)
-    secrets_redacted, secret_hits = _redact_secrets_with_count(value)
-    pii_redacted, pii_hits = _redact_pii_with_count(secrets_redacted)
-    hits = secret_hits + pii_hits
+    secret_spans = _merge_spans(_secret_spans(value, include_active=False))
+    pii_spans = _merge_spans([span for span in _pii_spans(value) if not _overlaps_any(span, secret_spans)])
+    hits = len(secret_spans) + len(pii_spans)
     if mode == "observe":
-        if pii_hits > 0:
-            _LOG.info("text_f4 observe: detected %d PII match(es); leaving PII unmasked", pii_hits)
-        return secrets_redacted, hits
-    return pii_redacted, hits
+        if pii_spans:
+            _LOG.info("text_f4 observe: detected %d PII match(es); leaving PII unmasked", len(pii_spans))
+        return _apply_spans(value, secret_spans), hits
+    return _apply_spans(value, _merge_spans(secret_spans + pii_spans)), hits
 
 
 def accounted_input(texts, schema, images, accounting: dict) -> int:
@@ -576,75 +650,142 @@ def _validate_text_f4_mode(value: object, *, allow_none: bool = False) -> str | 
     )
 
 
-def _redact_secrets_with_count(value: str) -> tuple[str, int]:
-    redacted = value
-    hits = 0
-    for pattern in _SECRET_RES:
-        redacted, count = pattern.subn("[REDACTED_SECRET]", redacted)
-        hits += count
-    return redacted, hits
+_Span = tuple[int, int, str, int]
 
 
-def _redact_generic_phones(chunk: str) -> tuple[str, int]:
-    hits = 0
-
-    def replace(match: re.Match[str]) -> str:
-        nonlocal hits
-        raw = match.group(0)
-        if sum("0" <= ch <= "9" for ch in raw) < 10:
-            return raw
-        hits += 1
-        return "[REDACTED_PHONE]"
-
-    return _GENERIC_PHONE_RE.sub(replace, chunk), hits
+def _is_credential_like(val: str) -> bool:
+    return len(val) >= 8 and bool(val.strip("=")) and _CRED_CHAR_RE.search(val) is not None
 
 
-def _redact_numeric_pii_chunk(chunk: str) -> tuple[str, int]:
-    redacted, id_hits = _CN_ID_RE.subn("[REDACTED_ID]", chunk)
-    redacted, card_hits = _BANK_CARD_RE.subn("[REDACTED_CARD]", redacted)
-    redacted, mobile_hits = _CN_MOBILE_RE.subn("[REDACTED_PHONE]", redacted)
-    redacted, phone_hits = _redact_generic_phones(redacted)
-    return redacted, id_hits + card_hits + mobile_hits + phone_hits
+def _secret_spans(
+    value: str,
+    *,
+    extra_secrets: Iterable[str | None] = (),
+    include_active: bool = True,
+) -> list[_Span]:
+    spans: list[_Span] = []
+    known = _normalize_secrets((*(_ACTIVE_SECRETS.get() if include_active else ()), *extra_secrets))
+    if known:
+        known_re = re.compile("|".join(re.escape(item) for item in known))
+        for m in known_re.finditer(value):
+            spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
+
+    for m in _PRIVATE_KEY_RE.finditer(value):
+        spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
+
+    prefixed_ranges: set[tuple[int, int]] = set()
+    for pat in _PREFIXED_KEY_RES:
+        for m in pat.finditer(value):
+            end = m.end()
+            while True:
+                cont = _PREFIXED_KEY_CONT_RE.match(value, end)
+                if cont is None:
+                    break
+                end = cont.end()
+            prefixed_ranges.add((m.start(), end))
+            spans.append((m.start(), end, "[REDACTED_SECRET]", 0))
+    for m in _SPLIT_PREFIX_RE.finditer(value):
+        spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
+
+    for m in _AUTH_HEADER_RE.finditer(value):
+        spans.append((m.start(1), m.end(1), "[REDACTED_SECRET]", 0))
+
+    for m in _AUTH_SCHEME_RE.finditer(value):
+        val = m.group("val")
+        if not _is_credential_like(val):
+            continue
+        if m.group("scheme").lower() == "token" and not m.group("quote") and (m.start("val"), m.end("val")) in prefixed_ranges:
+            continue
+        spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
+
+    for m in _API_KEY_HEADER_RE.finditer(value):
+        if _is_credential_like(m.group("val")):
+            spans.append((m.start("val"), m.end("val"), "[REDACTED_SECRET]", 0))
+
+    for m in _URL_RE.finditer(value):
+        raw_url = m.group(0)
+        base = m.start()
+        scheme_end = raw_url.find("://") + 3
+        auth_end = len(raw_url)
+        for sep in ("/", "?", "#"):
+            idx = raw_url.find(sep, scheme_end)
+            if idx != -1 and idx < auth_end:
+                auth_end = idx
+        at_idx = raw_url.rfind("@", scheme_end, auth_end)
+        if at_idx != -1 and at_idx > scheme_end:
+            spans.append((base + scheme_end, base + at_idx, "[REDACTED_SECRET]", 0))
+        q_idx = raw_url.find("?")
+        if q_idx != -1:
+            frag_idx = raw_url.find("#", q_idx)
+            q_end = frag_idx if frag_idx != -1 else len(raw_url)
+            q_str = raw_url[q_idx + 1 : q_end]
+            for qm in _QUERY_PAIR_RE.finditer(q_str):
+                if _SENSITIVE_QUERY_KEY_RE.search(qm.group(1)):
+                    spans.append((base + q_idx + 1 + qm.start(2), base + q_idx + 1 + qm.end(2), "[REDACTED_SECRET]", 0))
+    return spans
 
 
-def _redact_pii_with_count(value: str) -> tuple[str, int]:
-    after_email, email_hits = _EMAIL_RE.subn("[REDACTED_EMAIL]", value)
-    parts: list[str] = []
-    hits = email_hits
+def _pii_spans(value: str) -> list[_Span]:
+    spans: list[_Span] = [(m.start(), m.end(), "[REDACTED_EMAIL]", 1) for m in _EMAIL_RE.finditer(value)]
+    exempt = [(m.start(), m.end()) for m in _DATE_OR_TIME_RE.finditer(value)]
+    segments: list[tuple[int, int]] = []
     cursor = 0
-    for match in _DATE_OR_TIME_RE.finditer(after_email):
-        if match.start() > cursor:
-            seg, seg_hits = _redact_numeric_pii_chunk(after_email[cursor : match.start()])
-            parts.append(seg)
-            hits += seg_hits
-        parts.append(match.group(0))
-        cursor = match.end()
-    if cursor < len(after_email):
-        seg, seg_hits = _redact_numeric_pii_chunk(after_email[cursor:])
-        parts.append(seg)
-        hits += seg_hits
-    return "".join(parts), hits
+    for ex_start, ex_end in exempt:
+        if ex_start > cursor:
+            segments.append((cursor, ex_start))
+        cursor = max(cursor, ex_end)
+    if cursor < len(value):
+        segments.append((cursor, len(value)))
+
+    for seg_start, seg_end in segments:
+        seg = value[seg_start:seg_end]
+        for m in _CN_ID_RE.finditer(seg):
+            spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_ID]", 2))
+        for m in _BANK_CARD_RE.finditer(seg):
+            spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_CARD]", 3))
+        for m in _CN_MOBILE_RE.finditer(seg):
+            spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_PHONE]", 4))
+        for m in _GENERIC_PHONE_RE.finditer(seg):
+            if sum("0" <= ch <= "9" for ch in m.group(0)) >= 10:
+                spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_PHONE]", 4))
+    return spans
 
 
-def _count_secret_hits(value: str) -> int:
-    return _redact_secrets_with_count(value)[1]
+def _merge_spans(spans: list[_Span]) -> list[_Span]:
+    if not spans:
+        return []
+    merged: list[_Span] = []
+    for start, end, label, prio in sorted(spans, key=lambda s: (s[0], -(s[1] - s[0]), s[3])):
+        if start >= end:
+            continue
+        if not merged or start >= merged[-1][1]:
+            merged.append((start, end, label, prio))
+            continue
+        m_start, m_end, m_label, m_prio = merged[-1]
+        cur_w = end - start
+        prev_w = m_end - m_start
+        if cur_w > prev_w or (cur_w == prev_w and prio < m_prio):
+            m_label, m_prio = label, prio
+        merged[-1] = (m_start, max(m_end, end), m_label, m_prio)
+    return merged
 
 
-def _count_pii_hits(value: str) -> int:
-    return _redact_pii_with_count(value)[1]
+def _overlaps_any(span: _Span, others: list[_Span]) -> bool:
+    s_start, s_end = span[0], span[1]
+    return any(s_start < o_end and o_start < s_end for o_start, o_end, _, _ in others)
 
 
-def _count_hits(value: str) -> int:
-    redacted, secret_hits = _redact_secrets_with_count(value)
-    return secret_hits + _redact_pii_with_count(redacted)[1]
-
-
-def _redact_pii(value: str) -> str:
-    return _redact_pii_with_count(value)[0]
-
-
-def _redact_secrets(value: str) -> str:
-    return _redact_secrets_with_count(value)[0]
+def _apply_spans(value: str, spans: list[_Span]) -> str:
+    if not spans:
+        return value
+    chunks: list[str] = []
+    pos = len(value)
+    for start, end, label, _ in reversed(spans):
+        chunks.append(value[end:pos])
+        chunks.append(label)
+        pos = start
+    chunks.append(value[:pos])
+    return "".join(reversed(chunks))
 
 
 def _image_tokens(image, accounting: dict) -> int:

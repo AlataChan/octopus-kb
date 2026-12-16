@@ -9,7 +9,7 @@ import httpx
 from pydantic import BaseModel
 
 from octopus_kb_compound import __version__
-from octopus_kb_compound.controls import sanitize_diagnostic, sanitize_endpoint
+from octopus_kb_compound.controls import sanitize_diagnostic, sanitize_endpoint, scrub, secret_scope
 
 
 _sleep = time.sleep
@@ -85,6 +85,20 @@ def _default_transport() -> Transport:
     return _call
 
 
+_SENSITIVE_HEADER_TOKENS = ("auth", "key", "token", "secret", "cookie", "pass", "cred")
+
+
+def _request_secrets(headers: dict[str, str], api_key: str | None) -> tuple[str, ...]:
+    vals: list[str] = []
+    if api_key:
+        vals.append(api_key)
+    for name, value in headers.items():
+        low = name.lower()
+        if any(tok in low for tok in _SENSITIVE_HEADER_TOKENS) and value:
+            vals.append(value)
+    return tuple(vals)
+
+
 class ChatClient:
     def __init__(
         self,
@@ -119,20 +133,21 @@ class ChatClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        response = self._send_with_retries(
-            "POST",
-            f"{self.base_url}/chat/completions",
-            headers,
-            body,
-            self.max_retries if retries is None else retries,
-        )
-        parsed = _parse_response(response, self.default_model)
-        if req.json_object:
-            try:
-                json.loads(parsed.content)
-            except json.JSONDecodeError as exc:
-                raise LLMInvalidOutputError("Model response was not valid JSON") from exc
-        return parsed
+        with secret_scope(_request_secrets(headers, self.api_key)):
+            response = self._send_with_retries(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                headers,
+                body,
+                self.max_retries if retries is None else retries,
+            )
+            parsed = _parse_response(response, self.default_model)
+            if req.json_object:
+                try:
+                    json.loads(parsed.content)
+                except json.JSONDecodeError as exc:
+                    raise LLMInvalidOutputError("Model response was not valid JSON") from exc
+            return parsed
 
     def _send_with_retries(
         self,
@@ -227,7 +242,7 @@ def _error_message(response_json: dict, status: int) -> str:
         raw = str(error)
     else:
         return f"LLM request failed with HTTP {status}"
-    sanitized = sanitize_diagnostic(raw, max_chars=200)
+    sanitized = sanitize_diagnostic(scrub(raw), max_chars=200)
     return sanitized or f"LLM request failed with HTTP {status}"
 
 

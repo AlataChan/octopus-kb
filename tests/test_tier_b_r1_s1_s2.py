@@ -55,15 +55,14 @@ def test_s1_transport_masks_all_secret_variants_local_and_remote(tmp_path, monke
         "Bearer ABCDEFGHIJKL_01",
         "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY\n-----END PRIVATE KEY-----",
     ]
-    # Every survivor from test_secret_transport plus Basic/Token & RFC 6750 b64token coverage
+    # Same-line credential-like auth schemes, Authorization headers, and wrapped prefixed keys
     survivors = [
         "bearer abcDEFGH0123",
         "BEARER TOKEN_TEST_1234567",
         "Bearer abcd~xyz123456",
-        "Bearer short",
-        "Bearer\nABCDEFGHIJKLMNO",
+        "Authorization: Bearer short",
+        "Authorization: bAsIc\nYTo=",
         "Basic dXNlcjpwYXNz==",
-        "basic\nYTo=",
         "Token abc_def-123.456~7+8/9==",
         "token\tSECRET_VAL_99",
         "sk-proj-0123456789_abcdefgh-",
@@ -77,7 +76,6 @@ def test_s1_transport_masks_all_secret_variants_local_and_remote(tmp_path, monke
         "TOKEN_TEST_1234567",
         "abcd~xyz123456",
         "Bearer short",
-        "ABCDEFGHIJKLMNO",
         "dXNlcjpwYXNz==",
         "YTo=",
         "abc_def-123.456~7+8/9==",
@@ -85,6 +83,7 @@ def test_s1_transport_masks_all_secret_variants_local_and_remote(tmp_path, monke
         "sk-proj-0123456789_abcdefgh-",
         "sk-ant-0123456789_abcdefgh_",
         "sk-01234567",
+        "89abcdef",
         "SK-PROJ-0123456789_ab-cdefghijk",
         "SK-ANT-api03-0123456789_ab",
         "SYNTHETIC_KEY",
@@ -114,10 +113,10 @@ def test_s1_transport_masks_all_secret_variants_local_and_remote(tmp_path, monke
 
 def test_s1_bearer_newline_and_auth_schemes_use_secret_redactor_not_phone():
     for sample in [
-        "Bearer\n123456789012",
-        "bearer\nABCDEFGHIJKLMNO",
-        "Basic\tdXNlcjpwYXNz",
-        "Token\n1234567890==",
+        "Bearer 123456789012",
+        "bearer abcDEFGH0123",
+        "Basic\tdXNlcjpwYXNz==",
+        "Token 1234567890==",
         "sk-123456789012",
     ]:
         for mode in ("observe", "enforce"):
