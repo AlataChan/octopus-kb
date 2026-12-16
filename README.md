@@ -212,9 +212,9 @@ export OCTOPUS_KB_MODEL_POLICY='{
 Policy format:
 - `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode (secrets are always masked; PII defaults to `"observe"` on loopback endpoints and `"enforce"` on remote endpoints).
 - `budget` (optional): per-request `RunBudget` limits for `kb.propose` (`calls`, `input_tokens`, `output_tokens`, `images`, `gpu_seconds`). A fresh `RunBudget` is instantiated on each `propose` invocation, bounding prompt/output size and in-call retries rather than cumulative spend across separate runs. Omit to use the built-in default budget.
-- **Served-model equality:** `propose` requires the response `model` to match the requested model exactly. When a provider serves a dated snapshot name (e.g., `gpt-4o-mini-2024-07-18`), the error reports both names and prints the `OCTOPUS_KB_MODEL_POLICY` snippet to allowlist the served model.
+- **Served-model equality:** `propose` requires a provider-reported response `model` to match the requested model exactly (if a provider omits `model` in the response, it defaults to the requested model). When a provider serves a different name (e.g., a dated snapshot like `gpt-4o-mini-2024-07-18`), the error reports both names and prints a sanitized `OCTOPUS_KB_MODEL_POLICY` snippet to allowlist the served model.
 
-Prompts are files — edit `prompts/propose.md` to change the proposer's instructions.
+Prompts are packaged resources — at runtime `propose` loads `src/octopus_kb_compound/_prompts/propose.md` via `importlib.resources` (the repo-root `prompts/propose.md` is a reference mirror, not read directly at runtime).
 
 ---
 
@@ -277,10 +277,12 @@ my-vault/
 │   ├── config.toml        # LLM provider profiles
 │   ├── rules.yaml         # (optional) user validator rules
 │   ├── proposals/         # LLM-proposed diffs
+│   ├── deferred/          # propose-stage deferred requests (policy/budget)
 │   ├── audit/             # stateful per-proposal record (pending→applied|rolled_back)
-│   ├── inbox/             # deferred proposals
-│   ├── rejections/        # hard-rejected proposals with rule_id
-│   └── staging/           # in-flight apply workspace
+│   ├── inbox/             # deferred proposals awaiting human review
+│   ├── rejections/        # rejected proposals with reason / rule_id
+│   ├── txn/               # in-flight apply transaction workspace
+│   └── staging/           # delivery-envelope staging area (ingest-envelope)
 ```
 
 `examples/minimal-vault/` and `examples/expanded-vault/` ship as reference shapes.
@@ -342,7 +344,7 @@ These settings come from the deployment, not from a request:
 
 An identical replayed `propose` returns the stored proposal with `replayed: true` and does not call the transport. A different body under the same id is still a collision.
 
-The legacy write paths (`validate --apply`, inbox accept, migrate, and the other mutation commands) are not gated by an approval. They stay ungated and are reported `unledgered`.
+Write paths (`validate --apply` and `inbox --accept`) require lineage and a valid approval when a proposal's source is parser-managed (from an activated revision under `.octopus-kb/revisions/`); unledgered local sources, `migrate`, and the other legacy mutation commands stay ungated and are reported `unledgered`.
 
 > **Known limitation (Gov-auth, frozen per D1):** A signed `publish` approval that activates a revision also authorizes applying proposals derived from that revision, and approval verification checks `expires_at` without checking `issued_at`. Hardening this scope is deferred until after v0.8.
 

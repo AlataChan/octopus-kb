@@ -18,6 +18,7 @@ _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _TRUNCATED_DATA_IMAGE_RE = re.compile(
     r"\]\(data:image/[^;)\s]+;base64\.\.\.\)"
 )
+_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
 class OptionalDependencyMissing(RuntimeError):
@@ -139,7 +140,23 @@ def generate_raw_page(
 
 
 def _extract_title(body: str) -> str | None:
+    fence_char: str | None = None
+    fence_len = 0
     for line in body.splitlines():
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            marker, rest = fence_match.group(1), fence_match.group(2)
+            if fence_char is None:
+                if marker[0] != "`" or "`" not in rest:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and not rest.strip():
+                fence_char = None
+                fence_len = 0
+                continue
+        if fence_char is not None:
+            continue
         stripped = line.strip()
         if stripped.startswith("# "):
             title = stripped[2:].strip()
