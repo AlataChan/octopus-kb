@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
+from octopus_kb_compound import __version__
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.models import PageMeta
 
@@ -48,7 +49,7 @@ def fetch_url_as_markdown(url: str, *, timeout: int = 30) -> tuple[str, dict[str
         f"https://r.jina.ai/{url}",
         headers={
             "Accept": "text/markdown",
-            "User-Agent": "octopus-kb/0.6",
+            "User-Agent": f"octopus-kb/{__version__}",
         },
     )
 

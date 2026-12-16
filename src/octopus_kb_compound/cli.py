@@ -12,7 +12,7 @@ from octopus_kb_compound.apply import (
     validate_proposal_file,
 )
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
-from octopus_kb_compound import ingest
+from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.envelope import ingest_envelope
 from octopus_kb_compound.export import export_graph_artifacts
 from octopus_kb_compound.frontmatter import FrontmatterError, parse_document
@@ -52,6 +52,11 @@ from octopus_kb_compound.vault import load_page
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="octopus-kb", description="Utilities for Obsidian-backed LLM knowledge bases.")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     lint_parser = subparsers.add_parser("lint", help="Lint a vault for broken links and metadata gaps.")

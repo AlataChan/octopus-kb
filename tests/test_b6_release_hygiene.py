@@ -1,0 +1,110 @@
+"""B6 regression tests: version, --version, derived User-Agent, CHANGELOG, and README release hygiene."""
+
+from __future__ import annotations
+
+import io
+import re
+import tomllib
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+import octopus_kb_compound
+from octopus_kb_compound import ingest
+from octopus_kb_compound.cli import main as cli_main
+from octopus_kb_compound.llm import ChatClient, ChatRequest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_PKG = REPO_ROOT / "src" / "octopus_kb_compound"
+
+
+def test_pyproject_version_is_0_6_1():
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["version"] == "0.6.1"
+
+
+def test_package_exposes_version_from_metadata():
+    assert hasattr(octopus_kb_compound, "__version__")
+    assert "__version__" in octopus_kb_compound.__all__
+    assert octopus_kb_compound.__version__ == "0.6.1"
+
+
+def test_cli_version_flag_outputs_version_and_exits_0(capsys):
+    with pytest.raises(SystemExit) as caught:
+        cli_main(["--version"])
+    assert caught.value.code == 0
+    out = capsys.readouterr().out.strip()
+    assert out == f"octopus-kb {octopus_kb_compound.__version__}"
+
+
+def test_llm_and_ingest_user_agent_derived_from_version_and_no_hardcoded_0_6(monkeypatch):
+    captured_llm: dict = {}
+
+    def fake_transport(method, url, headers, body, timeout):
+        captured_llm.update(headers)
+        return 200, {"choices": [{"message": {"content": "ok"}}], "model": "m", "usage": {}}
+
+    client = ChatClient(base_url="http://localhost:11434/v1", default_model="m", transport=fake_transport)
+    client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert captured_llm.get("User-Agent") == f"octopus-kb/{octopus_kb_compound.__version__}"
+
+    captured_ingest: dict = {}
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        captured_ingest["ua"] = req.get_header("User-agent")
+        return _FakeResp(b"# Example\n\nBody.\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    ingest.fetch_url_as_markdown("https://example.com/page")
+    assert captured_ingest["ua"] == f"octopus-kb/{octopus_kb_compound.__version__}"
+
+    # No Python source file under src/octopus_kb_compound/ hardcodes "0.6"
+    hardcoded = []
+    for py_file in sorted(SRC_PKG.rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        if re.search(r'["\'](?:octopus-kb/)?0\.6(?:\.\d+)?["\']', text):
+            hardcoded.append(py_file.relative_to(REPO_ROOT).as_posix())
+    assert hardcoded == [], f"hardcoded 0.6 version strings found in: {hardcoded}"
+
+
+def test_changelog_has_unreleased_0_6_1_contract_changes_milestones_and_gov_auth():
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.6.1] - Unreleased" in changelog
+
+    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    for needle in (
+        "Phase 1c",
+        "Phase 2a",
+        "multi-term",
+        "D7",
+        "D8",
+        "source_missing",
+        "PPTX",
+        "rules.yaml",
+        "proposal ID",
+        "Gov-auth",
+        "issued_at",
+    ):
+        assert needle in sec_061, f"CHANGELOG [0.6.1] missing {needle!r}"
+
+
+def test_readme_version_pptx_note_gov_auth_and_chinese_lines_intact():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "**Version:** 0.6.1" in readme
+    assert "**Version:** 0.6.0" not in readme
+    assert "中文入门：[资料怎样变成知识百科](docs/user-workflow.md)" in readme
+    assert "新手流程图" in readme
+
+    ingest_section = readme.split("### Ingestion", 1)[1].split("### Migration", 1)[0]
+    assert "PPTX" in ingest_section or ".pptx" in ingest_section
+
+    assert "Gov-auth" in readme or ("publish" in readme and "issued_at" in readme)

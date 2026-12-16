@@ -1,5 +1,28 @@
 """octopus-kb core package."""
 
+from importlib.metadata import PackageNotFoundError, version as _dist_version
+from pathlib import Path
+import tomllib
+
+
+def _resolve_version() -> str:
+    try:
+        return _dist_version("octopus-kb")
+    except PackageNotFoundError:
+        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                ver = data.get("project", {}).get("version")
+                if isinstance(ver, str) and ver:
+                    return ver
+            except (OSError, ValueError):
+                pass
+        return "0.0.0+unknown"
+
+
+__version__ = _resolve_version()
+
 from octopus_kb_compound.lookup import LookupResult, lookup_term
 from octopus_kb_compound.neighbors import NeighborsResult, compute_neighbors
 from octopus_kb_compound.proposals import (
@@ -15,6 +38,7 @@ from octopus_kb_compound.schema import (
 )
 
 __all__ = [
+    "__version__",
     "LookupResult",
     "NeighborsResult",
     "ProposalCollisionError",

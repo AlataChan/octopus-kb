@@ -8,7 +8,7 @@
 
 Instead of letting agents grep your vault, octopus-kb returns **decisions**: canonical identity, ordered evidence bundles, graph context, impact plans, and rule-gated LLM-assisted maintenance.
 
-**Version:** 0.6.0 · **Python:** 3.11+ · **License:** see repo
+**Version:** 0.6.1 · **Python:** 3.11+ · **License:** see repo
 
 中文入门：[资料怎样变成知识百科](docs/user-workflow.md) · [新手流程图](docs/diagrams/beginner/README.md)。
 包含文档分类处理方法、实际流程和现有能力边界；复杂图文与长文的外部处理建议不代表已实现自动处理。
@@ -121,6 +121,8 @@ Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`updat
 |---|---|
 | `octopus-kb ingest-url <url> --vault <v> [--tags t1,t2] [--lang zh]` | Fetch a public URL via Jina Reader → `raw/*.md`. Rejects localhost and private IPs |
 | `octopus-kb ingest-file <path> --vault <v> [--tags t1,t2] [--lang zh]` | Convert a local file via `markitdown` → `raw/*.md` |
+
+> **Note:** The `[ingest]` extra (`markitdown[docx,pdf]>=0.1.5`) supports DOCX and PDF only; `.pptx` files are unsupported and fail with a missing-dependency error.
 
 ### Migration / Export
 
@@ -342,9 +344,11 @@ An identical replayed `propose` returns the stored proposal with `replayed: true
 
 The legacy write paths (`validate --apply`, inbox accept, migrate, and the other mutation commands) are not gated by an approval. They stay ungated and are reported `unledgered`.
 
+> **Known limitation (Gov-auth, frozen per D1):** A signed `publish` approval that activates a revision also authorizes applying proposals derived from that revision, and approval verification checks `expires_at` without checking `issued_at`. Hardening this scope is deferred until after v0.8.
+
 ## Status
 
-0.6.0 delivered: deterministic core + agent decision CLI + rule-gated LLM propose loop + eval baseline.
+0.6.1 (Unreleased): safety & installability hardening (single open transaction, guarded writes, wheel packaging, pure dry `validate`, `.octopus-kb/rules.yaml`, D5 redaction, and contract fixes) on top of the 0.6.0 deterministic core, agent decision CLI, rule-gated LLM propose loop, and eval baseline.
 
 Contributions welcome. Issues and PRs on the upstream repo.
 

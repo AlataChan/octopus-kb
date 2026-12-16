@@ -2,12 +2,25 @@
 
 ## [0.6.1] - Unreleased
 
+### Added
+
+- **Phase 1c (`phase1c-kb`, 2026-10-03):** Tenant-root vault resolver (`OCTOPUS_KB_VAULTS`), delivery envelope staging and CAS revision activation (`ingest-envelope`), active-revision pinned reads with provenance, fail-closed `OCTOPUS_KB_MODEL_POLICY` allowlist + byte-bounded request budgeting + replayable `InterpretationStore`, content-addressed proposal IDs, and stdio MCP wrapper (`octopus_kb_mcp`).
+- **Phase 2a (`phase2a-kb`, 2026-10-05):** Verifier attestation support for envelope publication, parser-managed source identity detection, and lineage-gated proposal apply with `apply-log.jsonl` recording.
+- **Multi-term retrieval (2026-11-23):** Explicit `--term` / `--match all|any` multi-term retrieval mode in `retrieve-bundle` and `build_retrieval_bundle`, with paired `terms`/`match` output metadata and skill guidance.
+- Expose `octopus_kb_compound.__version__` via `importlib.metadata`, add `octopus-kb --version`, and derive HTTP `User-Agent` headers from `__version__`.
+
 ### Changed
 
 - Rename the public project and distribution name to `octopus-kb` while keeping the Python import namespace unchanged.
-- Ship `validators/builtins.yaml`, `_prompts/propose.md`, and `_schemas/{llm,rules,eval}/*.json` as package data loaded via `importlib.resources`.
+- Ship `validators/builtins.yaml`, `_prompts/propose.md`, and `_schemas/{llm,rules,eval,cli}/*.json` as package data loaded via `importlib.resources`.
 - Change the `[ingest]` optional dependency to `markitdown[docx,pdf]>=0.1.5` so DOCX and PDF conversion work on clean wheel installs. PPTX is unsupported (converting a `.pptx` fails with a missing-dependency error).
+- **Pure read-only dry `validate` & shared preflight (B1 / D7):** Dry `validate` (without `--apply`) now runs the same shared `preflight(proposal, vault)` pipeline as `apply` (rules including `.octopus-kb/rules.yaml`, write boundary, `add_alias`/`append_log` target existence, `source_span` bounds and source existence, lineage/unledgered source checks, and in-memory overlay lint) and performs zero filesystem writes (no `inbox/`, `rejections/`, `audit/`, or `locks/`). Decisions are recorded only with `--apply`.
+- **Vault-local `.octopus-kb/rules.yaml` loaded (B1 / R9.1):** Optional `.octopus-kb/rules.yaml` user rules are now loaded and enforced alongside built-in rules across `validate`, `validate --apply`, `apply_proposal`, `inbox --review`, and `inbox --accept`.
+- **Attempt-numbered audits & rolled-back retries (A3 / D8):** Audit entries now use attempt-numbered filenames (`audit/<id>.a<N>.json` with an `attempt` field; legacy `<timestamp>-<id>.json` records count as attempt 1). A `rolled_back` proposal can be retried as a new numbered attempt after re-running the full preflight.
+- **Unledgered source integrity & image-loss reporting (A7 / M3 / C2):** Preflight and apply require unledgered primary raw sources to exist inside the vault and match `proposal.source.sha256` (rejecting with `source_missing` or `source_changed`). `ingest-file` records `source_sha256`, `original_format`, and `images_dropped` (exact placeholder count for DOCX; `unknown` with warning for PDF and other formats).
 - **Model redaction default & proposal ID change (B3 / D5 / M4):** Secret patterns (private keys, Bearer tokens, `sk-`/`sk-proj-`/`sk-ant-`, `ghp_`/`github_pat_`, and `AKIA...`) are now always enforced; PII redaction defaults to `observe` (log only) on loopback endpoints (`http://localhost:11434/v1`, `127.0.0.1`, `[::1]`) and `enforce` (mask) on remote endpoints, and proposal identity now includes the raw source SHA-256 (`source_sha256`). Because the default policy digest and identity inputs changed, proposal IDs change compared to earlier versions: re-proposing an already-applied source produces a new proposal ID (`create_page` duplicates are blocked by `safety.create_target_exists`, but `append_log` entries can repeat once). `RunBudget` is documented as a per-request bound rebuilt on each `propose` call.
+- **Model policy & LLM client diagnostics (B2 / B4):** Fail-closed policy denial and `served_model_mismatch` errors report the profile, URL/model pair (plus requested vs served names), and a copy-paste `OCTOPUS_KB_MODEL_POLICY` JSON snippet. Non-JSON/HTML 5xx LLM responses wrap as retryable `LLMNetworkError`, non-5xx non-JSON responses wrap as non-retryable `LLMError`, and `content: null` raises an empty-response `LLMError`.
+- **Small contract fixes (B5):** Add optional `authority` to the 4 CLI provenance JSON schemas (with packaged mirrors); fix `scripts/bootstrap_vault.py` to write valid PageMeta and create `wiki/INDEX.md`; route all page-taking CLI commands through `_resolve_page_in_vault` and report missing in-vault files as `not_found` distinct from `outside_root`; extract H1 titles in MCP `kb_ingest`; make `approvals._b64decode` strict.
 
 ### Known limitations
 
@@ -27,6 +40,7 @@
   - **Draft generation during an open transaction:** `octopus-kb propose` remains allowed while a transaction is open because it writes no `wiki/` page.
   - **Direct adapter calls:** `ObsidianStore.apply_ops` is internal to the transaction layer (`txn.py`); direct callers are outside the D9 single-open-transaction and crash-recovery guarantee.
   - **Pre-release branch vaults:** Vaults touched by earlier pre-release builds of the v0.6.1 branch are not supported for cross-build upgrade recovery.
+- **Governance approval scope and timestamp bounds (Gov-auth, frozen per D1 / F13):** A signed `publish` approval used to activate a revision also authorizes applying proposals derived from that revision (approval action/scope is not separated between publication and apply), and approval verification checks `expires_at` without validating `issued_at`. Deferred until after v0.8 under the §9.4 governance freeze.
 
 ## [0.6.0] - 2026-04-18
 
