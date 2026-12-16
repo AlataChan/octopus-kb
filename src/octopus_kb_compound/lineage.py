@@ -347,7 +347,17 @@ def record_apply(
     *,
     attempt: int | None = None,
 ) -> None:
+    from octopus_kb_compound.proposals import ValidateRuntimeError
+    from octopus_kb_compound.resolver import require_safe_inplace_leaf
+
     proposal_id = safe_proposal_id(proposal_id)
+    log_path = require_safe_inplace_leaf(root, "apply-log.jsonl")
+    try:
+        existing = log_path.read_bytes()
+    except FileNotFoundError:
+        existing = b""
+    if existing and not existing.endswith(b"\n"):
+        raise ValidateRuntimeError("apply_log_torn")
     record: dict[str, object] = {
         "proposal_id": proposal_id,
         "authority": authority,

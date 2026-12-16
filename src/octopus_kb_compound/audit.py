@@ -242,7 +242,11 @@ def _validate_proposal_history(
     return attempts[max(attempts)][0]
 
 
-def find_open_transaction(vault: Path | str) -> dict[str, Any] | None:
+def find_open_transaction(
+    vault: Path | str,
+    *,
+    ignore_orphan_id: str | None = None,
+) -> dict[str, Any] | None:
     """Return the vault's open transaction (any ``pending`` or ``cleanup_pending`` attempt), if any."""
     records = _scan_audit_dir(vault)
     seen_ids_cf: dict[str, str] = {}
@@ -270,10 +274,44 @@ def find_open_transaction(vault: Path | str) -> dict[str, Any] | None:
     for pid, attempts in by_proposal.items():
         _validate_proposal_history(pid, attempts)
 
+    txn_dir = require_control_dir(Path(vault), "txn", create=False)
+    try:
+        txn_scanner = os.scandir(txn_dir)
+    except FileNotFoundError:
+        txn_entries = []
+    else:
+        with txn_scanner as it:
+            txn_entries = sorted(it, key=lambda item: item.name)
+    for entry in txn_entries:
+        name = entry.name
+        est = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(est.st_mode):
+            raise ValidateInputError(
+                f"control_tree_unsafe:.octopus-kb/txn/{name} "
+                f"(control_dir_symlink:.octopus-kb/txn/{name})"
+            )
+        name_cf = name.casefold()
+        prev_id = seen_ids_cf.get(name_cf)
+        if prev_id is not None and prev_id != name:
+            raise ValidateInputError("proposal_id_casefold_collision")
+        if name not in by_proposal and name != ignore_orphan_id:
+            open_records.append(
+                (2, name, 0, Path(entry.path), {"status": "orphan", "cleanup_pending": True})
+            )
+
     if not open_records:
         return None
     open_records.sort(key=lambda item: (item[0], item[1], item[2]))
     _, record_id, attempt_num, path, data = open_records[0]
+    if data["status"] == "orphan":
+        return {
+            "proposal_id": record_id,
+            "attempt": None,
+            "status": "orphan",
+            "cleanup_pending": True,
+            "audit_path": None,
+            "txn_path": f".octopus-kb/txn/{record_id}",
+        }
     return {
         "proposal_id": record_id,
         "attempt": attempt_num,
@@ -317,9 +355,12 @@ def write_pending(
     proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
     audit_dir = require_control_dir(root, "audit", create=True, sync_parent=True)
-    open_txn = find_open_transaction(root)
+    open_txn = find_open_transaction(root, ignore_orphan_id=proposal_id)
     if open_txn is not None:
-        raise ValidateInputError(f"vault_has_open_transaction:{open_txn['proposal_id']}")
+        oid = open_txn["proposal_id"]
+        if open_txn.get("status") == "orphan":
+            raise ValidateInputError(f"orphan_transaction:{oid}")
+        raise ValidateInputError(f"vault_has_open_transaction:{oid}")
     existing = find_entry(root, proposal_id)
     if existing is not None:
         existing_data = _read_entry(existing)
