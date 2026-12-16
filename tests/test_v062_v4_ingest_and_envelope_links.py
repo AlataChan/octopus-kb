@@ -281,12 +281,15 @@ def test_l5_nested_trailing_raw_and_symlinked_raw_without_vault_refused(tmp_path
         )
     assert not (outside / "existing" / "raw").exists()
 
-    # Symlinked single-level raw/ without vault= refuses with control_tree_unsafe
+    # Symlinked single-level raw/ without vault= refuses with ingest_vault_required (and control_tree_unsafe with vault=)
     v2 = _seed(tmp_path / "symraw")
     (v2 / "raw").rename(v2 / "raw_orig")
     (v2 / "raw").symlink_to(outside)
-    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required") as exc_info:
         ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, v2 / "raw")
+    assert "vault=" in str(exc_info.value)
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, v2 / "raw", vault=v2)
     assert not (outside / "demo.md").exists()
 
 
@@ -495,3 +498,114 @@ def test_w5_active_pointer_temp_uses_o_excl_nofollow_and_recovers_after_interrup
         assert fl & os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             assert fl & os.O_NOFOLLOW
+
+
+@pytest.mark.parametrize("kind", ["bare", "marked", "explicit", "flat", "nested", "vault_under_raw"])
+def test_n4_inverted_implicit_raw_all_cases(tmp_path, kind):
+    """N4 (inverted test_implicit_raw): unmarked vault trailing /raw beyond symlink refuses with ingest_vault_required."""
+    v = _seed(tmp_path)
+    sub = tmp_path / "notes"
+    (sub / "existing").mkdir(parents=True)
+    (v / "custom").mkdir()
+    (v / "custom" / "jump").symlink_to(sub)
+    dest = v / "custom" / "jump" / "existing" / "raw"
+    if kind == "marked":
+        (v / ".octopus-kb").mkdir()
+
+    if kind == "flat":
+        out = ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, v / "raw")
+        assert out.is_file()
+    elif kind == "explicit":
+        with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+            ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, dest, vault=v)
+        assert not (sub / "existing" / "raw").exists()
+    else:
+        if kind == "nested":
+            dest = v / "raw" / "nested"
+        if kind == "vault_under_raw":
+            v = _seed(tmp_path / "raw")
+            (v / ".octopus-kb").mkdir()
+            dest = v / "raw"
+        with pytest.raises(ValidateInputError, match=r"ingest_vault_required") as exc_info:
+            ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, dest)
+        assert "vault=" in str(exc_info.value)
+        if kind == "bare":
+            assert not (sub / "existing" / "raw").exists()
+        if kind == "vault_under_raw":
+            assert ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, dest, vault=v).is_file()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "real_octopus_kb_dir",
+        "real_wiki_dir",
+        "missing_raw_dir",
+        "missing_vault_markers",
+        "symlink_vault_dir",
+        "symlink_raw_dir",
+        "symlink_wiki_marker",
+        "symlink_octopus_kb_marker",
+        "nested_vault_under_unmarked_wiki",
+        "dotdot_escape",
+    ],
+)
+def test_n4_implicit_raw_requires_real_vault_raw_and_marker_dirs(tmp_path, case):
+    """N4: without vault=, accept ONLY lexical <vault>/raw where <vault>, raw/, and (.octopus-kb/ or wiki/) are real dirs."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    v = tmp_path / "vault"
+
+    if case == "real_octopus_kb_dir":
+        (v / "raw").mkdir(parents=True)
+        (v / ".octopus-kb").mkdir()
+        out = ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, v / "raw")
+        assert out == (v / "raw" / "demo.md").resolve() and out.is_file()
+        return
+    if case == "real_wiki_dir":
+        (v / "raw").mkdir(parents=True)
+        (v / "wiki").mkdir()
+        out = ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, v / "raw")
+        assert out == (v / "raw" / "demo.md").resolve() and out.is_file()
+        return
+
+    if case == "missing_raw_dir":
+        (v / "wiki").mkdir(parents=True)
+        dest = v / "raw"
+    elif case == "missing_vault_markers":
+        (v / "raw").mkdir(parents=True)
+        dest = v / "raw"
+    elif case == "symlink_vault_dir":
+        (outside / "raw").mkdir()
+        (outside / "wiki").mkdir()
+        v.symlink_to(outside)
+        dest = v / "raw"
+    elif case == "symlink_raw_dir":
+        (v / "wiki").mkdir(parents=True)
+        (v / "raw").symlink_to(outside)
+        dest = v / "raw"
+    elif case == "symlink_wiki_marker":
+        (v / "raw").mkdir(parents=True)
+        (v / "wiki").symlink_to(outside)
+        dest = v / "raw"
+    elif case == "symlink_octopus_kb_marker":
+        (v / "raw").mkdir(parents=True)
+        (v / ".octopus-kb").symlink_to(outside)
+        dest = v / "raw"
+    elif case == "nested_vault_under_unmarked_wiki":
+        (v / "wiki").mkdir(parents=True)
+        (outside / "inner" / "raw").mkdir(parents=True)
+        (outside / "inner" / "wiki").mkdir(parents=True)
+        (v / "custom").mkdir()
+        (v / "custom" / "jump").symlink_to(outside)
+        dest = v / "custom" / "jump" / "inner" / "raw"
+    else:
+        (v / "raw").mkdir(parents=True)
+        (v / "wiki").mkdir()
+        dest = v / "wiki" / ".." / "raw"
+
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required") as exc_info:
+        ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, dest)
+    assert "vault=" in str(exc_info.value)
+    assert not (outside / "demo.md").exists()
+    assert not (outside / "inner" / "raw" / "demo.md").exists()

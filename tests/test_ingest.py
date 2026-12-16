@@ -119,6 +119,7 @@ def test_generate_raw_page_writes_parseable_document(tmp_path: Path) -> None:
         raw_dir,
         lang="en",
         tags=["rag"],
+        vault=tmp_path,
     )
 
     raw = output_path.read_text(encoding="utf-8")

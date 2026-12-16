@@ -252,8 +252,17 @@ def _is_vault_marker_dir(candidate: Path) -> bool:
         return False
     return (
         _is_real_dir(candidate / MANAGED_DIR)
+        or _is_real_dir(candidate / "wiki")
         or _is_real_file(candidate / ".octopus-kb.yml")
         or _is_real_file(candidate / ".octopus-kb.yaml")
+    )
+
+
+def _ingest_vault_required_error(raw_dest: Path) -> ValidateInputError:
+    return ValidateInputError(
+        f"ingest_vault_required:{raw_dest} "
+        f"(pass an explicit vault root, e.g. "
+        f"generate_raw_page(body, metadata, dest_dir, vault=vault_root))"
     )
 
 
@@ -276,14 +285,15 @@ def _resolve_dest_parts(dest_dir: Path, vault: Path | None) -> tuple[Path, tuple
                     return vault_real, parts
         raise ValidateInputError(f"control_tree_unsafe:{raw_dest}")
     if not raw_dest.name or raw_dest.name in (".", "..") or ".." in raw_dest.parts:
-        raise ValidateInputError(f"control_tree_unsafe:{raw_dest}")
+        raise _ingest_vault_required_error(raw_dest)
     abs_dest = raw_dest if raw_dest.is_absolute() else Path(os.getcwd()) / raw_dest
-    # Without vault=, accept ONLY a single-level destination directly inside a raw/ directory.
+    # Without vault=, accept ONLY a lexical <vault>/raw destination where <vault>,
+    # <vault>/raw, and either <vault>/.octopus-kb/ or <vault>/wiki/ are real directories.
     if abs_dest.name != "raw":
-        raise ValidateInputError(f"ingest_vault_required:{raw_dest}")
+        raise _ingest_vault_required_error(raw_dest)
     parent = abs_dest.parent
     if parent == abs_dest:
-        raise ValidateInputError(f"ingest_vault_required:{raw_dest}")
+        raise _ingest_vault_required_error(raw_dest)
     for anc in parent.parents:
         try:
             rel_from_anc = abs_dest.relative_to(anc).parts
@@ -292,13 +302,11 @@ def _resolve_dest_parts(dest_dir: Path, vault: Path | None) -> tuple[Path, tuple
         if not rel_from_anc:
             continue
         if rel_from_anc[0].casefold() == "raw" or _is_vault_marker_dir(anc):
-            raise ValidateInputError(f"ingest_vault_required:{raw_dest}")
-    try:
-        pst = os.lstat(parent)
-    except FileNotFoundError as exc:
-        raise ValidateInputError(f"ingest_vault_required:{raw_dest}") from exc
-    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
-        raise ValidateInputError(f"control_tree_unsafe:{parent}")
+            raise _ingest_vault_required_error(raw_dest)
+    if not _is_real_dir(parent) or not _is_real_dir(abs_dest):
+        raise _ingest_vault_required_error(raw_dest)
+    if not (_is_real_dir(parent / MANAGED_DIR) or _is_real_dir(parent / "wiki")):
+        raise _ingest_vault_required_error(raw_dest)
     return parent.resolve(), ("raw",)
 
 

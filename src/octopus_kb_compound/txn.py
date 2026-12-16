@@ -131,26 +131,31 @@ _RECOVERY_GUIDE = "docs/recovery.md"
 
 
 def _find_legacy_quarantine_paths(root: Path, proposal_id: str) -> list[str]:
-    """Return sorted relative paths of ``.octopus-kb/legacy-quarantine/<id>.*`` entries."""
+    """Return sorted relative paths of positive-numbered ``.octopus-kb/legacy-quarantine/<id>.<n>`` directories."""
     quarantine_root = require_control_dir(root, "legacy-quarantine", create=False)
     try:
         scanner = os.scandir(quarantine_root)
     except FileNotFoundError:
         return []
     prefix_cf = f"{proposal_id}.".casefold()
-    matches: list[tuple[int, int, str]] = []
+    matches: list[tuple[int, str]] = []
     with scanner as it:
         for entry in it:
             name = entry.name
             if not name.casefold().startswith(prefix_cf):
                 continue
             suffix = name[len(proposal_id) + 1 :]
-            if suffix.isascii() and suffix.isdigit():
-                matches.append((0, int(suffix), name))
-            else:
-                matches.append((1, 0, name))
+            if not (suffix.isascii() and suffix.isdigit()) or suffix.startswith("0"):
+                continue
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+                continue
+            matches.append((int(suffix), name))
     matches.sort()
-    return [f".octopus-kb/legacy-quarantine/{name}" for _, _, name in matches]
+    return [f".octopus-kb/legacy-quarantine/{name}" for _, name in matches]
 
 
 def _quarantine_hint(root: Path, proposal_id: str | None) -> str:
@@ -159,7 +164,7 @@ def _quarantine_hint(root: Path, proposal_id: str | None) -> str:
     quarantined = _find_legacy_quarantine_paths(root, proposal_id)
     if not quarantined:
         return ""
-    return f"; quarantined legacy evidence exists at {', '.join(quarantined)}"
+    return f"; candidate quarantined legacy directories exist at {', '.join(quarantined)}"
 
 
 def _annotate_missing_backup_quarantine(
@@ -183,7 +188,7 @@ def _annotate_missing_backup_quarantine(
     if not quarantined:
         return refusal
     return (
-        f"{refusal} (quarantined legacy evidence exists at {', '.join(quarantined)}; "
+        f"{refusal} (candidate quarantined legacy directories exist at {', '.join(quarantined)}; "
         f"see {_RECOVERY_GUIDE})"
     )
 

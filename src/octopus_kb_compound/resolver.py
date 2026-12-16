@@ -43,7 +43,7 @@ _CONTROL_WRITE_NAMESPACES = (
     "part-propose",
     "legacy-quarantine",
 )
-_CONTROL_INPLACE_NAMESPACES = frozenset({"locks", "lineage"})
+_CONTROL_INPLACE_NAMESPACES = frozenset({"locks", "lineage", "legacy-quarantine"})
 
 
 class VaultRootError(Exception):
@@ -427,6 +427,10 @@ def fsync_dir(directory: Path) -> None:
 
 
 def _control_symlink_error(rel: str) -> ValidateInputError:
+    if rel == f"{MANAGED_DIR}/legacy-quarantine" or rel.startswith(f"{MANAGED_DIR}/legacy-quarantine/"):
+        return ValidateInputError(
+            f"control_tree_unsafe:{rel} (control_dir_symlink:{rel}; see docs/recovery.md)"
+        )
     return ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
 
 
@@ -666,12 +670,20 @@ def check_control_tree(root: str | Path) -> None:
                                     ns == "interpretations" and entry.name == ".lock"
                                 ):
                                     if est.st_nlink > 1:
+                                        if ns == "legacy-quarantine":
+                                            raise ValidateInputError(
+                                                f"control_tree_unsafe:{rel}:hardlink (see docs/recovery.md)"
+                                            )
                                         raise ValidateInputError(
                                             f"control_tree_unsafe:{rel}:hardlink"
                                         )
                             else:
                                 if ns == "txn" and current == ns_path:
                                     raise unexpected_txn_entry_error(entry.name)
+                                if ns == "legacy-quarantine":
+                                    raise ValidateInputError(
+                                        f"control_tree_unsafe:{rel} (see docs/recovery.md)"
+                                    )
                                 raise ValidateInputError(f"control_tree_unsafe:{rel}")
             return
         except FileNotFoundError:

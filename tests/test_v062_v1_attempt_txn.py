@@ -1565,3 +1565,95 @@ def test_n3_inverted_exit_after_rename_resyncs_both_parent_fds(tmp_path):
     assert (k / "txn").stat().st_ino in synced_dir_inodes
     assert (q / "backup" / "wiki" / "LOG.md").read_bytes() == before
     assert audit.find_open_transaction(v) is None
+
+
+@pytest.mark.parametrize("kind", ["hard", "nested_hard", "sym", "fifo", "hints"])
+def test_n6_inverted_quarantine_hints_and_control_tree_checks(tmp_path, kind, capsys):
+    """N6 (inverted test_quarantine[hard,sym,fifo,hints]): positive-numbered candidate dirs, recovery guide pointers, hardlink refusal."""
+    import os as _os
+
+    v = _seed(tmp_path / kind)
+    k = v / ".octopus-kb"
+    p = _append_log_proposal()
+    before = b"# Log\n"
+    after = b"# Log\n2026-04-18: hello\n"
+    (v / "wiki" / "LOG.md").write_bytes(after if kind == "hints" else before)
+
+    txn_dir = k / "txn" / "p1"
+    (txn_dir / "backup" / "wiki").mkdir(parents=True)
+    (txn_dir / "backup" / "wiki" / "LOG.md").write_bytes(before)
+    (txn_dir / "new" / "wiki").mkdir(parents=True)
+    (txn_dir / "new" / "wiki" / "LOG.md").write_bytes(after)
+
+    a1_path = k / "audit" / "p1.a1.json"
+    _write_v061_audit(
+        a1_path,
+        proposal_id="p1",
+        attempt=1,
+        status="pending" if kind == "hints" else "rolled_back",
+        source=p["source"],
+        before=before,
+        after=after,
+        cleanup_pending=(kind != "hints"),
+    )
+    orig_audit = a1_path.read_bytes()
+
+    q = k / "legacy-quarantine"
+    q.mkdir(parents=True, exist_ok=True)
+    other = tmp_path / f"external-{kind}"
+    other.write_text("untouched", encoding="utf-8")
+
+    if kind == "hints":
+        txn_dir.rename(tmp_path / "copyold")
+        (q / "p1.notes").write_text("not evidence", encoding="utf-8")
+        (q / "p1.0").mkdir()
+        (q / "p1.01").mkdir()
+        (q / "p1.2").write_text("not a folder", encoding="utf-8")
+        (q / "p1.3").mkdir()
+        rc = cli.main(["recover", "p1", "--vault", str(v)])
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "legacy_txn_evidence_missing:p1" in err
+        assert "docs/recovery.md" in err
+        assert "candidate" in err.lower()
+        assert ".octopus-kb/legacy-quarantine/p1.3" in err
+        for bogus in ("p1.notes", "p1.0", "p1.01", "p1.2"):
+            assert bogus not in err, err
+        # Also verify missing-backup annotation labels positive-numbered dirs as candidate and ignores non-dirs/zero
+        v2, k2, p2 = _start(tmp_path / "hints-scoped")
+        _fail(v2, p2)
+        (k2 / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").unlink()
+        q2 = k2 / "legacy-quarantine"
+        q2.mkdir(parents=True, exist_ok=True)
+        (q2 / "p1.0").mkdir()
+        (q2 / "p1.2").write_text("file", encoding="utf-8")
+        (q2 / "p1.4").mkdir()
+        rec2 = a.recover_proposal("p1", v2)
+        assert rec2.status == "recovery_refused" and rec2.message is not None
+        assert "candidate" in rec2.message.lower()
+        assert ".octopus-kb/legacy-quarantine/p1.4" in rec2.message
+        assert "p1.0" not in rec2.message and "p1.2" not in rec2.message
+        assert "docs/recovery.md" in rec2.message
+        return
+
+    slot = q / "P1.1"
+    if kind == "hard":
+        _os.link(other, slot)
+    elif kind == "nested_hard":
+        slot.mkdir()
+        _os.link(other, slot / "nested.md")
+    elif kind == "sym":
+        slot.symlink_to(other)
+    elif kind == "fifo":
+        _os.mkfifo(slot)
+
+    rc = cli.main(["recover", "p1", "--vault", str(v)])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "control_tree_unsafe" in err
+    assert "docs/recovery.md" in err
+    if kind in ("hard", "nested_hard"):
+        assert ":hardlink" in err
+    assert (txn_dir / "backup" / "wiki" / "LOG.md").read_bytes() == before
+    assert a1_path.read_bytes() == orig_audit
+    assert other.read_text(encoding="utf-8") == "untouched"
