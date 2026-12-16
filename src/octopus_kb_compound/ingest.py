@@ -3,8 +3,10 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import ipaddress
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 import urllib.error
 import urllib.request
@@ -14,8 +16,8 @@ from octopus_kb_compound import __version__
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.proposals import ValidateInputError
-from octopus_kb_compound.resolver import require_control_dir, require_safe_inplace_leaf
-from octopus_kb_compound.txn import guarded_replace
+from octopus_kb_compound.resolver import MANAGED_DIR, require_control_dir, require_safe_inplace_leaf
+from octopus_kb_compound.txn import default_create_mode, guarded_replace
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _TRUNCATED_DATA_IMAGE_RE = re.compile(
@@ -116,7 +118,7 @@ def generate_raw_page(
     vault: Path | None = None,
 ) -> Path:
     vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
-    if not vault_root.exists() and not vault_root.is_symlink():
+    if vault is not None and not vault_root.exists() and not vault_root.is_symlink():
         vault_root.mkdir(parents=True, exist_ok=True)
     require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
@@ -142,7 +144,13 @@ def generate_raw_page(
     path = _resolve_unique_path(dest_dir, _slugify(title), vault=vault)
     rendered_body = body.rstrip()
     content = f"{render_frontmatter(meta)}\n{rendered_body}\n" if rendered_body else f"{render_frontmatter(meta)}\n"
-    outcome = guarded_replace(path, None, content.encode("utf-8"))
+    outcome = guarded_replace(
+        path,
+        None,
+        content.encode("utf-8"),
+        temp_prefix=".okb-",
+        mode=default_create_mode(),
+    )
     if not outcome.ok:
         raise ValidateInputError(f"ingest_destination_conflict:{path.name}:{outcome.reason}")
     return path
@@ -221,6 +229,69 @@ def _now_iso() -> str:
     return datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
+def _is_real_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode)
+
+
+def _is_real_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+
+
+def _has_symlink_between(higher: Path, lower: Path) -> bool:
+    try:
+        rel_parts = lower.relative_to(higher).parts
+    except ValueError:
+        return False
+    cur = higher
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def _is_vault_marker_dir(candidate: Path) -> bool:
+    if not _is_real_dir(candidate):
+        return False
+    return (
+        _is_real_dir(candidate / MANAGED_DIR)
+        or _is_real_file(candidate / ".octopus-kb.yml")
+        or _is_real_file(candidate / ".octopus-kb.yaml")
+    )
+
+
+def _derive_trusted_root(abs_dest: Path) -> tuple[Path, tuple[str, ...]] | None:
+    candidates: list[tuple[Path, tuple[str, ...]]] = []
+    for anc in abs_dest.parents:
+        try:
+            rel_parts = abs_dest.relative_to(anc).parts
+        except ValueError:
+            continue
+        if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
+            continue
+        if _is_vault_marker_dir(anc) or (rel_parts[0] == "raw" and _is_real_dir(anc)):
+            candidates.append((anc, rel_parts))
+    if not candidates:
+        return None
+    selected = candidates[0]
+    for higher in candidates[1:]:
+        if _has_symlink_between(higher[0], selected[0]):
+            selected = higher
+    return selected[0].resolve(), selected[1]
+
+
 def _resolve_dest_parts(dest_dir: Path, vault: Path | None) -> tuple[Path, tuple[str, ...]]:
     raw_dest = Path(dest_dir)
     if vault is not None:
@@ -235,16 +306,26 @@ def _resolve_dest_parts(dest_dir: Path, vault: Path | None) -> tuple[Path, tuple
             if parts and not any(part in ("", ".", "..") for part in parts):
                 return vault_real, parts
         raise ValidateInputError(f"control_tree_unsafe:{raw_dest}")
-    if not raw_dest.name or raw_dest.name in (".", ".."):
+    if not raw_dest.name or raw_dest.name in (".", "..") or ".." in raw_dest.parts:
         raise ValidateInputError(f"control_tree_unsafe:{raw_dest}")
-    if raw_dest.parent.is_symlink():
-        raise ValidateInputError(f"control_tree_unsafe:{raw_dest.parent}")
-    return raw_dest.parent, (raw_dest.name,)
+    abs_dest = raw_dest if raw_dest.is_absolute() else Path(os.getcwd()) / raw_dest
+    derived = _derive_trusted_root(abs_dest)
+    if derived is not None:
+        return derived
+    # No trusted vault root could be established: allow only an existing real parent (single-level call).
+    parent = abs_dest.parent
+    try:
+        pst = os.lstat(parent)
+    except OSError as exc:
+        raise ValidateInputError(f"control_tree_unsafe:{raw_dest}") from exc
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        raise ValidateInputError(f"control_tree_unsafe:{parent}")
+    return parent.resolve(), (abs_dest.name,)
 
 
 def _resolve_unique_path(dest_dir: Path, slug: str, *, vault: Path | None = None) -> Path:
     vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
-    if not vault_root.exists() and not vault_root.is_symlink():
+    if vault is not None and not vault_root.exists() and not vault_root.is_symlink():
         vault_root.mkdir(parents=True, exist_ok=True)
     require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 

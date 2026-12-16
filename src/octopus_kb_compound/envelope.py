@@ -24,9 +24,11 @@ trust a record only when it matches the pointer.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
+import stat
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -49,6 +51,7 @@ from octopus_kb_compound.approvals import (
 from octopus_kb_compound.jsoncanon import canonical_bytes
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.frontmatter import render_frontmatter
+from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import (
     VaultRootError,
     deployment_tenant,
@@ -370,6 +373,9 @@ def _commit(
     require_safe_inplace_leaf(root, "activations", f"{logical}.jsonl")
     for spec in manifest["parts"]:
         require_safe_inplace_leaf(root, "revisions", revision, f"{int(spec['index']):04d}.md")
+    require_control_dir(root, "active", create=False)
+    require_safe_inplace_leaf(root, "active", f".{logical}.tmp")
+    require_safe_inplace_leaf(root, "active", logical)
     _mkdir_durable(revision_dir)
     staged = {part["index"]: part for part in _staged_parts(root, logical, revision, )}
     bindings_parts = []
@@ -436,12 +442,13 @@ def _commit(
     _fsync_dir(record_path.parent, "activation-dir")
     _checkpoint("before_pointer")
 
-    active_dir = root / ".octopus-kb" / "active"
+    active_dir = require_control_dir(root, "active", create=False)
+    temporary = require_safe_inplace_leaf(root, "active", f".{logical}.tmp")
+    target_pointer = require_safe_inplace_leaf(root, "active", logical)
     _mkdir_durable(active_dir)
-    temporary = active_dir / f".{logical}.tmp"
-    _write_fsync(temporary, (revision + "\n").encode("utf-8"), "pointer-temp")
+    _write_pointer_temp_exclusive(temporary, (revision + "\n").encode("utf-8"), "pointer-temp")
     _checkpoint("before_rename")
-    os.replace(temporary, active_dir / logical)
+    os.replace(temporary, target_pointer)
     DURABILITY_LOG.append("pointer-rename")
     _fsync_dir(active_dir, "active-dir")
 
@@ -521,6 +528,39 @@ def _mkdir_durable(path: Path) -> None:
     for directory in reversed(missing):
         directory.mkdir(exist_ok=True)
         _fsync_dir(directory.parent, "ancestor-dir")
+
+
+def _write_pointer_temp_exclusive(path: Path, payload: bytes, event: str) -> None:
+    rel = f".octopus-kb/active/{path.name}"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{rel}")
+        if st.st_nlink > 1:
+            raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
+        os.unlink(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o644)
+    except FileExistsError as exc:
+        raise ValidateInputError(f"control_tree_unsafe:{rel}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})") from exc
+        raise
+    try:
+        _write_all(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    DURABILITY_LOG.append(event)
 
 
 def _write_fsync(path: Path, payload: bytes, event: str) -> None:

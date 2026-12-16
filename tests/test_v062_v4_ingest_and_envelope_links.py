@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from octopus_kb_compound import cli, ingest
+from octopus_kb_compound import cli, envelope as envelope_mod, ingest
 from octopus_kb_compound.proposals import ValidateInputError
 from tests.test_apply import _seed
 from tests.test_phase2a_lineage import NOW, VAULT_ID, _bundle, ingest_envelope, world  # noqa: F401
@@ -146,3 +148,211 @@ def test_v4_inverted_envelope_writes_refuse_preexisting_links(world, target_kind
     else:
         assert list(outside.iterdir()) == []
     assert not (root / "active" / logical).exists()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_w3_inverted_nested_raw_ancestor(tmp_path, explicit):
+    """Inverted test_nested_raw_ancestor: nested raw/ ancestor symlink is refused even without vault=."""
+    v = _seed(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (v / "raw" / "link").symlink_to(outside)
+    dest = v / "raw" / "link" / "child" / "grandchild"
+    kwargs = {"vault": v} if explicit else {}
+
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, dest, **kwargs)
+    assert list(outside.iterdir()) == []
+
+
+def test_w3_nested_ingest_derives_octopus_kb_root_and_defeats_decoy_marker(tmp_path):
+    """Without vault=, derive nearest .octopus-kb/ ancestor and reject symlinks even if target has .octopus-kb/."""
+    v = _seed(tmp_path)
+    (v / ".octopus-kb").mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    (outside / "child" / ".octopus-kb").mkdir(parents=True)
+    (v / "custom").mkdir()
+    (v / "custom" / "link").symlink_to(outside)
+    dest = v / "custom" / "link" / "child" / "grandchild"
+
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, dest)
+    assert not (outside / "child" / "grandchild").exists()
+
+
+def test_w3_nested_without_trusted_root_fails_closed_while_single_level_and_valid_nested_work(tmp_path):
+    """Nested destinations without any trusted vault root fail closed; single-level and real in-vault nested work."""
+    # Nested destination with no .octopus-kb/ and no raw/ fails closed before creating anything
+    orphan_nested = tmp_path / "plain" / "child" / "grandchild"
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, orphan_nested)
+    assert not (tmp_path / "plain").exists()
+
+    # Nested through symlink with no vault marker also fails closed
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "link").symlink_to(outside)
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, tmp_path / "link" / "a" / "b")
+    assert list(outside.iterdir()) == []
+
+    # Existing single-level call keeps working (both non-raw existing parent and raw/)
+    single = ingest.generate_raw_page("hello", {"title": "single", "ingest_method": "test"}, tmp_path / "notes")
+    assert single == tmp_path / "notes" / "single.md"
+    assert single.is_file()
+
+    # Valid real nested destination under vault/raw/ without vault= works cleanly
+    v = _seed(tmp_path / "vault")
+    nested_ok = ingest.generate_raw_page(
+        "nested body", {"title": "nested", "ingest_method": "test"}, v / "raw" / "sub" / "deep"
+    )
+    assert nested_ok == v / "raw" / "sub" / "deep" / "nested.md"
+    assert nested_ok.is_file()
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o077, 0o002])
+def test_w4_inverted_ingest_mode(tmp_path, mask):
+    """Inverted test_ingest_mode: ingested file gets 0666 & ~umask just like an ordinary create."""
+    v = _seed(tmp_path)
+    prior = os.umask(mask)
+    try:
+        normal = v / "raw" / "ordinary.md"
+        normal.write_bytes(b"ordinary")
+        new = ingest.generate_raw_page("test", {"title": "review", "ingest_method": "test"}, v / "raw", vault=v)
+        expected_mode = 0o666 & ~mask
+        assert stat.S_IMODE(normal.stat().st_mode) == expected_mode
+        assert stat.S_IMODE(new.stat().st_mode) == expected_mode
+    finally:
+        os.umask(prior)
+
+
+def test_w4_long_248_letter_title_succeeds(tmp_path):
+    """A 248-letter title produces a legal 251-char filename without ENAMETOOLONG from temp naming."""
+    v = _seed(tmp_path)
+    long_title = "a" * 248
+    seen_tmp_names: list[str] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        p = Path(path)
+        if p.parent == (v / "raw").resolve() and p.name.endswith(".tmp"):
+            seen_tmp_names.append(p.name)
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch.object(os, "open", spy_open):
+        out = ingest.generate_raw_page(
+            "long title body",
+            {"title": long_title, "ingest_method": "test"},
+            v / "raw",
+            vault=v,
+        )
+    assert out.name == f"{long_title}.md"
+    assert len(out.name) == 251
+    assert out.is_file()
+    assert "long title body" in out.read_text(encoding="utf-8")
+    assert len(seen_tmp_names) == 1
+    assert seen_tmp_names[0].startswith(".okb-") and seen_tmp_names[0].endswith(".tmp")
+    assert len(seen_tmp_names[0]) == len(".okb-12345678.tmp")
+
+
+@pytest.mark.parametrize(
+    "link_kind",
+    ["hardlink", "symlink_live", "symlink_broken", "parent_symlink", "pointer_symlink_broken", "pointer_hardlink_empty"],
+)
+def test_w5_inverted_active_pointer_refuses_links(world, link_kind):  # noqa: F811
+    """Inverted test_active_pointer_outside_d10: active/ temp and pointer refuse links under D10."""
+    v, key, _ = world
+    bundle = _bundle(
+        v,
+        key,
+        ["ledger_status: succeeded"],
+        placement="manuals/partial.docx",
+        statuses=["completed_partial"],
+        manifest_status="completed_partial",
+    )
+    manifest = bundle["manifest"]
+    logical = manifest["logical_document_id"]
+    active_dir = v / ".octopus-kb" / "active"
+    temp_path = active_dir / f".{logical}.tmp"
+    pointer_path = active_dir / logical
+
+    outside_dir = v.parent / f"outside-active-{link_kind}"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    target = outside_dir / "canary.dat"
+
+    if link_kind == "parent_symlink":
+        active_dir.parent.mkdir(parents=True, exist_ok=True)
+        active_dir.symlink_to(outside_dir)
+    elif link_kind == "hardlink":
+        active_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"keep")
+        os.link(target, temp_path)
+    elif link_kind == "symlink_live":
+        active_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"keep")
+        temp_path.symlink_to(target)
+    elif link_kind == "symlink_broken":
+        active_dir.mkdir(parents=True, exist_ok=True)
+        temp_path.symlink_to(target)
+    elif link_kind == "pointer_symlink_broken":
+        active_dir.mkdir(parents=True, exist_ok=True)
+        pointer_path.symlink_to(target)
+    elif link_kind == "pointer_hardlink_empty":
+        active_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+        os.link(target, pointer_path)
+
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest_envelope(VAULT_ID, manifest, bundle["parts"], bundle["approval"], now=NOW)
+
+    if link_kind in ("hardlink", "symlink_live"):
+        assert target.read_bytes() == b"keep"
+    elif link_kind == "pointer_hardlink_empty":
+        assert target.read_bytes() == b""
+    elif link_kind in ("symlink_broken", "pointer_symlink_broken"):
+        assert not target.exists()
+    else:
+        assert list(outside_dir.iterdir()) == []
+    if link_kind not in ("pointer_symlink_broken", "pointer_hardlink_empty"):
+        assert not pointer_path.exists()
+
+
+def test_w5_active_pointer_temp_uses_o_excl_nofollow_and_recovers_after_interrupt(world):  # noqa: F811
+    """Active pointer temp open uses O_EXCL | O_NOFOLLOW and still recovers a safe interrupted temp file."""
+    v, key, _ = world
+    bundle = _bundle(
+        v,
+        key,
+        ["ledger_status: succeeded"],
+        placement="manuals/excl.docx",
+        statuses=["completed_partial"],
+        manifest_status="completed_partial",
+    )
+    manifest = bundle["manifest"]
+    logical = manifest["logical_document_id"]
+    expected_tmp = v / ".octopus-kb" / "active" / f".{logical}.tmp"
+
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        if Path(path) == expected_tmp:
+            seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch.object(os, "open", spy_open):
+        envelope_mod.FAULT = "before_rename"
+        try:
+            with pytest.raises(envelope_mod.ActivationInterrupted):
+                ingest_envelope(VAULT_ID, manifest, bundle["parts"], bundle["approval"], now=NOW)
+        finally:
+            envelope_mod.FAULT = None
+        assert expected_tmp.is_file()
+        res = ingest_envelope(VAULT_ID, manifest, bundle["parts"], bundle["approval"], now=NOW)
+        assert res["status"] == "activated"
+
+    assert len(seen_flags) == 2
+    for fl in seen_flags:
+        assert fl & os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            assert fl & os.O_NOFOLLOW
