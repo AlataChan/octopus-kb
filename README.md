@@ -122,7 +122,7 @@ Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`updat
 | `octopus-kb ingest-url <url> --vault <v> [--tags t1,t2] [--lang zh]` | Fetch a public URL via Jina Reader → `raw/*.md`. Rejects localhost and private IPs |
 | `octopus-kb ingest-file <path> --vault <v> [--tags t1,t2] [--lang zh]` | Convert a local file via `markitdown` → `raw/*.md` |
 
-> **Note:** The `[ingest]` extra (`markitdown[docx,pdf]>=0.1.5`) supports DOCX and PDF only; `.pptx` files are unsupported and fail with a missing-dependency error.
+> **Note:** The `[ingest]` extra (`markitdown[docx,pdf]>=0.1.5`) supports DOCX and PDF only; `.pptx` files are unsupported and fail with a missing-dependency error. Generated slugs and filenames (ingest titles, URL slugs, and `create_page` filenames) are capped at **120 UTF-8 bytes** on a character boundary with a `-<sha256[:8]>` suffix when truncated (short names stay unchanged). `ingest-file` enforces a configurable input file size limit via `ingest.max_file_bytes` in `.octopus-kb/config.toml` (default **64 MiB** / `67108864` bytes), refusing larger files before conversion with `ingest_file_too_large:<bytes>><limit>`.
 
 ### Migration / Export
 
@@ -177,6 +177,8 @@ api_key_env = "ANTHROPIC_API_KEY"
 ```
 
 Override per-call: `octopus-kb propose raw/foo.md --vault . --profile cloud-cheap`.
+
+Optional `[ingest]` section in `.octopus-kb/config.toml` sets `max_file_bytes` (positive integer, default `67108864` = 64 MiB) for `ingest-file`; files exceeding the limit are refused before conversion with `ingest_file_too_large:<bytes>><limit>`.
 
 ### Model Policy (`OCTOPUS_KB_MODEL_POLICY`)
 

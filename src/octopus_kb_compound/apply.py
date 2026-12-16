@@ -29,6 +29,7 @@ from octopus_kb_compound.ckr.operations import (
     CreatePageOp,
     operations_from_proposal,
 )
+from octopus_kb_compound.filenames import cap_page_path
 from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lineage import (
     assess_lineage,
@@ -700,7 +701,11 @@ def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
 
 def _op_target(op: dict[str, Any]) -> str | None:
     target = op.get("path") or op.get("target_page")
-    return target if isinstance(target, str) else None
+    if not isinstance(target, str):
+        return None
+    if op.get("op") == "create_page":
+        return cap_page_path(target)
+    return target
 
 
 def _handle_hard_reject(
@@ -814,7 +819,7 @@ def _prepared_append_missing_target(
     created_locators: set[str] = set()
     for op in ops:
         if isinstance(op, CreatePageOp):
-            created_locators.add(op.page.storage.locator)
+            created_locators.add(cap_page_path(op.page.storage.locator))
             continue
         if isinstance(op, AppendLogOp):
             rel_path = op.target.locator
@@ -835,7 +840,7 @@ def _target_existence_error(root: Path, proposal: dict[str, Any]) -> str | None:
         if kind == "create_page":
             path = op.get("path")
             if isinstance(path, str) and path:
-                created_keys.add(_normalize_target_key(path))
+                created_keys.add(_normalize_target_key(cap_page_path(path)))
             continue
         if kind in ("add_alias", "append_log"):
             target = _op_target(op)

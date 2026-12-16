@@ -13,6 +13,8 @@ import urllib.request
 from urllib.parse import urlparse
 
 from octopus_kb_compound import __version__
+from octopus_kb_compound.config import DEFAULT_MAX_FILE_BYTES
+from octopus_kb_compound.filenames import MAX_FILENAME_BYTES, cap_utf8_slug
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.proposals import ValidateInputError
@@ -78,7 +80,28 @@ def fetch_url_as_markdown(url: str, *, timeout: int = 30) -> tuple[str, dict[str
     }
 
 
-def convert_file_to_markdown(file_path: str) -> tuple[str, dict[str, Any]]:
+def check_ingest_file_size(
+    file_path: str | Path,
+    *,
+    max_file_bytes: int | None = None,
+) -> int:
+    """Verify ``file_path`` does not exceed ``max_file_bytes`` before conversion."""
+    limit = DEFAULT_MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValidateInputError(f"invalid_max_file_bytes:{limit!r}")
+    size = Path(file_path).stat().st_size
+    if size > limit:
+        raise ValidateInputError(f"ingest_file_too_large:{size}>{limit}")
+    return size
+
+
+def convert_file_to_markdown(
+    file_path: str,
+    *,
+    max_file_bytes: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    source_path = Path(file_path)
+    check_ingest_file_size(source_path, max_file_bytes=max_file_bytes)
     try:
         from markitdown import MarkItDown
     except ImportError as exc:
@@ -87,7 +110,6 @@ def convert_file_to_markdown(file_path: str) -> tuple[str, dict[str, Any]]:
             "Install with: pip install octopus-kb[ingest]"
         ) from exc
 
-    source_path = Path(file_path)
     source_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
     result = MarkItDown().convert(str(source_path))
     body = result.text_content
@@ -142,7 +164,7 @@ def generate_raw_page(
     )
 
     path = _resolve_unique_path(
-        vault_root.joinpath(*rel_parts), _slugify(title), vault=vault_root
+        vault_root.joinpath(*rel_parts), _raw_slugify(title), vault=vault_root
     )
     rendered_body = body.rstrip()
     content = f"{render_frontmatter(meta)}\n{rendered_body}\n" if rendered_body else f"{render_frontmatter(meta)}\n"
@@ -194,7 +216,7 @@ def _slug_from_url(url: str) -> str:
     return _slugify(raw)
 
 
-def _slugify(title: str) -> str:
+def _raw_slugify(title: str) -> str:
     chars: list[str] = []
     last_was_dash = False
     for char in title.strip().lower():
@@ -208,6 +230,10 @@ def _slugify(title: str) -> str:
 
     slug = "".join(chars).strip("-")
     return slug or "source"
+
+
+def _slugify(title: str) -> str:
+    return cap_utf8_slug(_raw_slugify(title), max_bytes=MAX_FILENAME_BYTES)
 
 
 def _first_paragraph(body: str) -> str:
@@ -333,14 +359,27 @@ def _resolve_unique_path(dest_dir: Path, slug: str, *, vault: Path | None = None
             vault_root.mkdir(parents=True, exist_ok=True)
         require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
-    candidate = require_safe_inplace_leaf(vault_root, *rel_parts[1:], f"{slug}.md", base_dir=rel_parts[0])
+    def _capped_filename(suffix_text: str) -> str:
+        full_name = f"{slug}{suffix_text}"
+        if len(full_name.encode("utf-8")) <= MAX_FILENAME_BYTES:
+            return full_name
+        stem_budget = MAX_FILENAME_BYTES - len(suffix_text.encode("utf-8"))
+        capped = cap_utf8_slug(slug, max_bytes=stem_budget)
+        return f"{capped}{suffix_text}"
+
+    candidate = require_safe_inplace_leaf(
+        vault_root, *rel_parts[1:], _capped_filename(".md"), base_dir=rel_parts[0]
+    )
     if not candidate.exists():
         return candidate
 
     index = 2
     while True:
         candidate = require_safe_inplace_leaf(
-            vault_root, *rel_parts[1:], f"{slug}-{index}.md", base_dir=rel_parts[0]
+            vault_root,
+            *rel_parts[1:],
+            _capped_filename(f"-{index}.md"),
+            base_dir=rel_parts[0],
         )
         if not candidate.exists():
             return candidate

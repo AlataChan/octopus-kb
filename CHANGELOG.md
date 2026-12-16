@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0] - Unreleased
+
+### Added
+
+- **Unified PyYAML frontmatter codec (`yamlcodec.py`, T1):** Added `FrontmatterLoader` (custom `SafeLoader` keeping dates/timestamps and YAML-1.1 `yes`/`no`/`on`/`off`/`y`/`n` as strings, keeping `true`/`false` as booleans, stripping a leading UTF-8 BOM, and rejecting duplicate/unhashable keys) and `dump_frontmatter` (`safe_dump` preserving key order and unknown keys). Migrated `frontmatter.py`, `profile.py` (fixing quoted and inline `exclude_globs` in `.octopus-kb.yml`, R14.5), `adapters/obsidian/codec.py`, and `adapters/obsidian/store.py`. Retired the A5 defer guard for all round-trippable YAML shapes (inline lists, unindented/4-space lists, `>`/`|` blocks, long summaries >72 chars, flow maps, BOM) while continuing to refuse frontmatter containing YAML comments (`FrontmatterNotRoundTrippableError`).
+- **Unified wikilink parser & path-first resolution (`links.py`, T2):** Added `WikiLink` and `parse_wikilinks` with Markdown fenced (`` ``` `` / `~~~`) and inline code stripping across all consumers (`lint`, `suggest-links`, `neighbors`, `impact`, `retrieve`, `export`, `lookup`, and `store`). Explicit vault-relative path targets resolve first, with title/alias resolution applied only when unambiguous (fixing R11.1–4). `#heading`/`^block` fragments resolve the page part only (with `[[#h]]`/`[[#^b]]` treated as same-page anchors); non-`.md` embeds (`![[x.png]]`) are checked by vault-relative path or unique basename in the vault, otherwise reporting `BROKEN_LINK` as a missing embed. `normalize_page_name` preserves `+` and `#` so `C++`, `C#`, and `C` stay distinct without collision. `suggest-links` applies ASCII word boundaries only on ASCII word edges so aliases match inside running CJK text.
+- **Filename safety & `ingest-file` size limit (T3):** Generated slugs and filenames (ingest titles, URL slugs, and `create_page` paths) are capped at **120 UTF-8 bytes**, truncating on a character boundary with `-<sha256[:8]>` when truncated while leaving short names unchanged. `ingest-file` reads `ingest.max_file_bytes` from `.octopus-kb/config.toml` (default **64 MiB** / `67108864` bytes) and refuses larger files before conversion with `ingest_file_too_large:<bytes>><limit>`.
+
 ## [0.6.2] - 2026-12-16
 
 ### Fixed

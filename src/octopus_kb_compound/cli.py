@@ -13,6 +13,7 @@ from octopus_kb_compound.apply import (
 )
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound import __version__, ingest
+from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.envelope import ingest_envelope
 from octopus_kb_compound.export import export_graph_artifacts
 from octopus_kb_compound.frontmatter import FrontmatterError, parse_document
@@ -283,6 +284,8 @@ def _main(argv: list[str] | None = None) -> int:
             require_inside(args.vault, args.path)
 
         try:
+            config = load_config(args.vault)
+            ingest.check_ingest_file_size(args.path, max_file_bytes=config.ingest.max_file_bytes)
             body, metadata = ingest.convert_file_to_markdown(str(args.path))
             output_path = ingest.generate_raw_page(
                 body,
@@ -295,7 +298,7 @@ def _main(argv: list[str] | None = None) -> int:
         except OptionalDependencyMissing as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (ConfigError, OSError, RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
 

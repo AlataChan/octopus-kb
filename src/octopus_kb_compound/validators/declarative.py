@@ -18,6 +18,7 @@ from typing import Any
 import jsonschema
 import yaml
 
+from octopus_kb_compound.filenames import cap_page_path
 from octopus_kb_compound.links import normalize_page_name
 from octopus_kb_compound.proposals import validate_proposal_dict
 from octopus_kb_compound.resolver import (
@@ -258,6 +259,7 @@ def _op_target_exists(proposal: dict[str, Any], vault: VaultState) -> bool:
         target = op.get("path")
         if not isinstance(target, str) or not target:
             continue
+        target = cap_page_path(target)
         key = _normalize_target_key(target)
         if key in seen_creates or key in existing_keys:
             return True
@@ -327,6 +329,8 @@ def _op_targets(proposal: dict[str, Any]) -> list[str]:
     for op in _ops(proposal):
         target = op.get("path") or op.get("target_page")
         if isinstance(target, str):
+            if op.get("op") == "create_page":
+                target = cap_page_path(target)
             targets.append(target)
     return targets
 

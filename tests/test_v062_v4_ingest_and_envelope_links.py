@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 import sys
@@ -344,8 +345,11 @@ def test_l7_mode_and_limit_all_masks_and_fallback(tmp_path, mask, fallback, monk
     oldmask = os.umask(mask)
     try:
         for n in (248, 252):
-            p = ingest.generate_raw_page("test", {"title": "a" * n, "ingest_method": "test"}, raw, vault=v)
-            assert len(p.name) == n + 3
+            title = "a" * n
+            p = ingest.generate_raw_page("test", {"title": title, "ingest_method": "test"}, raw, vault=v)
+            expected_digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:8]
+            assert len(p.name.encode("utf-8")) == 120
+            assert p.name.endswith(f"-{expected_digest}.md")
             assert stat.S_IMODE(p.stat().st_mode) == (0o666 & ~mask)
         assert not list(raw.glob("*.tmp"))
     finally:
@@ -388,8 +392,9 @@ def test_w4_long_248_letter_title_succeeds(tmp_path):
             v / "raw",
             vault=v,
         )
-    assert out.name == f"{long_title}.md"
-    assert len(out.name) == 251
+    expected_digest = hashlib.sha256(long_title.encode("utf-8")).hexdigest()[:8]
+    assert len(out.name.encode("utf-8")) == 120
+    assert out.name.endswith(f"-{expected_digest}.md")
     assert out.is_file()
     assert "long title body" in out.read_text(encoding="utf-8")
     assert len(seen_tmp_names) == 1
