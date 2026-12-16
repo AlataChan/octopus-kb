@@ -168,6 +168,7 @@ def propose_from_raw(
             endpoint=profile.base_url,
             model=profile.model,
             profile_name=profile_key,
+            source_sha256=raw_sha,
         )
     except LLMError as exc:
         raise ProposeRuntimeError(str(exc)) from exc
@@ -314,6 +315,7 @@ def _request_proposal_json(
     endpoint: str,
     model: str,
     profile_name: str = "default",
+    source_sha256: str | None = None,
 ) -> tuple[Any, str, str, bool, int, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
@@ -337,6 +339,7 @@ def _request_proposal_json(
             profile_name=profile_name,
             response_format=response_format,
             source_path=provenance,
+            source_sha256=source_sha256,
         )
         if sent.replayed:
             return json.loads(sent.content), sent.content, sent.key, True, attempt, sent.base_digest, sent.served_model
@@ -392,6 +395,7 @@ def _controlled_send(
     profile_name: str = "default",
     response_format: dict,
     source_path: str,
+    source_sha256: str | None = None,
 ) -> _Send:
     base = _bind_request(
         policy,
@@ -401,6 +405,7 @@ def _controlled_send(
         provenance=provenance,
         prompt_digest=prompt_digest,
         response_format=response_format,
+        source_sha256=source_sha256,
     )
     if not base.decision.allowed:
         denial_msg = _policy_denial_message(
@@ -433,6 +438,7 @@ def _controlled_send(
             provenance=provenance,
             prompt_digest=prompt_digest,
             response_format=response_format,
+            source_sha256=source_sha256,
         )
         if not bound.decision.allowed:
             denial_msg = _policy_denial_message(
@@ -523,6 +529,7 @@ def _bind_request(
     provenance: str,
     prompt_digest: str,
     response_format: dict,
+    source_sha256: str | None = None,
 ) -> _Bound:
     decision = policy.apply(
         endpoint=endpoint,
@@ -544,6 +551,7 @@ def _bind_request(
         prompt_version_digest=prompt_digest,
         request_digest_hex=digest,
         policy_digest=policy.digest,
+        source_sha256=source_sha256,
     )
     return _Bound(decision, redacted, digest, key)
 

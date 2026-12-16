@@ -208,8 +208,8 @@ export OCTOPUS_KB_MODEL_POLICY='{
 ```
 
 Policy format:
-- `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode.
-- `budget` (optional): per-request `kb.propose` limits (`calls`, `input_tokens`, `output_tokens`, `images`, `gpu_seconds`). Omit to use the built-in default budget.
+- `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode (secrets are always masked; PII defaults to `"observe"` on loopback endpoints and `"enforce"` on remote endpoints).
+- `budget` (optional): per-request `RunBudget` limits for `kb.propose` (`calls`, `input_tokens`, `output_tokens`, `images`, `gpu_seconds`). A fresh `RunBudget` is instantiated on each `propose` invocation, bounding prompt/output size and in-call retries rather than cumulative spend across separate runs. Omit to use the built-in default budget.
 - **Served-model equality:** `propose` requires the response `model` to match the requested model exactly. When a provider serves a dated snapshot name (e.g., `gpt-4o-mini-2024-07-18`), the error reports both names and prints the `OCTOPUS_KB_MODEL_POLICY` snippet to allowlist the served model.
 
 Prompts are files — edit `prompts/propose.md` to change the proposer's instructions.

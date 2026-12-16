@@ -2,8 +2,12 @@
 
 The rules match the parser's control contract. This module does not import
 the parser. ``propose`` sends, including the schema-reminder retry, reserve
-budget before the call. Text F4 runs in enforce mode. An endpoint with no
-accounting entry fails closed.
+budget before the call. Secret patterns are always enforced; PII redaction
+defaults to ``observe`` (log only) on loopback endpoints and ``enforce``
+(mask) on remote endpoints (D5). An endpoint with no accounting entry fails
+closed. ``RunBudget`` is a per-request bound rebuilt on every ``propose``
+invocation (bounding prompt/output size and retries within a single request,
+not cumulative spend across separate invocations).
 
 ``OCTOPUS_KB_MODEL_POLICY`` is optional JSON::
 
@@ -16,29 +20,43 @@ budget are used, so existing single-model CLI usage keeps working.
 from __future__ import annotations
 
 import fcntl
+import ipaddress
 import json
+import logging
 import math
 import os
-import tempfile
-from contextlib import contextmanager
 import re
+import tempfile
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from octopus_kb_compound.jsoncanon import canonical_json, sha256_canonical
+
+_LOG = logging.getLogger(__name__)
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _CN_ID_RE = re.compile(r"\b\d{15}\b|\b\d{17}[\dXx]\b")
 _CN_MOBILE_RE = re.compile(r"\b1\d{10}\b")
-_GENERIC_PHONE_RE = re.compile(r"(?<!\w)\d(?:[\s-]?\d){9,}(?!\w)")
+_GENERIC_PHONE_RE = re.compile(r"(?<!\w)\d(?:[ \t-]?\d){9,}(?!\w)")
+_ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)")
+_TIME_AFTER_RE = re.compile(r":[0-5]\d(?!\d)")
+_TIME_BEFORE_RE = re.compile(r"(?<!\d)[0-2]\d:$")
 _BANK_CARD_RE = re.compile(r"\b\d{13,19}\b")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{8,}\b")
-_API_KEY_RE = re.compile(r"\b(?:sk|rk)-[A-Za-z0-9]{16,}\b")
-_SECRET_RES = (_PRIVATE_KEY_RE, _BEARER_RE, _API_KEY_RE)
+_BEARER_RE = re.compile(r"\bBearer[ \t]+[A-Za-z0-9._+/=-]{8,}(?![A-Za-z0-9._+/=-])")
+_API_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{14,}[A-Za-z0-9_](?![A-Za-z0-9_-])"
+)
+_GITHUB_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_-])"
+)
+_AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")
+_SECRET_RES = (_PRIVATE_KEY_RE, _BEARER_RE, _API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE)
 
 _DEFAULT_POLICY = {
     "endpoints": [
@@ -46,7 +64,7 @@ _DEFAULT_POLICY = {
             "name": "default",
             "base_url": "http://localhost:11434/v1",
             "model": "qwen2.5:7b-instruct",
-            "text_f4": "enforce",
+            "text_f4": "observe",
             "accounting": {
                 "byte_bounded": True,
                 "per_message_overhead": 8,
@@ -87,6 +105,13 @@ class Reservation:
 
 @dataclass
 class RunBudget:
+    """Per-request resource bound for a single ``propose`` call and its retries.
+
+    ``propose`` creates a fresh ``RunBudget`` via ``load_budget()`` on every
+    invocation, so limits constrain individual request size and in-call retries
+    rather than persisting across separate CLI or library calls.
+    """
+
     family: str
     limits: dict
     used: Reservation = field(default_factory=Reservation)
@@ -158,7 +183,16 @@ class Policy:
         accounting = entry.get("accounting")
         if not isinstance(accounting, dict) or not accounting or accounting.get("byte_bounded") is not True:
             return Decision(False, "accounting_unavailable", "accounting_unavailable")
-        mode = "enforce" if entry.get("text_f4", "enforce") == "enforce" else str(entry.get("text_f4") or "observe")
+        default_mode = (
+            "observe"
+            if _is_loopback_endpoint(str(entry.get("base_url") or endpoint))
+            else "enforce"
+        )
+        explicit_mode = entry.get("text_f4")
+        if explicit_mode is None or explicit_mode == "":
+            mode = default_mode
+        else:
+            mode = "enforce" if explicit_mode == "enforce" else str(explicit_mode)
         redacted: list[str] = []
         hits = 0
         for text in texts:
@@ -191,6 +225,7 @@ def load_policy() -> Policy:
 
 
 def load_budget() -> RunBudget:
+    """Load a fresh per-request ``RunBudget`` from policy (rebuilt on each propose call)."""
     policy = load_policy()
     raw = policy.document.get("budget") or _DEFAULT_POLICY["budget"]
     limits = {
@@ -204,11 +239,21 @@ def load_budget() -> RunBudget:
 
 
 def scan_text(value: str, mode: str) -> tuple[str, int]:
-    """Count F4 hits. Enforce redacts; observe returns the original string."""
-    hits = _count_hits(value)
+    """Count F4 hits and redact.
+
+    Secret patterns are always enforced (masked) regardless of ``mode``.
+    PII patterns are masked when ``mode == "enforce"`` and logged/counted only
+    when ``mode != "enforce"`` (``observe``).
+    """
+    secret_hits = _count_secret_hits(value)
+    secrets_redacted = _redact_secrets(value)
+    pii_hits = _count_pii_hits(secrets_redacted)
+    hits = secret_hits + pii_hits
     if mode != "enforce":
-        return value, hits
-    return _redact_secrets(_redact_pii(value)), hits
+        if pii_hits > 0:
+            _LOG.info("text_f4 observe: detected %d PII match(es); leaving PII unmasked", pii_hits)
+        return secrets_redacted, hits
+    return _redact_pii(secrets_redacted), hits
 
 
 def accounted_input(texts, schema, images, accounting: dict) -> int:
@@ -236,8 +281,9 @@ def interpretation_key(
     prompt_version_digest: str,
     request_digest_hex: str,
     policy_digest: str,
+    source_sha256: str | None = None,
 ) -> str:
-    return sha256_canonical({
+    payload = {
         "tenant": tenant,
         "provenance": provenance,
         "purpose": "propose",
@@ -246,7 +292,10 @@ def interpretation_key(
         "prompt_version_digest": prompt_version_digest,
         "request_digest": request_digest_hex,
         "policy_digest": policy_digest,
-    })
+    }
+    if source_sha256 is not None:
+        payload["source_sha256"] = source_sha256
+    return sha256_canonical(payload)
 
 
 class ReplayUnavailable:
@@ -421,29 +470,67 @@ def _write_all(fd: int, payload: bytes) -> None:
         view = view[written:]
 
 
-def _count_hits(value: str) -> int:
+def _is_loopback_endpoint(endpoint: str) -> bool:
+    try:
+        parsed = urlparse(endpoint.strip())
+    except ValueError:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    host_lower = host.rstrip(".").lower()
+    if host_lower == "localhost" or host_lower.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host_lower).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_generic_phone_match(match: re.Match[str], value: str) -> bool:
+    raw = match.group(0)
+    if not re.search(r"[ \t-]", raw):
+        return False
+    if _ISO_DATE_RE.search(raw):
+        return False
+    after = value[match.end() : match.end() + 4]
+    if _TIME_AFTER_RE.match(after):
+        return False
+    before = value[max(0, match.start() - 4) : match.start()]
+    if _TIME_BEFORE_RE.search(before):
+        return False
+    return True
+
+
+def _count_secret_hits(value: str) -> int:
+    return sum(len(pattern.findall(value)) for pattern in _SECRET_RES)
+
+
+def _count_pii_hits(value: str) -> int:
     hits = len(_EMAIL_RE.findall(value))
     hits += len(_CN_ID_RE.findall(value))
     hits += len(_CN_MOBILE_RE.findall(value))
     hits += len(_BANK_CARD_RE.findall(value))
     for match in _GENERIC_PHONE_RE.finditer(value):
-        if re.search(r"[\s-]", match.group(0)):
+        if _is_generic_phone_match(match, value):
             hits += 1
-    for pattern in _SECRET_RES:
-        hits += len(pattern.findall(value))
     return hits
+
+
+def _count_hits(value: str) -> int:
+    return _count_secret_hits(value) + _count_pii_hits(_redact_secrets(value))
 
 
 def _redact_pii(value: str) -> str:
     redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", value)
     redacted = _CN_ID_RE.sub("[REDACTED_ID]", redacted)
     redacted = _CN_MOBILE_RE.sub("[REDACTED_PHONE]", redacted)
-    redacted = _GENERIC_PHONE_RE.sub(_redact_phone, redacted)
+    redacted = _GENERIC_PHONE_RE.sub(lambda m: _redact_phone(m, redacted), redacted)
     return _BANK_CARD_RE.sub("[REDACTED_CARD]", redacted)
 
 
-def _redact_phone(match: re.Match[str]) -> str:
-    if not re.search(r"[\s-]", match.group(0)):
+def _redact_phone(match: re.Match[str], value: str) -> str:
+    if not _is_generic_phone_match(match, value):
         return match.group(0)
     return "[REDACTED_PHONE]"
 

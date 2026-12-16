@@ -7,6 +7,7 @@
 - Rename the public project and distribution name to `octopus-kb` while keeping the Python import namespace unchanged.
 - Ship `validators/builtins.yaml`, `_prompts/propose.md`, and `_schemas/{llm,rules,eval}/*.json` as package data loaded via `importlib.resources`.
 - Change the `[ingest]` optional dependency to `markitdown[docx,pdf]>=0.1.5` so DOCX and PDF conversion work on clean wheel installs. PPTX is unsupported (converting a `.pptx` fails with a missing-dependency error).
+- **Model redaction default & proposal ID change (B3 / D5 / M4):** Secret patterns (private keys, Bearer tokens, `sk-`/`sk-proj-`/`sk-ant-`, `ghp_`/`github_pat_`, and `AKIA...`) are now always enforced; PII redaction defaults to `observe` (log only) on loopback endpoints (`http://localhost:11434/v1`, `127.0.0.1`, `[::1]`) and `enforce` (mask) on remote endpoints, and proposal identity now includes the raw source SHA-256 (`source_sha256`). Because the default policy digest and identity inputs changed, proposal IDs change compared to earlier versions: re-proposing an already-applied source produces a new proposal ID (`create_page` duplicates are blocked by `safety.create_target_exists`, but `append_log` entries can repeat once). `RunBudget` is documented as a per-request bound rebuilt on each `propose` call.
 
 ### Known limitations
 
