@@ -1,0 +1,1576 @@
+"""Transaction locking, guarded page primitives, staged commit, and per-path crash recovery."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import stat
+import tempfile
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterator
+
+from octopus_kb_compound import audit
+from octopus_kb_compound.adapters.obsidian.store import (
+    FrontmatterNotRoundTrippableError,
+    ObsidianStore,
+    _HARDLINK_FALLBACK_ERRNOS,
+    _destination_exists,
+    _exclusive_create_bytes,
+)
+from octopus_kb_compound.ckr.operations import CanonicalOp
+from octopus_kb_compound.lineage import record_apply
+from octopus_kb_compound.proposals import (
+    ValidateInputError,
+    ValidateRuntimeError,
+    safe_proposal_id,
+)
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    atomic_write_bytes,
+    check_casefold_dir_collision,
+    check_control_tree,
+    contained_destination,
+    find_inconsistent_dir_case,
+    fsync_dir,
+    fsync_regular_file,
+    is_canonical_rel_path,
+    normalize_rel_path,
+    require_control_dir,
+    require_safe_inplace_leaf,
+    stat_stamp,
+)
+
+
+_LEGACY_UNCHECKED = object()
+
+
+@dataclass(frozen=True, slots=True)
+class MutationOutcome:
+    """Result of a guarded page mutation (replace/create or unlink)."""
+
+    ok: bool
+    reason: str | None = None
+    dev_ino: tuple[int, int] | None = None
+    skipped: bool = False
+    actual_sha: str | None = None
+
+
+_AUDIT_STATUS_MAP: dict[str, str] = {
+    "pending": "pending",
+    "applied": "already_applied",
+    "rolled_back": "already_rolled_back",
+    "rolled_back_with_conflicts": "rolled_back_with_conflicts",
+}
+
+
+@dataclass
+class ApplyResult:
+    status: str
+    verdict: str | None = None
+    rule_results: list[dict[str, str]] = field(default_factory=list)
+    audit_path: str | None = None
+    message: str | None = None
+    conflicts: list[dict[str, str]] = field(default_factory=list)
+    cleanup_pending: bool = False
+    open_transaction: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"status": self.status}
+        if self.verdict is not None:
+            data["verdict"] = self.verdict
+        if self.rule_results:
+            data["rule_results"] = self.rule_results
+        if self.audit_path is not None:
+            data["audit_path"] = self.audit_path
+        if self.message is not None:
+            data["message"] = self.message
+        if self.conflicts:
+            data["conflicts"] = self.conflicts
+        if self.cleanup_pending:
+            data["cleanup_pending"] = True
+        if self.open_transaction is not None:
+            data["open_transaction"] = self.open_transaction
+        return data
+
+
+def audit_status_result(
+    root: Path,
+    audit_path: Path,
+    entry: dict[str, Any],
+    *,
+    cleanup_pending: bool | None = None,
+    open_transaction: dict[str, Any] | None = None,
+) -> ApplyResult:
+    """Single status mapping from an audit record across CLI, library, inbox, and MCP."""
+    raw_status = str(entry.get("status"))
+    mapped = _AUDIT_STATUS_MAP.get(raw_status)
+    if mapped is None:
+        raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
+    conflicts = [c for c in (entry.get("conflicts") or []) if isinstance(c, dict)]
+    pending_flag = bool(entry.get("cleanup_pending")) if cleanup_pending is None else cleanup_pending
+    return ApplyResult(
+        status=mapped,
+        audit_path=_rel(audit_path, root),
+        conflicts=conflicts,
+        cleanup_pending=pending_flag,
+        open_transaction=open_transaction,
+    )
+
+
+def _orphan_txn_error(root: Path, proposal_id: str) -> ValidateInputError:
+    return ValidateInputError(
+        f"orphan_transaction:{proposal_id} "
+        f"(unexplained .octopus-kb/txn/{proposal_id} without matching audit record in {root}; "
+        f"inspect backup/new evidence before restoring its audit record or archiving it manually)"
+    )
+
+
+def require_no_open_transaction(root: Path) -> None:
+    """Refuse mutating operations if ANY proposal in ``root`` has an open transaction."""
+    try:
+        open_txn = audit.find_open_transaction(root)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    if open_txn is not None:
+        oid = open_txn["proposal_id"]
+        if open_txn.get("status") == "orphan":
+            raise _orphan_txn_error(root, oid)
+        raise ValidateInputError(
+            f"vault_has_open_transaction:{oid} "
+            f"(status={open_txn['status']}; run {audit.format_recover_cmd(root, oid)} first)"
+        )
+
+
+def _read_fd_all(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+_NON_REGULAR = object()
+_UNSTABLE_READ = object()
+
+
+def _read_regular_nofollow(path: Path) -> tuple[os.stat_result, bytes] | None | object:
+    """Open ``path`` with ``O_NOFOLLOW``, verify regular file and R4 stability, return ``(fstat, bytes)``.
+
+    Returns ``None`` ONLY on ``FileNotFoundError``, ``_NON_REGULAR`` on symlink (``ELOOP``)
+    or non-regular file, and ``_UNSTABLE_READ`` if the R4 stat stamp changed across the read.
+    Any other ``OSError`` propagates.
+    """
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return _NON_REGULAR
+        raise
+    try:
+        fst_before = os.fstat(fd)
+        if not stat.S_ISREG(fst_before.st_mode):
+            return _NON_REGULAR
+        stamp_before = stat_stamp(fst_before)
+        data = _read_fd_all(fd)
+        fst_after = os.fstat(fd)
+        if stat_stamp(fst_after) != stamp_before:
+            return _UNSTABLE_READ
+    finally:
+        os.close(fd)
+    try:
+        lst_after = os.lstat(path)
+    except FileNotFoundError:
+        return _UNSTABLE_READ
+    if (
+        stat.S_ISLNK(lst_after.st_mode)
+        or not stat.S_ISREG(lst_after.st_mode)
+        or stat_stamp(lst_after) != stamp_before
+    ):
+        return _UNSTABLE_READ
+    return fst_before, data
+
+
+def guarded_replace(
+    path: Path,
+    expected: str | None | object,
+    data: bytes,
+) -> MutationOutcome:
+    """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
+
+    Rule (b): write and fsync temp file first, then run the final comparison immediately
+    before ``os.replace`` / ``os.link``, then fsync ``path.parent``.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    keep_tmp = False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_stat = os.lstat(tmp_path)
+
+        if expected is None or expected == "absent":
+            if _destination_exists(path):
+                return MutationOutcome(ok=False, reason="target_already_exists")
+            try:
+                os.link(tmp_path, path)
+                dev_ino = (tmp_stat.st_dev, tmp_stat.st_ino)
+            except FileExistsError:
+                return MutationOutcome(ok=False, reason="target_already_exists")
+            except OSError as exc:
+                if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
+                    raise
+                try:
+                    dev_ino = _exclusive_create_bytes(path, data)
+                except FileExistsError:
+                    return MutationOutcome(ok=False, reason="target_already_exists")
+            fsync_dir(path.parent)
+            return MutationOutcome(ok=True, dev_ino=dev_ino)
+
+        if expected is not _LEGACY_UNCHECKED:
+            if not isinstance(expected, str):
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+            read_res = _read_regular_nofollow(path)
+            if read_res is _UNSTABLE_READ:
+                return MutationOutcome(ok=False, reason="unstable_read")
+            if read_res is None or read_res is _NON_REGULAR:
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+            fst, actual_bytes = read_res
+            actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+            if actual_sha != expected:
+                return MutationOutcome(ok=False, reason="changed_since_txn", actual_sha=actual_sha)
+            try:
+                cur_st = os.lstat(path)
+            except FileNotFoundError:
+                return MutationOutcome(ok=False, reason="changed_since_txn")
+            if (
+                stat.S_ISLNK(cur_st.st_mode)
+                or not stat.S_ISREG(cur_st.st_mode)
+                or stat_stamp(cur_st) != stat_stamp(fst)
+            ):
+                return MutationOutcome(ok=False, reason="unstable_read")
+
+        os.replace(tmp_path, path)
+        keep_tmp = True
+        fsync_dir(path.parent)
+        return MutationOutcome(ok=True, dev_ino=(tmp_stat.st_dev, tmp_stat.st_ino))
+    finally:
+        if not keep_tmp:
+            tmp_path.unlink(missing_ok=True)
+
+
+def guarded_unlink(
+    path: Path,
+    expected_ident: tuple[int, int],
+    *,
+    expected_sha: str | None = None,
+) -> MutationOutcome:
+    """Unlink ``path`` iff its identity matches ``expected_ident`` (and optional content hash).
+
+    Follows Rule (b) strictly: any content hash verification runs BEFORE the final
+    ``os.lstat`` identity check, which is immediately followed by ``os.unlink``.
+    """
+    stamp_before: tuple[int, int, int, int, int] | None = None
+    if expected_sha is not None:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            rfd = os.open(path, flags)
+        except FileNotFoundError:
+            return MutationOutcome(ok=True, skipped=True)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return MutationOutcome(ok=False, reason="identity_mismatch")
+            raise
+        try:
+            fst_before = os.fstat(rfd)
+            if not stat.S_ISREG(fst_before.st_mode) or (fst_before.st_dev, fst_before.st_ino) != expected_ident:
+                return MutationOutcome(ok=False, reason="identity_mismatch")
+            stamp_before = stat_stamp(fst_before)
+            raw = _read_fd_all(rfd)
+            if stat_stamp(os.fstat(rfd)) != stamp_before:
+                return MutationOutcome(ok=False, reason="unstable_read")
+        finally:
+            os.close(rfd)
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            return MutationOutcome(ok=False, reason="changed_since_txn")
+
+    # Final comparison immediately before os.unlink (Rule b + R4).
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return MutationOutcome(ok=True, skipped=True)
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_nlink > 1
+        or (st.st_dev, st.st_ino) != expected_ident
+    ):
+        return MutationOutcome(ok=False, reason="identity_mismatch")
+    if stamp_before is not None and stat_stamp(st) != stamp_before:
+        return MutationOutcome(ok=False, reason="unstable_read")
+
+    os.unlink(path)
+    fsync_dir(path.parent)
+    return MutationOutcome(ok=True)
+
+
+_THREAD_LOCKS = threading.local()
+
+
+def _held_vault_locks() -> set[tuple[int, int]]:
+    held = getattr(_THREAD_LOCKS, "held", None)
+    if held is None:
+        held = set()
+        _THREAD_LOCKS.held = held
+    return held
+
+
+@contextmanager
+def _vault_apply_lock(root: Path) -> Iterator[None]:
+    """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points.
+
+    Pre-lock validation guards ONLY ``.octopus-kb/locks/apply.lock`` so cooperating
+    cleanups in sibling namespaces never fail pre-lock; full ``check_control_tree``
+    runs immediately after acquiring ``flock``.
+    """
+    vault_root = Path(root).resolve()
+    try:
+        lock_dir = require_control_dir(vault_root, "locks", create=True, sync_parent=True)
+    except ValidateInputError:
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    lock_path = lock_dir / "apply.lock"
+    try:
+        st = os.lstat(lock_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidateInputError(
+                "control_tree_unsafe:.octopus-kb/locks/apply.lock "
+                "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+        if st.st_nlink > 1:
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o666)
+    except OSError as exc:
+        raise ValidateInputError(
+            "control_tree_unsafe:.octopus-kb/locks/apply.lock "
+            "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+        ) from exc
+    if st is None:
+        try:
+            fsync_dir(lock_dir)
+        except OSError as exc:
+            os.close(fd)
+            raise ValidateRuntimeError(str(exc)) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+        if fst.st_nlink > 1:
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+        lock_key = (fst.st_dev, fst.st_ino)
+        held = _held_vault_locks()
+        if lock_key in held:
+            raise ValidateRuntimeError("vault_lock_already_held")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(lock_key)
+        try:
+            try:
+                check_control_tree(vault_root)
+            except ValidateInputError:
+                raise
+            except OSError as exc:
+                raise ValidateRuntimeError(str(exc)) from exc
+            yield
+        finally:
+            held.discard(lock_key)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _walk_tree_scandir(root_dir: Path) -> tuple[list[Path], list[tuple[Path, os.stat_result]]]:
+    """Recursively enumerate ``root_dir`` using ``os.scandir`` with all ``OSError``s propagated."""
+    dirs: list[Path] = []
+    non_dirs: list[tuple[Path, os.stat_result]] = []
+    stack = [root_dir]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                entry_path = Path(entry.path)
+                est = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(est.st_mode):
+                    dirs.append(entry_path)
+                    stack.append(entry_path)
+                else:
+                    non_dirs.append((entry_path, est))
+    return dirs, non_dirs
+
+
+def _relative_lexical_parts(root: Path, target: Path) -> tuple[str, ...]:
+    raw_root = Path(root)
+    real_root = raw_root.resolve()
+    raw_target = Path(target)
+    if ".." in raw_target.parts or any("\x00" in p for p in raw_target.parts):
+        raise ValidateInputError(f"invalid_ledger_path: {target}")
+    for base in (real_root, raw_root):
+        try:
+            parts = tuple(p for p in raw_target.relative_to(base).parts if p not in ("", "."))
+            if parts:
+                return parts
+        except ValueError:
+            continue
+    raise ValidateInputError(f"invalid_ledger_path: {target}")
+
+
+def _normalize_ledger_paths(
+    modified: list[Any] | None,
+    created: list[Any] | None,
+    conflicting_paths: set[str] | None = None,
+) -> tuple[list[str], list[str], dict[str, str], frozenset[str]]:
+    """Normalise ledger and conflict paths once; refuse any canonical or case-folded alias."""
+    norm_modified: list[str] = []
+    norm_created: list[str] = []
+    raw_by_canonical: dict[str, str] = {}
+    seen_cf: dict[str, str] = {}
+
+    def _add(raw: Any, dest: list[str]) -> None:
+        if not isinstance(raw, str):
+            raise ValidateInputError(f"invalid_ledger_path: {raw!r}")
+        try:
+            norm = normalize_rel_path(raw)
+        except ValueError as exc:
+            raise ValidateInputError(f"invalid_ledger_path: {raw}") from exc
+        cf = norm.casefold()
+        if cf in seen_cf:
+            raise ValidateInputError(f"ledger_alias:{norm}")
+        seen_cf[cf] = raw
+        raw_by_canonical[norm] = raw
+        dest.append(norm)
+
+    for raw in modified or []:
+        _add(raw, norm_modified)
+    for raw in created or []:
+        _add(raw, norm_created)
+
+    protected_cf: set[str] = set()
+    for raw in conflicting_paths or ():
+        if not isinstance(raw, str):
+            raise ValidateInputError(f"invalid_ledger_path: {raw!r}")
+        try:
+            cnorm = normalize_rel_path(raw)
+        except ValueError as exc:
+            raise ValidateInputError(f"invalid_ledger_path: {raw}") from exc
+        protected_cf.add(cnorm.casefold())
+    return norm_modified, norm_created, raw_by_canonical, frozenset(protected_cf)
+
+
+def _check_subtree_entries_safe(
+    vault_real: Path, root_dir: Path
+) -> tuple[list[Path], list[tuple[Path, os.stat_result]]]:
+    """Enumerate ``root_dir`` via ``os.scandir`` (errors propagate) and reject links/non-regulars."""
+    dirs, non_dirs = _walk_tree_scandir(root_dir)
+    for entry_path, est in non_dirs:
+        entry_rel = _rel(entry_path, vault_real)
+        if stat.S_ISLNK(est.st_mode):
+            raise ValidateInputError(
+                f"control_tree_unsafe:{entry_rel} (control_dir_symlink:{entry_rel})"
+            )
+        if not stat.S_ISREG(est.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{entry_rel}")
+        if est.st_nlink > 1:
+            raise ValidateInputError(f"control_tree_unsafe:{entry_rel}:hardlink")
+    return dirs, non_dirs
+
+
+def _dir_ancestors(paths: set[str] | list[str]) -> set[str]:
+    return {"/".join(PurePosixPath(p).parts[:d]) for p in paths for d in range(1, len(PurePosixPath(p).parts))}
+
+
+def _validate_subtree_membership(
+    root: Path,
+    txn_parts: tuple[str, ...],
+    dirs: list[Path],
+    non_dirs: list[tuple[Path, os.stat_result]],
+    norm_modified: list[str],
+    norm_created: list[str],
+    protected_cf: frozenset[str],
+) -> None:
+    """Verify every regular file in a txn subtree is ledger-authorised and every dir is an ancestor."""
+    allowed_backup_files = {m for m in norm_modified if m.casefold() not in protected_cf}
+    allowed_new_files = set(norm_modified) | set(norm_created)
+    allowed_backup_dirs = _dir_ancestors(allowed_backup_files)
+    allowed_new_dirs = _dir_ancestors(allowed_new_files)
+    for entry_path, _ in non_dirs:
+        entry_parts = _relative_lexical_parts(root, entry_path)
+        entry_rel = "/".join(entry_parts)
+        if entry_parts[:3] != txn_parts or len(entry_parts) < 5 or entry_parts[3] not in ("backup", "new"):
+            raise ValidateInputError(f"unlisted_txn_entry:{entry_rel}")
+        try:
+            sub_norm = normalize_rel_path("/".join(entry_parts[4:]))
+        except ValueError as exc:
+            raise ValidateInputError(f"unlisted_txn_entry:{entry_rel}") from exc
+        if entry_parts[3] == "backup":
+            if sub_norm.casefold() in protected_cf:
+                raise ValidateInputError(f"invalid_ledger_path: {sub_norm}")
+            if sub_norm not in allowed_backup_files:
+                raise ValidateInputError(f"unlisted_txn_entry:{entry_rel}")
+        elif sub_norm not in allowed_new_files:
+            raise ValidateInputError(f"unlisted_txn_entry:{entry_rel}")
+    for dir_path in dirs:
+        dir_parts = _relative_lexical_parts(root, dir_path)
+        dir_rel = "/".join(dir_parts)
+        if dir_parts[:3] != txn_parts or len(dir_parts) < 4 or dir_parts[3] not in ("backup", "new"):
+            raise ValidateInputError(f"unlisted_txn_entry:{dir_rel}")
+        if len(dir_parts) > 4:
+            try:
+                sub_dir = normalize_rel_path("/".join(dir_parts[4:]))
+            except ValueError as exc:
+                raise ValidateInputError(f"unlisted_txn_entry:{dir_rel}") from exc
+            allowed_dirs = allowed_backup_dirs if dir_parts[3] == "backup" else allowed_new_dirs
+            if sub_dir not in allowed_dirs:
+                raise ValidateInputError(f"unlisted_txn_entry:{dir_rel}")
+
+
+def assert_deletable(
+    root: Path,
+    path: Path,
+    txn_dir: Path,
+    *,
+    ledger_modified: list[str] | None = None,
+    ledger_created: list[str] | None = None,
+    conflicting_paths: set[str] | None = None,
+    is_legacy_dir: bool = False,
+) -> bool:
+    """Validate containment, component lstat (no symlinks/hardlinks), and ledger membership."""
+    vault_real = Path(root).resolve()
+    txn_parts = _relative_lexical_parts(root, txn_dir)
+    expected_kind = "staging" if is_legacy_dir else "txn"
+    if len(txn_parts) != 3 or txn_parts[0] != ".octopus-kb" or txn_parts[1] != expected_kind:
+        raise ValidateInputError(f"invalid_staging_path: {txn_dir}")
+    safe_proposal_id(txn_parts[2])
+
+    norm_modified, norm_created, _, protected_cf = _normalize_ledger_paths(
+        ledger_modified, ledger_created, conflicting_paths
+    )
+
+    rel_parts = _relative_lexical_parts(root, path)
+    if rel_parts[:3] == txn_parts:
+        if len(rel_parts) == 3:
+            if is_legacy_dir:
+                raise ValidateInputError("invalid_staging_path: refusing to delete legacy staging root")
+        elif rel_parts[3] not in ("backup", "new"):
+            raise ValidateInputError(f"invalid_ledger_path: {'/'.join(rel_parts)}")
+        elif len(rel_parts) > 4:
+            if rel_parts[3] != "backup" or ledger_modified is None:
+                raise ValidateInputError(f"invalid_ledger_path: {'/'.join(rel_parts)}")
+            sub_rel = "/".join(rel_parts[4:])
+            try:
+                sub_norm = normalize_rel_path(sub_rel)
+            except ValueError as exc:
+                raise ValidateInputError(f"invalid_ledger_path: {sub_rel}") from exc
+            allowed_parents = _dir_ancestors(norm_modified)
+            if sub_norm in norm_modified:
+                if (sub_norm.casefold() in protected_cf) or (
+                    _path_write_boundary_error(vault_real, sub_norm) is not None
+                ):
+                    raise ValidateInputError(f"invalid_ledger_path: {sub_norm}")
+            elif sub_norm not in allowed_parents:
+                raise ValidateInputError(f"invalid_ledger_path: {sub_norm}")
+    elif rel_parts[0] == "wiki":
+        rel_str = "/".join(rel_parts)
+        try:
+            rel_norm = normalize_rel_path(rel_str)
+        except ValueError as exc:
+            raise ValidateInputError(f"invalid_ledger_path: {rel_str}") from exc
+        if (
+            ledger_created is None
+            or rel_norm not in norm_created
+            or _path_write_boundary_error(vault_real, rel_norm) is not None
+        ):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_norm}")
+    else:
+        raise ValidateInputError(f"invalid_ledger_path: {'/'.join(rel_parts)}")
+
+    cur = vault_real
+    seen: list[str] = []
+    leaf_st: os.stat_result | None = None
+    for idx, part in enumerate(rel_parts):
+        cur = cur / part
+        seen.append(part)
+        rel_str = "/".join(seen)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{rel_str} (control_dir_symlink:{rel_str})")
+        if idx < len(rel_parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValidateInputError(f"control_tree_unsafe:{rel_str}")
+        else:
+            leaf_st = st
+
+    assert leaf_st is not None
+    resolved_leaf = cur.resolve(strict=True)
+    if not resolved_leaf.is_relative_to(vault_real) or resolved_leaf == vault_real:
+        raise ValidateInputError(f"invalid_ledger_path: {'/'.join(rel_parts)}")
+
+    leaf_rel = "/".join(rel_parts)
+    if stat.S_ISREG(leaf_st.st_mode):
+        if leaf_st.st_nlink > 1:
+            raise ValidateInputError(f"control_tree_unsafe:{leaf_rel}:hardlink")
+        return True
+    if stat.S_ISDIR(leaf_st.st_mode):
+        dirs, non_dirs = _check_subtree_entries_safe(vault_real, cur)
+        _validate_subtree_membership(
+            root, txn_parts, dirs, non_dirs, norm_modified, norm_created, protected_cf
+        )
+        return True
+    raise ValidateInputError(f"control_tree_unsafe:{leaf_rel}")
+
+
+def _delete_validated_tree(
+    root: Path,
+    target: Path,
+    txn_dir: Path,
+    *,
+    ledger_modified: list[str] | None = None,
+    ledger_created: list[str] | None = None,
+    conflicting_paths: set[str] | None = None,
+    is_legacy_dir: bool = False,
+) -> None:
+    if assert_deletable(
+        root, target, txn_dir, ledger_modified=ledger_modified,
+        ledger_created=ledger_created, conflicting_paths=conflicting_paths,
+        is_legacy_dir=is_legacy_dir,
+    ):
+        shutil.rmtree(target)
+
+
+def _delete_txn_storage(
+    root: Path,
+    txn_dir: Path,
+    *,
+    is_legacy_dir: bool,
+    modified: list[str],
+    created: list[str],
+    conflicting_paths: set[str] | None = None,
+) -> None:
+    """Remove all validated storage for a transaction directory and fsync its parent."""
+    if is_legacy_dir:
+        children = (txn_dir / "backup", txn_dir / "new")
+        for child in children:
+            assert_deletable(
+                root, child, txn_dir, ledger_modified=modified,
+                ledger_created=created, conflicting_paths=conflicting_paths, is_legacy_dir=True,
+            )
+        for child in children:
+            _delete_validated_tree(
+                root, child, txn_dir, ledger_modified=modified,
+                ledger_created=created, conflicting_paths=conflicting_paths, is_legacy_dir=True,
+            )
+        if txn_dir.is_dir():
+            fsync_dir(txn_dir)
+    else:
+        _delete_validated_tree(
+            root, txn_dir, txn_dir, ledger_modified=modified,
+            ledger_created=created, conflicting_paths=conflicting_paths, is_legacy_dir=False,
+        )
+        if txn_dir.parent.is_dir():
+            fsync_dir(txn_dir.parent)
+
+
+def _delete_validated_file(
+    root: Path,
+    target: Path,
+    txn_dir: Path,
+    *,
+    ledger_modified: list[str],
+    conflicting_paths: set[str],
+    is_legacy_dir: bool = False,
+) -> bool:
+    if assert_deletable(
+        root,
+        target,
+        txn_dir,
+        ledger_modified=ledger_modified,
+        conflicting_paths=conflicting_paths,
+        is_legacy_dir=is_legacy_dir,
+    ):
+        target.unlink()
+        return True
+    return False
+
+
+def _write_bytes_fsync(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(path, data)
+
+
+def _fsync_tree_dirs(root_dir: Path) -> None:
+    if not root_dir.is_dir():
+        return
+    sub_dirs, _ = _walk_tree_scandir(root_dir)
+    for directory in sorted([root_dir, *sub_dirs], key=lambda p: len(p.parts), reverse=True):
+        fsync_dir(directory)
+
+
+def _apply_log_has_record(
+    root: Path,
+    proposal_id: str,
+    attempt: object,
+    outcome: str,
+) -> bool:
+    log_path = require_safe_inplace_leaf(root, "apply-log.jsonl")
+    try:
+        raw = log_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except UnicodeDecodeError as exc:
+        raise ValidateRuntimeError("apply_log_torn") from exc
+    if not raw:
+        return False
+    if not raw.endswith("\n"):
+        raise ValidateRuntimeError("apply_log_torn")
+    found = False
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValidateRuntimeError("apply_log_torn") from exc
+        if not isinstance(item, dict):
+            raise ValidateRuntimeError("apply_log_torn")
+        if (
+            item.get("proposal_id") == proposal_id
+            and item.get("outcome") == outcome
+            and item.get("attempt") == attempt
+        ):
+            found = True
+    return found
+
+
+def _cleanup_conflicting_txn_dir(
+    root: Path,
+    txn_dir: Path,
+    is_legacy_dir: bool,
+    proposal_id: str,
+    modified: list[str],
+    created: list[str],
+    conflicting_paths: set[str],
+) -> None:
+    """Enumerate and validate the entire txn tree BEFORE deleting staged ``new/`` or non-conflicting backups."""
+    norm_modified, norm_created, _, protected_cf = _normalize_ledger_paths(
+        modified, created, conflicting_paths
+    )
+    new_root = txn_dir / "new"
+    backup_root = txn_dir / "backup"
+
+    # Pre-enumeration: validate all direct children, new/, and backup/ BEFORE any deletion.
+    if not is_legacy_dir:
+        with os.scandir(txn_dir) as entries:
+            for entry in entries:
+                entry_rel = _rel(Path(entry.path), root.resolve())
+                est = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(est.st_mode):
+                    raise ValidateInputError(
+                        f"control_tree_unsafe:{entry_rel} (control_dir_symlink:{entry_rel})"
+                    )
+                if not stat.S_ISDIR(est.st_mode) or entry.name not in ("backup", "new"):
+                    raise ValidateInputError(f"unlisted_txn_entry:{entry_rel}")
+    if new_root.exists():
+        assert_deletable(
+            root, new_root, txn_dir, ledger_modified=norm_modified,
+            ledger_created=norm_created, is_legacy_dir=is_legacy_dir,
+        )
+    if backup_root.exists():
+        assert_deletable(
+            root, backup_root, txn_dir, ledger_modified=norm_modified,
+            ledger_created=norm_created, is_legacy_dir=is_legacy_dir,
+        )
+
+    _delete_validated_tree(
+        root, new_root, txn_dir, ledger_modified=norm_modified,
+        ledger_created=norm_created, is_legacy_dir=is_legacy_dir,
+    )
+    if txn_dir.is_dir():
+        fsync_dir(txn_dir)
+
+    if backup_root.is_dir():
+        for rel_path in norm_modified:
+            if rel_path.casefold() in protected_cf:
+                continue
+            bfile = backup_root / rel_path
+            if _delete_validated_file(
+                root, bfile, txn_dir, ledger_modified=norm_modified,
+                conflicting_paths=conflicting_paths, is_legacy_dir=is_legacy_dir,
+            ):
+                if bfile.parent.is_dir():
+                    fsync_dir(bfile.parent)
+
+        # Prune empty subdirectories inside backup/ bottom-up via scandir (errors propagate).
+        subdirs, _ = _walk_tree_scandir(backup_root)
+        for subdir in sorted(subdirs, key=lambda p: len(p.parts), reverse=True):
+            try:
+                with os.scandir(subdir) as it:
+                    if next(it, None) is not None:
+                        continue
+            except FileNotFoundError:
+                continue
+            assert_deletable(
+                root, subdir, txn_dir, ledger_modified=norm_modified,
+                conflicting_paths=conflicting_paths, is_legacy_dir=is_legacy_dir,
+            )
+            try:
+                subdir.rmdir()
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                    continue
+                raise
+            if subdir.parent.is_dir():
+                fsync_dir(subdir.parent)
+
+        _, remaining_files = _walk_tree_scandir(backup_root)
+        if not remaining_files:
+            _delete_txn_storage(
+                root, txn_dir, is_legacy_dir=is_legacy_dir, modified=norm_modified,
+                created=norm_created, conflicting_paths=conflicting_paths,
+            )
+        else:
+            fsync_dir(backup_root)
+            if txn_dir.is_dir():
+                fsync_dir(txn_dir)
+
+
+def _cleanup_rollback_txn_dir(
+    root: Path,
+    proposal_id: str,
+    *,
+    is_legacy_dir: bool,
+    modified: list[str],
+    created: list[str],
+    conflicting_paths: set[str],
+) -> None:
+    """Clean up staging/txn files after rollback, retaining backups for conflicting paths."""
+    kind = "staging" if is_legacy_dir else "txn"
+    txn_dir = root / ".octopus-kb" / kind / proposal_id
+    if conflicting_paths:
+        if txn_dir.is_dir():
+            _cleanup_conflicting_txn_dir(
+                root, txn_dir, is_legacy_dir, proposal_id, modified, created, conflicting_paths
+            )
+    else:
+        _delete_txn_storage(
+            root, txn_dir, is_legacy_dir=is_legacy_dir, modified=modified, created=created
+        )
+
+
+def _run_terminal_cleanup(
+    root: Path,
+    audit_path: Path,
+    entry: dict[str, Any],
+    proposal_id: str,
+) -> bool:
+    """Validate terminal audit + paths and execute cleanup; return ``cleanup_pending``."""
+    audit._validate_audit_record(audit_path, entry)
+    status = str(entry.get("status"))
+    if status not in ("applied", "rolled_back", "rolled_back_with_conflicts"):
+        raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
+
+    modified = list(entry.get("modified") or [])
+    created = list(entry.get("created") or [])
+    conflicts = [c for c in (entry.get("conflicts") or []) if isinstance(c, dict)]
+    if status == "rolled_back_with_conflicts" and not audit.has_valid_conflicts(
+        entry.get("conflicts"), modified, created
+    ):
+        raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
+
+    conflicting_paths = (
+        {str(c["path"]) for c in conflicts}
+        if status == "rolled_back_with_conflicts"
+        else set()
+    )
+    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(root, proposal_id, entry.get("staging_path"))
+    norm_modified, norm_created, _, _ = _validate_recovery_paths(
+        root, txn_dir, modified, created, conflicting_paths=conflicting_paths
+    )
+
+    try:
+        # B7 minimal mitigation: re-fsync key durability barriers before dropping evidence.
+        meta_dir = root / ".octopus-kb"
+        if meta_dir.is_dir() and not meta_dir.is_symlink():
+            fsync_dir(meta_dir)
+        fsync_dir(root)
+        for ctrl_name in ("rejections", "inbox"):
+            ctrl_dir = meta_dir / ctrl_name
+            if ctrl_dir.is_dir() and not ctrl_dir.is_symlink():
+                fsync_dir(ctrl_dir)
+
+        if status == "applied":
+            attempt_val = entry.get("attempt")
+            if not _apply_log_has_record(root, proposal_id, attempt_val, "applied"):
+                record_apply(
+                    root,
+                    proposal_id,
+                    entry.get("authority") or {"kind": "unledgered"},
+                    "applied",
+                    attempt=attempt_val if isinstance(attempt_val, int) else None,
+                )
+            else:
+                fsync_regular_file(require_safe_inplace_leaf(root, "apply-log.jsonl"))
+            _delete_txn_storage(
+                root, txn_dir, is_legacy_dir=is_legacy_dir, modified=norm_modified, created=norm_created
+            )
+        else:
+            _cleanup_rollback_txn_dir(
+                root,
+                proposal_id,
+                is_legacy_dir=is_legacy_dir,
+                modified=norm_modified,
+                created=norm_created,
+                conflicting_paths=conflicting_paths,
+            )
+        audit.mark_cleanup_done(audit_path)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError:
+        return True
+    return False
+
+
+def reconcile_terminal_cleanup(
+    root: Path,
+    audit_path: Path,
+    entry: dict[str, Any],
+    proposal_id: str,
+) -> ApplyResult:
+    """Finish any pending terminal audit sync or post-transition cleanup on recovery."""
+    if not entry.get("cleanup_pending"):
+        return audit_status_result(root, audit_path, entry, cleanup_pending=False)
+
+    # First ensure the terminal audit directory itself is durably synced (never lie about terminal state).
+    try:
+        audit.fsync_dir(audit_path.parent)
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, entry, proposal_id)
+    return audit_status_result(root, audit_path, entry, cleanup_pending=cleanup_pending)
+
+
+def execute_apply_txn(
+    root: Path,
+    proposal: dict[str, Any],
+    proposal_id: str,
+    store: ObsidianStore,
+    ops: list[CanonicalOp],
+    *,
+    verdict_final: str | None,
+    effective_override: dict[str, list[str]] | None,
+    authority: dict[str, Any],
+    attempt_num: int,
+    introduces_severe_lint: Callable[[Path, dict[str, str]], bool],
+    write_decision: Callable[..., Path],
+) -> ApplyResult:
+    """Execute staged prepare, backup, audit-first commit, and cleanup under the vault lock."""
+    owned_txn_dir: Path | None = None
+    written_backup: list[str] = []
+    written_new: list[str] = []
+    pending_published = False
+    try:
+        txn_root = require_control_dir(root, "txn", create=True, sync_parent=True)
+        check_casefold_dir_collision(txn_root, proposal_id)
+        txn_dir = require_control_dir(root, "txn", proposal_id, create=False)
+        if txn_dir.exists():
+            raise _orphan_txn_error(root, proposal_id)
+
+        try:
+            prepared = store.prepare_ops(ops)
+        except FrontmatterNotRoundTrippableError:
+            write_decision(
+                root,
+                "inbox",
+                proposal,
+                [],
+                status="deferred",
+                reason="frontmatter_not_round_trippable",
+            )
+            return ApplyResult(
+                status="deferred",
+                verdict="defer",
+                message="frontmatter_not_round_trippable",
+            )
+        created = [ref.locator for ref in prepared.created]
+        modified = [ref.locator for ref in prepared.modified]
+        for rel_path in prepared.content_by_path:
+            if not is_canonical_rel_path(rel_path):
+                raise ValidateInputError(f"noncanonical_path:{rel_path}")
+        dir_conflict = find_inconsistent_dir_case(prepared.content_by_path, root)
+        if dir_conflict is not None:
+            raise ValidateInputError(f"inconsistent_dir_case:{dir_conflict[0]}|{dir_conflict[1]}")
+
+        if introduces_severe_lint(root, prepared.content_by_path):
+            write_decision(
+                root,
+                "rejections",
+                proposal,
+                [],
+                status="rejected_post_lint",
+                reason="post-apply lint failed",
+            )
+            return ApplyResult(status="rejected_post_lint", verdict=verdict_final)
+
+        try:
+            os.mkdir(txn_dir)
+        except FileExistsError as exc:
+            raise _orphan_txn_error(root, proposal_id) from exc
+        owned_txn_dir = txn_dir
+        fsync_dir(txn_root)
+        backup_dir = require_control_dir(root, "txn", proposal_id, "backup", create=True, sync_parent=True)
+        new_dir = require_control_dir(root, "txn", proposal_id, "new", create=True, sync_parent=True)
+
+        file_hashes: dict[str, dict[str, str | None]] = {}
+        for rel_path, content in prepared.content_by_path.items():
+            staged_bytes = content.encode("utf-8")
+            after_sha = hashlib.sha256(staged_bytes).hexdigest()
+            snap = prepared.snapshots.get(rel_path)
+            if snap is not None and snap.exists and snap.raw_bytes is not None:
+                before_sha: str | None = snap.before_sha256
+                backup_target = backup_dir / rel_path
+                _write_bytes_fsync(backup_target, snap.raw_bytes)
+                written_backup.append(rel_path)
+            else:
+                before_sha = None
+            file_hashes[rel_path] = {
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+            }
+            staged_target = new_dir / rel_path
+            _write_bytes_fsync(staged_target, staged_bytes)
+            written_new.append(rel_path)
+
+        # Durability order (F4 + B7): fsync backup/staged dirs, txn/, .octopus-kb/, vault root, and audit/.
+        _fsync_tree_dirs(txn_dir)
+        fsync_dir(txn_root)
+        fsync_dir(txn_root.parent)
+        fsync_dir(root)
+
+        ledger = {
+            "created": sorted(created),
+            "modified": sorted(modified),
+            "staging_path": txn_dir.relative_to(root).as_posix(),
+            "file_hashes": file_hashes,
+        }
+        pending_published = True
+        audit_path = audit.write_pending(
+            root,
+            proposal_id,
+            ledger,
+            proposal.get("source", {}),
+            override=effective_override,
+            authority=authority,
+            attempt=attempt_num,
+        )
+
+        store._expected_before_hashes = {
+            rel: info["before_sha256"] for rel, info in file_hashes.items()
+        }
+        store._on_create_committed = lambda rel, dev, ino: audit.record_created_inode(
+            audit_path, rel, dev, ino
+        )
+        store.apply_ops(ops, prepared=prepared, staged_dir=new_dir)
+
+        target_dirs: set[Path] = set()
+        root_resolved = root.resolve()
+        for rel_path in prepared.content_by_path:
+            parent = (root / rel_path).resolve().parent
+            while parent != root_resolved and parent.is_relative_to(root_resolved):
+                target_dirs.add(parent)
+                parent = parent.parent
+        for directory in sorted(target_dirs, key=lambda p: len(p.parts), reverse=True):
+            fsync_dir(directory)
+
+        # Terminal transition: failure here (including audit dir fsync EIO) propagates as ValidateRuntimeError.
+        audit.mark_applied(audit_path, audit.vault_markdown_sha(root), cleanup_pending=True)
+    except Exception as exc:
+        if owned_txn_dir is not None and not pending_published:
+            _delete_validated_tree(
+                root, owned_txn_dir, owned_txn_dir, ledger_modified=written_backup,
+                ledger_created=[p for p in written_new if p not in written_backup], is_legacy_dir=False,
+            )
+        if isinstance(exc, (ValidateInputError, ValidateRuntimeError)):
+            raise
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    # Post-commit cleanup: transition already succeeded; I/O failure reports applied + cleanup_pending=True.
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_audit_entry(audit_path), proposal_id)
+    return ApplyResult(
+        status="applied",
+        verdict=verdict_final,
+        audit_path=_rel(audit_path, root),
+        cleanup_pending=cleanup_pending,
+    )
+
+
+def _preflight_used_backups(
+    root: Path,
+    backup: Path,
+    modified: list[str],
+    file_hashes: dict[str, dict[str, str | None]],
+    raw_by_canonical: dict[str, str] | None = None,
+) -> tuple[dict[str, bytes] | None, set[str], str | None]:
+    """Compute the fixed restore plan once in preflight; propagate all read ``OSError``s."""
+    verified_backups: dict[str, bytes] = {}
+    preflight_conflicts: set[str] = set()
+    for rel_path in modified:
+        raw_key = raw_by_canonical.get(rel_path, rel_path) if raw_by_canonical else rel_path
+        before_sha = file_hashes[raw_key]["before_sha256"]
+        after_sha = file_hashes[raw_key]["after_sha256"]
+        dest = root / rel_path
+        read_res = _read_regular_nofollow(dest)
+        if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
+            preflight_conflicts.add(rel_path)
+            continue
+        _, cur_bytes = read_res
+        now_sha = hashlib.sha256(cur_bytes).hexdigest()
+        if now_sha == before_sha:
+            continue
+        if now_sha != after_sha:
+            preflight_conflicts.add(rel_path)
+            continue
+        source = backup / rel_path
+        backup_res = _read_regular_nofollow(source)
+        if backup_res is None or backup_res is _NON_REGULAR or backup_res is _UNSTABLE_READ:
+            return None, set(), f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
+        _, backup_bytes = backup_res
+        if hashlib.sha256(backup_bytes).hexdigest() != before_sha:
+            return None, set(), f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
+        verified_backups[rel_path] = backup_bytes
+    return verified_backups, preflight_conflicts, None
+
+
+def _preflight_created_paths(
+    root: Path,
+    created: list[str],
+    raw_hashes: dict[str, dict[str, str | None]] | None,
+    created_inodes: object,
+    raw_by_canonical: dict[str, str],
+    *,
+    has_hashes: bool,
+) -> dict[str, tuple[str, Any]]:
+    """Record fixed per-path state (including read + identity check) for every created path before any mutation."""
+    plan: dict[str, tuple[str, Any]] = {}
+    for rel_path in created:
+        dest = root / rel_path
+        if has_hashes:
+            assert raw_hashes is not None
+            raw_key = raw_by_canonical[rel_path]
+            expected_sha = raw_hashes[raw_key]["after_sha256"]
+            read_res = _read_regular_nofollow(dest)
+            if read_res is None:
+                plan[rel_path] = ("absent", None)
+            elif read_res is _UNSTABLE_READ:
+                plan[rel_path] = ("conflict", "unstable_read")
+            elif read_res is _NON_REGULAR:
+                plan[rel_path] = ("conflict", "changed_since_txn")
+            else:
+                fst, cur_bytes = read_res
+                if fst.st_nlink > 1:
+                    plan[rel_path] = ("conflict", "changed_since_txn")
+                else:
+                    ident = _recorded_created_ident(rel_path, created_inodes, raw_key=raw_key)
+                    if ident is None:
+                        plan[rel_path] = ("conflict", "missing_create_identity")
+                    elif (fst.st_dev, fst.st_ino) != ident:
+                        plan[rel_path] = ("conflict", "identity_mismatch")
+                    elif hashlib.sha256(cur_bytes).hexdigest() != expected_sha:
+                        plan[rel_path] = ("conflict", "changed_since_txn")
+                    else:
+                        plan[rel_path] = ("unlink", ident)
+        else:
+            try:
+                dest_st = os.lstat(dest)
+            except FileNotFoundError:
+                plan[rel_path] = ("absent", None)
+                continue
+            if (
+                stat.S_ISLNK(dest_st.st_mode)
+                or not stat.S_ISREG(dest_st.st_mode)
+                or dest_st.st_nlink > 1
+            ):
+                plan[rel_path] = ("skip", None)
+            else:
+                plan[rel_path] = ("unlink", (dest_st.st_dev, dest_st.st_ino))
+    return plan
+
+
+def recover_locked(
+    root: Path,
+    proposal_id: str,
+    *,
+    force_legacy: bool = False,
+) -> ApplyResult:
+    """Recover a pending proposal transaction per-path under the vault lock."""
+    try:
+        audit_path = audit.find_entry(root, proposal_id)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    if audit_path is None:
+        txn_root = require_control_dir(root, "txn", create=False)
+        check_casefold_dir_collision(txn_root, proposal_id)
+        orphan_dir = require_control_dir(root, "txn", proposal_id, create=False)
+        if orphan_dir.exists():
+            raise _orphan_txn_error(root, proposal_id)
+        return ApplyResult(status="nothing_to_recover")
+    entry = _read_audit_entry(audit_path)
+    status = entry.get("status")
+    if status in ("applied", "rolled_back", "rolled_back_with_conflicts"):
+        return reconcile_terminal_cleanup(root, audit_path, entry, proposal_id)
+    if status != "pending":
+        return ApplyResult(status="nothing_to_recover", audit_path=_rel(audit_path, root))
+
+    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(root, proposal_id, entry.get("staging_path"))
+    backup = txn_dir / "backup"
+
+    modified = entry.get("modified", [])
+    created = entry.get("created", [])
+    if not isinstance(modified, list) or not isinstance(created, list):
+        raise ValidateInputError("invalid_ledger_path")
+    norm_modified, norm_created, raw_by_canonical, _ = _validate_recovery_paths(
+        root, txn_dir, modified, created
+    )
+
+    is_legacy_audit = audit.is_legacy_filename(audit_path)
+    has_file_hashes_field = "file_hashes" in entry
+    raw_hashes = entry.get("file_hashes")
+    created_inodes = entry.get("created_inodes")
+
+    verified_backups: dict[str, bytes] = {}
+    preflight_conflicts: set[str] = set()
+    try:
+        if not has_file_hashes_field:
+            if not is_legacy_audit:
+                raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
+            if not force_legacy:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message="recovery_refused:legacy_ledger_requires_force_legacy",
+                )
+            for rel_path in norm_modified:
+                source = backup / rel_path
+                backup_res = _read_regular_nofollow(source)
+                if backup_res is None or backup_res is _NON_REGULAR or backup_res is _UNSTABLE_READ:
+                    return ApplyResult(
+                        status="recovery_refused",
+                        audit_path=_rel(audit_path, root),
+                        message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                    )
+                verified_backups[rel_path] = backup_res[1]
+            has_hashes = False
+        else:
+            if not audit.has_valid_file_hashes(raw_hashes, modified, created):
+                raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
+            assert isinstance(raw_hashes, dict)
+            checked_backups, preflight_conflicts, refusal = _preflight_used_backups(
+                root, backup, norm_modified, raw_hashes, raw_by_canonical
+            )
+            if refusal is not None:
+                return ApplyResult(
+                    status="recovery_refused",
+                    audit_path=_rel(audit_path, root),
+                    message=refusal,
+                )
+            assert checked_backups is not None
+            verified_backups = checked_backups
+            has_hashes = True
+
+        created_plan = _preflight_created_paths(
+            root,
+            norm_created,
+            raw_hashes if has_hashes and isinstance(raw_hashes, dict) else None,
+            created_inodes,
+            raw_by_canonical,
+            has_hashes=has_hashes,
+        )
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    dirs_to_sync: set[Path] = set()
+    root_resolved = root.resolve()
+
+    def _collect_ledger_dirs(path: Path) -> None:
+        parent = path.resolve().parent
+        while parent != root_resolved and parent.is_relative_to(root_resolved):
+            if parent.is_dir() and not parent.is_symlink():
+                dirs_to_sync.add(parent)
+            parent = parent.parent
+
+    conflicts: list[dict[str, str]] = []
+    conflicting_paths: set[str] = set()
+
+    try:
+        for rel_path in norm_modified:
+            destination = root / rel_path
+            _collect_ledger_dirs(destination)
+            if has_hashes:
+                assert isinstance(raw_hashes, dict)
+                raw_key = raw_by_canonical[rel_path]
+                before_sha = raw_hashes[raw_key]["before_sha256"]
+                after_sha = raw_hashes[raw_key]["after_sha256"]
+                if rel_path in preflight_conflicts:
+                    conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
+                    conflicting_paths.add(rel_path)
+                    continue
+                if rel_path not in verified_backups:
+                    # Was already at before_sha during preflight; never add to restore plan after preflight.
+                    read_res = _read_regular_nofollow(destination)
+                    if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
+                        conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
+                        conflicting_paths.add(rel_path)
+                    elif hashlib.sha256(read_res[1]).hexdigest() != before_sha:
+                        conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
+                        conflicting_paths.add(rel_path)
+                    continue
+                outcome = guarded_replace(destination, after_sha, verified_backups[rel_path])
+                if not outcome.ok:
+                    if outcome.actual_sha == before_sha:
+                        continue
+                    conflicts.append({"path": rel_path, "reason": outcome.reason or "changed_since_txn"})
+                    conflicting_paths.add(rel_path)
+                    continue
+            else:
+                guarded_replace(destination, _LEGACY_UNCHECKED, verified_backups[rel_path])
+            _collect_ledger_dirs(destination)
+
+        for rel_path in norm_created:
+            destination = root / rel_path
+            _collect_ledger_dirs(destination)
+            state, detail = created_plan[rel_path]
+            if state == "conflict":
+                conflicts.append({"path": rel_path, "reason": str(detail)})
+                conflicting_paths.add(rel_path)
+                continue
+            if state == "absent":
+                try:
+                    os.lstat(destination)
+                except FileNotFoundError:
+                    continue
+                if has_hashes:
+                    conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
+                    conflicting_paths.add(rel_path)
+                continue
+            if state == "skip":
+                continue
+            assert state == "unlink" and isinstance(detail, tuple)
+            if has_hashes:
+                assert isinstance(raw_hashes, dict)
+                raw_key = raw_by_canonical[rel_path]
+                if assert_deletable(
+                    root, destination, txn_dir, ledger_created=norm_created, is_legacy_dir=is_legacy_dir
+                ):
+                    outcome = guarded_unlink(
+                        destination,
+                        detail,
+                        expected_sha=raw_hashes[raw_key]["after_sha256"],
+                    )
+                    if not outcome.ok:
+                        conflicts.append({"path": rel_path, "reason": outcome.reason or "changed_since_txn"})
+                        conflicting_paths.add(rel_path)
+            elif assert_deletable(
+                root, destination, txn_dir, ledger_created=norm_created, is_legacy_dir=is_legacy_dir
+            ):
+                guarded_unlink(destination, detail)
+
+        # Durability (M4): fsync EVERY ledger path's parent directory on every run, even skipped paths.
+        for directory in sorted(dirs_to_sync, key=lambda p: len(p.parts), reverse=True):
+            fsync_dir(directory)
+
+        # Terminal audit transition: failure here propagates as ValidateRuntimeError (never report terminal).
+        if conflicts:
+            audit.mark_rolled_back_with_conflicts(audit_path, conflicts, cleanup_pending=True)
+        else:
+            audit.mark_rolled_back(audit_path, cleanup_pending=True)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except Exception as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    # Post-rollback cleanup: transition already succeeded; I/O failure reports cleanup_pending=True.
+    final_status = "rolled_back_with_conflicts" if conflicts else "rolled_back"
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_audit_entry(audit_path), proposal_id)
+    return ApplyResult(
+        status=final_status,
+        audit_path=_rel(audit_path, root),
+        conflicts=conflicts,
+        cleanup_pending=cleanup_pending,
+    )
+
+
+def _path_write_boundary_error(vault: Path, target: str) -> str | None:
+    if not isinstance(target, str) or not target:
+        return f"operation target is invalid: {target!r}"
+    try:
+        contained_destination(vault, target)
+    except VaultRootError as exc:
+        return f"operation target rejected ({exc.reason}): {target}"
+    return None
+
+
+def _resolve_recovery_txn_dir(root: Path, proposal_id: str, raw_staging: object) -> tuple[Path, bool]:
+    expected_txn = f".octopus-kb/txn/{proposal_id}"
+    expected_legacy = f".octopus-kb/staging/{proposal_id}"
+    if raw_staging == expected_legacy:
+        is_legacy = True
+        kind = "staging"
+    elif raw_staging == expected_txn:
+        is_legacy = False
+        kind = "txn"
+    else:
+        raise ValidateInputError(f"invalid_staging_path: {raw_staging!r}")
+
+    base = require_control_dir(root, kind, create=False)
+    check_casefold_dir_collision(base, proposal_id)
+    txn_dir = require_control_dir(root, kind, proposal_id, create=False)
+    backup_dir = require_control_dir(root, kind, proposal_id, "backup", create=False)
+    new_dir = require_control_dir(root, kind, proposal_id, "new", create=False)
+    if is_legacy:
+        vault_real = root.resolve()
+        if backup_dir.exists():
+            _check_subtree_entries_safe(vault_real, backup_dir)
+        if new_dir.exists():
+            _check_subtree_entries_safe(vault_real, new_dir)
+
+    base_resolved = base.resolve()
+    txn_resolved = txn_dir.resolve()
+    if not txn_resolved.is_relative_to(base_resolved) or txn_resolved == base_resolved:
+        raise ValidateInputError("invalid_staging_path")
+    return txn_dir, is_legacy
+
+
+def _has_symlink_component(base: Path, rel_parts: tuple[str, ...]) -> bool:
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def _validate_recovery_paths(
+    root: Path,
+    txn_dir: Path,
+    modified: list[Any],
+    created: list[Any],
+    *,
+    conflicting_paths: set[str] | None = None,
+) -> tuple[list[str], list[str], dict[str, str], frozenset[str]]:
+    norm_modified, norm_created, raw_by_canonical, protected_cf = _normalize_ledger_paths(
+        modified, created, conflicting_paths
+    )
+    root_resolved = root.resolve()
+    backup_resolved = (txn_dir / "backup").resolve()
+    for rel_path in [*norm_modified, *norm_created]:
+        err = _path_write_boundary_error(root, rel_path)
+        if err is not None:
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        parts = PurePosixPath(rel_path).parts
+        if _has_symlink_component(root, parts):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        dest_resolved = (root / rel_path).resolve()
+        if not dest_resolved.is_relative_to(root_resolved) or dest_resolved == root_resolved:
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        if _has_symlink_component(txn_dir / "backup", parts):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+        backup_target_resolved = (txn_dir / "backup" / rel_path).resolve()
+        if (
+            not backup_target_resolved.is_relative_to(backup_resolved)
+            or backup_target_resolved == backup_resolved
+        ):
+            raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+    return norm_modified, norm_created, raw_by_canonical, protected_cf
+
+
+def _recorded_created_ident(
+    rel_path: str,
+    created_inodes: object,
+    *,
+    raw_key: str | None = None,
+) -> tuple[int, int] | None:
+    if not isinstance(created_inodes, dict):
+        return None
+    info = created_inodes.get(raw_key) if raw_key is not None and raw_key in created_inodes else created_inodes.get(rel_path)
+    if not isinstance(info, dict):
+        return None
+    rec_dev = info.get("st_dev")
+    rec_ino = info.get("st_ino")
+    if (
+        isinstance(rec_dev, bool)
+        or not isinstance(rec_dev, int)
+        or isinstance(rec_ino, bool)
+        or not isinstance(rec_ino, int)
+    ):
+        return None
+    return (rec_dev, rec_ino)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_audit_entry(audit_path: Path) -> dict[str, Any]:
+    try:
+        data = _read_json(audit_path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidateRuntimeError(f"audit_unreadable:{audit_path.name}") from exc
+    if not isinstance(data, dict):
+        raise ValidateRuntimeError(f"audit_unreadable:{audit_path.name}")
+    return data
+
+
+def _rel(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()

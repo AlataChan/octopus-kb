@@ -2,29 +2,77 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import shutil
-from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 from octopus_kb_compound import audit
-from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.adapters.obsidian.store import (
+    FrontmatterNotRoundTrippableError,
+    ObsidianStore,
+    read_utf8_raw,
+    safe_add_alias_render,
+)
 from octopus_kb_compound.canonical import _canonical_pages_by_key
 from octopus_kb_compound.ckr.operations import operations_from_proposal
 from octopus_kb_compound.frontmatter import parse_document
+from octopus_kb_compound.lineage import (
+    assess_lineage,
+    canonicalize_sources,
+    is_parser_managed,
+    record_apply,
+)
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.models import LintFinding, PageRecord
-from octopus_kb_compound.lineage import assess_lineage, canonicalize_sources, record_apply
-from octopus_kb_compound.proposals import load_proposal
-from octopus_kb_compound.resolver import require_inside, resolve_vault
+from octopus_kb_compound.proposals import (
+    ValidateInputError,
+    ValidateRuntimeError,
+    safe_proposal_id,
+)
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    atomic_write_bytes,
+    check_casefold_dir_collision,
+    contained_destination,
+    contained_leaf,
+    find_inconsistent_dir_case,
+    fsync_dir,
+    is_canonical_rel_path,
+    require_control_dir,
+    require_inside,
+    resolve_vault,
+)
+from octopus_kb_compound.txn import (
+    ApplyResult,
+    _path_write_boundary_error,
+    _read_audit_entry,
+    _vault_apply_lock,
+    audit_status_result,
+    execute_apply_txn,
+    recover_locked,
+    require_no_open_transaction,
+)
 from octopus_kb_compound.validators.declarative import (
     VaultState,
     Verdict,
     evaluate_chain,
     load_rules,
 )
+
+
+__all__ = [
+    "ApplyResult",
+    "SEVERE_LINT_CODES",
+    "ValidateInputError",
+    "ValidateRuntimeError",
+    "apply_proposal",
+    "fsync_dir",
+    "recover_proposal",
+    "validate_proposal_file",
+]
 
 
 SEVERE_LINT_CODES = {
@@ -38,33 +86,51 @@ SEVERE_LINT_CODES = {
 }
 
 
-class ValidateInputError(ValueError):
-    """Raised for invalid user input or unsafe retry state."""
+def _write_decision_if_closed(
+    root: Path,
+    directory: str,
+    proposal: dict[str, Any],
+    rule_results: list[dict[str, str]],
+    *,
+    locked: bool,
+    status: str,
+    reason: str | None = None,
+    raw_bytes: bytes | None = None,
+) -> None:
+    """Write a decision under the vault lock (so check_control_tree runs first) if no txn is open."""
+
+    def _do() -> None:
+        if audit.find_open_transaction(root) is None:
+            _write_decision(
+                root, directory, proposal, rule_results,
+                status=status, reason=reason, raw_bytes=raw_bytes,
+            )
+
+    if locked:
+        _do()
+    else:
+        with _vault_apply_lock(root):
+            _do()
 
 
-class ValidateRuntimeError(RuntimeError):
-    """Raised for unexpected apply/runtime failures."""
-
-
-@dataclass
-class ApplyResult:
-    status: str
-    verdict: str | None = None
-    rule_results: list[dict[str, str]] = field(default_factory=list)
-    audit_path: str | None = None
-    message: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"status": self.status}
-        if self.verdict is not None:
-            data["verdict"] = self.verdict
-        if self.rule_results:
-            data["rule_results"] = self.rule_results
-        if self.audit_path is not None:
-            data["audit_path"] = self.audit_path
-        if self.message is not None:
-            data["message"] = self.message
-        return data
+def _require_proposal_id_or_reject(
+    root: Path,
+    proposal: object,
+    raw_bytes: bytes,
+    *,
+    locked: bool,
+) -> tuple[dict[str, Any], str]:
+    try:
+        if not isinstance(proposal, dict):
+            raise ValidateInputError("invalid_proposal_id")
+        return proposal, safe_proposal_id(proposal.get("id"))
+    except ValidateInputError:
+        payload = proposal if isinstance(proposal, dict) else {"raw": None}
+        _write_decision_if_closed(
+            root, "rejections", payload, [],
+            locked=locked, status="rejected", reason="invalid_proposal_id", raw_bytes=raw_bytes,
+        )
+        raise
 
 
 def validate_proposal_file(
@@ -83,35 +149,58 @@ def validate_proposal_file(
     if not path.exists() or not path.is_file():
         raise ValidateInputError(f"Proposal file does not exist: {path}")
 
-    proposal = load_proposal(path)
-    proposal_id = str(proposal.get("id", ""))
-    if not proposal_id:
-        raise ValidateInputError("proposal is missing id")
+    raw_bytes = path.read_bytes()
+    try:
+        raw_proposal = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidateInputError(f"Invalid proposal JSON: {exc}") from exc
 
-    existing_audit = audit.find_entry(root, proposal_id)
+    if apply:
+        with _vault_apply_lock(root):
+            proposal, _ = _require_proposal_id_or_reject(root, raw_proposal, raw_bytes, locked=True)
+            return _apply_locked(
+                root, proposal, override=override, approval=approval, now=now, from_validate=True
+            )
+
+    proposal, proposal_id = _require_proposal_id_or_reject(root, raw_proposal, raw_bytes, locked=False)
+    try:
+        open_txn = audit.find_open_transaction(root)
+        existing_audit = audit.find_entry(root, proposal_id)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     if existing_audit is not None:
-        entry = _read_json(existing_audit)
-        status = entry.get("status")
-        if status == "applied":
-            return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
-        if status == "pending":
-            raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
-        if status == "rolled_back":
-            raise ValidateInputError(f"proposal {proposal_id} was previously rolled back")
+        entry = _read_audit_entry(existing_audit)
+        if entry.get("status") != "rolled_back" or entry.get("cleanup_pending"):
+            return audit_status_result(root, existing_audit, entry, open_transaction=open_txn)
 
     rules = load_rules(_builtins_rules_path())
     verdict = evaluate_chain(proposal, _build_vault_state(root), rules)
     rule_results = _rule_results_to_dicts(verdict)
-    if verdict.final == "reject":
-        _write_decision(root, "rejections", proposal, rule_results, status="rejected")
-        return ApplyResult(status="rejected", verdict=verdict.final, rule_results=rule_results)
-    if verdict.final == "defer":
-        _write_decision(root, "inbox", proposal, rule_results, status="deferred")
-        return ApplyResult(status="deferred", verdict=verdict.final, rule_results=rule_results)
-    if not apply:
-        return ApplyResult(status=verdict.final, verdict=verdict.final, rule_results=rule_results)
-
-    return apply_proposal(root, proposal, verdict=verdict, override=override, approval=approval, now=now)
+    if verdict.final in ("reject", "defer"):
+        status = "rejected" if verdict.final == "reject" else "deferred"
+        directory = "rejections" if verdict.final == "reject" else "inbox"
+        if open_txn is None:
+            _write_decision_if_closed(
+                root, directory, proposal, rule_results, locked=False, status=status
+            )
+        return ApplyResult(
+            status=status, verdict=verdict.final, rule_results=rule_results, open_transaction=open_txn
+        )
+    if not _add_alias_ops_round_trippable(root, proposal):
+        if open_txn is None:
+            _write_decision_if_closed(
+                root, "inbox", proposal, [],
+                locked=False, status="deferred", reason="frontmatter_not_round_trippable",
+            )
+        return ApplyResult(
+            status="deferred", verdict="defer",
+            message="frontmatter_not_round_trippable", open_transaction=open_txn,
+        )
+    return ApplyResult(
+        status=verdict.final, verdict=verdict.final, rule_results=rule_results, open_transaction=open_txn
+    )
 
 
 def apply_proposal(
@@ -123,12 +212,114 @@ def apply_proposal(
     approval: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> ApplyResult:
-    root = Path(vault)
-    proposal_id = str(proposal["id"])
+    safe_proposal_id(proposal.get("id"))
+    root = resolve_vault(vault)
+    if not root.exists() or not root.is_dir():
+        raise ValidateInputError(f"Vault is not a directory: {root}")
+    with _vault_apply_lock(root):
+        return _apply_locked(
+            root,
+            proposal,
+            verdict=verdict,
+            override=override,
+            approval=approval,
+            now=now,
+        )
+
+
+def _apply_locked(
+    root: Path,
+    proposal: dict[str, Any],
+    *,
+    verdict: Verdict | None = None,
+    override: dict[str, list[str]] | None = None,
+    approval: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    human_override: bool = False,
+    from_validate: bool = False,
+    from_inbox: bool = False,
+) -> ApplyResult:
+    proposal_id = safe_proposal_id(proposal.get("id"))
+
+    require_no_open_transaction(root)
+
+    try:
+        existing_audit = audit.find_entry(root, proposal_id)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    attempt_num = 1
+    if existing_audit is not None:
+        entry = _read_audit_entry(existing_audit)
+        if entry.get("status") == "rolled_back":
+            attempt_num = audit.entry_attempt(existing_audit) + 1
+        else:
+            return audit_status_result(root, existing_audit, entry)
+
+    allow_override = human_override
+    allowed_override_ids: set[str] | None = None
+    if (
+        not allow_override
+        and verdict is not None
+        and isinstance(override, dict)
+        and isinstance(override.get("overridden_rules"), list)
+        and override["overridden_rules"]
+        and verdict.overridden_rules
+    ):
+        requested = {r for r in override["overridden_rules"] if isinstance(r, str)}
+        if requested and requested.issubset(set(verdict.overridden_rules)):
+            allow_override = True
+            allowed_override_ids = requested
+
+    rules = load_rules(_builtins_rules_path())
+    evaluated = evaluate_chain(
+        proposal,
+        _build_vault_state(root),
+        rules,
+        human_override=allow_override,
+        allowed_override_ids=allowed_override_ids,
+    )
+    rule_results = _rule_results_to_dicts(evaluated)
+    if evaluated.final == "reject":
+        return _handle_hard_reject(
+            root,
+            proposal,
+            evaluated,
+            rule_results,
+            from_validate=from_validate,
+            from_inbox=from_inbox,
+        )
+    if evaluated.final == "defer":
+        _write_decision(root, "inbox", proposal, rule_results, status="deferred")
+        return ApplyResult(status="deferred", verdict=evaluated.final, rule_results=rule_results)
+    if not _add_alias_ops_round_trippable(root, proposal):
+        _write_decision(
+            root,
+            "inbox",
+            proposal,
+            [],
+            status="deferred",
+            reason="frontmatter_not_round_trippable",
+        )
+        return ApplyResult(
+            status="deferred",
+            verdict="defer",
+            message="frontmatter_not_round_trippable",
+        )
+    verdict = evaluated
+    effective_override = (
+        {"overridden_rules": evaluated.overridden_rules}
+        if allow_override
+        else None
+    )
+
+    lineage_dir = require_control_dir(root, "lineage", create=False)
+    check_casefold_dir_collision(lineage_dir, proposal_id, suffix=".json")
     canonicalize_sources(root, proposal)
     decision = assess_lineage(root, proposal, approval=approval, now=now)
     if not decision.allowed:
-        record_apply(root, proposal_id, decision.authority, decision.reason)
+        record_apply(root, proposal_id, decision.authority, decision.reason, attempt=attempt_num)
         _write_decision(
             root,
             "rejections",
@@ -140,104 +331,123 @@ def apply_proposal(
             outcome=decision.reason,
         )
         return ApplyResult(status="rejected", message=decision.reason)
+    primary_source = proposal.get("source")
+    primary_path = primary_source.get("path") if isinstance(primary_source, dict) else None
+    primary_is_managed = (
+        isinstance(primary_path, str)
+        and bool(primary_path)
+        and is_parser_managed(root, primary_path)
+    )
+    if not primary_is_managed:
+        source_error = _unledgered_source_error(root, proposal)
+        if source_error is not None:
+            record_apply(root, proposal_id, decision.authority, source_error, attempt=attempt_num)
+            _write_decision(
+                root,
+                "rejections",
+                proposal,
+                [],
+                status="rejected",
+                reason=source_error,
+                authority=decision.authority,
+                outcome=source_error,
+            )
+            return ApplyResult(
+                status="rejected",
+                verdict=verdict.final if verdict else None,
+                message=source_error,
+            )
     boundary_error = _write_boundary_error(root, proposal)
     if boundary_error is not None:
-        _write_decision(root, "rejections", proposal, [], status="rejected_write_boundary", reason=boundary_error)
-        return ApplyResult(status="rejected_write_boundary", verdict=verdict.final if verdict else None, message=boundary_error)
+        _write_decision(
+            root,
+            "rejections",
+            proposal,
+            [],
+            status="rejected_write_boundary",
+            reason=boundary_error,
+        )
+        return ApplyResult(
+            status="rejected_write_boundary",
+            verdict=verdict.final if verdict else None,
+            message=boundary_error,
+        )
 
     store = ObsidianStore(root)
     ops = operations_from_proposal(proposal)
-    staging = root / ".octopus-kb" / "staging" / proposal_id
-    if staging.exists():
-        shutil.rmtree(staging)
-    backup_dir = staging / "backup"
-    new_dir = staging / "new"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    new_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        prepared = store.prepare_ops(ops)
-        created = [ref.locator for ref in prepared.created]
-        modified = [ref.locator for ref in prepared.modified]
-        for rel_path, content in prepared.content_by_path.items():
-            target = root / rel_path
-            if target.exists():
-                backup_target = backup_dir / rel_path
-                backup_target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup_target)
-            staged_target = new_dir / rel_path
-            staged_target.parent.mkdir(parents=True, exist_ok=True)
-            staged_target.write_text(content, encoding="utf-8")
-
-        if _introduces_severe_lint(root, prepared.content_by_path):
-            shutil.rmtree(staging, ignore_errors=True)
-            _write_decision(root, "rejections", proposal, [], status="rejected_post_lint", reason="post-apply lint failed")
-            return ApplyResult(status="rejected_post_lint", verdict=verdict.final if verdict else None)
-
-        ledger = {
-            "created": sorted(created),
-            "modified": sorted(modified),
-            "staging_path": staging.relative_to(root).as_posix(),
-        }
-        audit_path = audit.write_pending(
-            root,
-            proposal_id,
-            ledger,
-            proposal.get("source", {}),
-            override=override,
-            authority=decision.authority,
-        )
-
-        store.apply_ops(ops, prepared=prepared, staged_dir=new_dir)
-
-        audit.mark_applied(audit_path, audit.vault_markdown_sha(root))
-        record_apply(root, proposal_id, decision.authority, "applied")
-        shutil.rmtree(staging, ignore_errors=True)
-        return ApplyResult(
-            status="applied",
-            verdict=verdict.final if verdict else None,
-            audit_path=_rel(audit_path, root),
-        )
-    except Exception as exc:
-        raise ValidateRuntimeError(str(exc)) from exc
+    return execute_apply_txn(
+        root,
+        proposal,
+        proposal_id,
+        store,
+        ops,
+        verdict_final=verdict.final if verdict else None,
+        effective_override=effective_override,
+        authority=decision.authority,
+        attempt_num=attempt_num,
+        introduces_severe_lint=_introduces_severe_lint,
+        write_decision=_write_decision,
+    )
 
 
-def recover_proposal(proposal_id: str, vault: Path | str) -> ApplyResult:
+def recover_proposal(
+    proposal_id: str,
+    vault: Path | str,
+    *,
+    force_legacy: bool = False,
+) -> ApplyResult:
+    proposal_id = safe_proposal_id(proposal_id)
     root = resolve_vault(vault)
     if not root.exists() or not root.is_dir():
         raise ValidateInputError(f"Vault is not a directory: {root}")
-    audit_path = audit.find_entry(root, proposal_id)
-    if audit_path is None:
-        return ApplyResult(status="nothing_to_recover")
-    entry = _read_json(audit_path)
-    status = entry.get("status")
-    if status == "applied":
-        return ApplyResult(status="already_applied", audit_path=_rel(audit_path, root))
-    if status == "rolled_back":
-        return ApplyResult(status="already_rolled_back", audit_path=_rel(audit_path, root))
-    if status != "pending":
-        return ApplyResult(status="nothing_to_recover", audit_path=_rel(audit_path, root))
+    with _vault_apply_lock(root):
+        return recover_locked(
+            root,
+            proposal_id,
+            force_legacy=force_legacy,
+        )
 
-    staging = root / entry.get("staging_path", "")
-    backup = staging / "backup"
-    for rel_path in entry.get("modified", []):
-        source = backup / rel_path
-        destination = root / rel_path
-        if source.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-    for rel_path in entry.get("created", []):
-        (root / rel_path).unlink(missing_ok=True)
-    shutil.rmtree(staging, ignore_errors=True)
-    audit.mark_rolled_back(audit_path)
-    return ApplyResult(status="rolled_back", audit_path=_rel(audit_path, root))
+
+def _add_alias_ops_round_trippable(root: Path, proposal: dict[str, Any]) -> bool:
+    simulated: dict[str, str] = {}
+    for op in proposal.get("operations") or []:
+        if not isinstance(op, dict) or op.get("op") != "add_alias":
+            continue
+        target = op.get("target_page")
+        alias = op.get("alias")
+        if not isinstance(target, str) or not isinstance(alias, str):
+            continue
+        try:
+            dest = contained_destination(root, target)
+        except VaultRootError:
+            continue
+        if target in simulated:
+            current = simulated[target]
+        else:
+            if not dest.is_file():
+                continue
+            try:
+                current = read_utf8_raw(dest)
+            except FrontmatterNotRoundTrippableError:
+                return False
+        try:
+            simulated[target] = safe_add_alias_render(current, alias)
+        except FrontmatterNotRoundTrippableError:
+            return False
+    return True
 
 
 def _build_vault_state(vault: Path) -> VaultState:
     pages = ObsidianStore(vault).list_page_records()
     canonical_keys = set(_canonical_pages_by_key(pages))
     page_titles = {page.title for page in pages}
-    return VaultState(canonical_keys=canonical_keys, page_titles=page_titles)
+    existing_paths = frozenset(page.path for page in pages)
+    return VaultState(
+        canonical_keys=canonical_keys,
+        page_titles=page_titles,
+        vault_root=vault.resolve(),
+        existing_paths=existing_paths,
+    )
 
 
 def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool:
@@ -266,28 +476,99 @@ def _severe_lint_signature(findings: list[LintFinding]) -> set[tuple[str, str, s
     }
 
 
+def _unledgered_source_error(root: Path, proposal: dict[str, Any]) -> str | None:
+    source = proposal.get("source")
+    if not isinstance(source, dict):
+        return "source_missing"
+    raw_path = source.get("path")
+    expected_sha = source.get("sha256")
+    if not isinstance(raw_path, str) or not raw_path:
+        return "source_missing"
+    try:
+        candidate = require_inside(root, raw_path)
+        real_target = contained_leaf(root, candidate)
+    except VaultRootError:
+        return "source_missing"
+    if not real_target.is_file():
+        return "source_missing"
+    try:
+        actual_sha = hashlib.sha256(real_target.read_bytes()).hexdigest()
+    except OSError:
+        return "source_missing"
+    if not isinstance(expected_sha, str) or actual_sha.lower() != expected_sha.lower():
+        return "source_changed"
+    return None
+
+
 def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
-    root = vault.resolve()
+    targets: list[str] = []
     for op in proposal.get("operations", []):
         target = _op_target(op)
         if not target:
             continue
-        pure = PurePosixPath(target)
-        if pure.is_absolute():
-            return f"operation target is absolute: {target}"
-        if ".." in pure.parts:
-            return f"operation target escapes vault: {target}"
-        if any(part.startswith(".") for part in pure.parts):
-            return f"operation target uses hidden path: {target}"
-        resolved = (vault / target).resolve()
-        if not resolved.is_relative_to(root):
-            return f"operation target is outside vault: {target}"
+        err = _path_write_boundary_error(vault, target)
+        if err is not None:
+            return err
+        if not is_canonical_rel_path(target):
+            return f"noncanonical_path:{target}"
+        targets.append(target)
+    dir_conflict = find_inconsistent_dir_case(targets, vault)
+    if dir_conflict is not None:
+        return f"inconsistent_dir_case:{dir_conflict[0]}|{dir_conflict[1]}"
     return None
 
 
 def _op_target(op: dict[str, Any]) -> str | None:
     target = op.get("path") or op.get("target_page")
     return target if isinstance(target, str) else None
+
+
+def _handle_hard_reject(
+    root: Path,
+    proposal: dict[str, Any],
+    evaluated: Verdict,
+    rule_results: list[dict[str, str]],
+    *,
+    from_validate: bool,
+    from_inbox: bool,
+) -> ApplyResult:
+    """Single terminal handler for every hard rule rejection under the vault lock."""
+    if from_inbox:
+        _write_decision(
+            root,
+            "rejections",
+            proposal,
+            rule_results,
+            status="rejected",
+            reason="blocked_by_hard_reject",
+        )
+        return ApplyResult(
+            status="rejected",
+            verdict=evaluated.final,
+            rule_results=rule_results,
+            message="blocked_by_hard_reject",
+        )
+    if not from_validate:
+        rejecting_ids = {r.rule_id for r in evaluated.rule_results if r.verdict == "reject"}
+        if rejecting_ids & {"safety.path_escape", "safety.forbidden_area"}:
+            boundary_error = _write_boundary_error(root, proposal)
+            if boundary_error is not None:
+                _write_decision(
+                    root,
+                    "rejections",
+                    proposal,
+                    rule_results,
+                    status="rejected_write_boundary",
+                    reason=boundary_error,
+                )
+                return ApplyResult(
+                    status="rejected_write_boundary",
+                    verdict=evaluated.final,
+                    rule_results=rule_results,
+                    message=boundary_error,
+                )
+    _write_decision(root, "rejections", proposal, rule_results, status="rejected")
+    return ApplyResult(status="rejected", verdict=evaluated.final, rule_results=rule_results)
 
 
 def _write_decision(
@@ -300,23 +581,41 @@ def _write_decision(
     reason: str | None = None,
     authority: dict[str, Any] | None = None,
     outcome: str | None = None,
+    raw_bytes: bytes | None = None,
 ) -> Path:
-    decision_dir = vault / ".octopus-kb" / directory
-    decision_dir.mkdir(parents=True, exist_ok=True)
-    target = decision_dir / f"{proposal.get('id')}.json"
+    decision_dir = require_control_dir(vault, directory, create=True, sync_parent=True)
+    try:
+        proposal_id = safe_proposal_id(proposal.get("id"))
+        check_casefold_dir_collision(decision_dir, proposal_id, suffix=".json")
+        filename = f"{proposal_id}.json"
+    except ValidateInputError as exc:
+        if exc.args and exc.args[0] == "proposal_id_casefold_collision":
+            raise
+        if directory != "rejections":
+            raise
+        digest_source = (
+            raw_bytes
+            if raw_bytes is not None
+            else json.dumps(proposal, sort_keys=True).encode("utf-8")
+        )
+        digest = hashlib.sha256(digest_source).hexdigest()[:16]
+        filename = f"invalid-{digest}.json"
+    target = decision_dir / filename
     payload = dict(proposal)
     payload["decision_status"] = status
     if rule_results:
         payload["rule_results"] = rule_results
         payload["rule_id"] = rule_results[0]["rule_id"]
-        payload["reason"] = rule_results[0]["reason"]
+        payload["reason"] = reason if reason is not None else rule_results[0]["reason"]
     elif reason is not None:
         payload["reason"] = reason
     if authority is not None:
         payload["authority"] = authority
     if outcome is not None:
         payload["outcome"] = outcome
-    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    raw_payload = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_bytes(target, raw_payload)
+    fsync_dir(decision_dir)
     return target
 
 
@@ -327,16 +626,5 @@ def _rule_results_to_dicts(verdict: Verdict) -> list[dict[str, str]]:
     ]
 
 
-def _builtins_rules_path() -> Path:
-    return Path(__file__).resolve().parent / "validators" / "builtins.yaml"
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _rel(path: Path, root: Path) -> str:
-    try:
-        return path.relative_to(root).as_posix()
-    except ValueError:
-        return path.as_posix()
+def _builtins_rules_path():
+    return files("octopus_kb_compound").joinpath("validators", "builtins.yaml")

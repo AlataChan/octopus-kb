@@ -7,7 +7,9 @@ unsupported operation such as `delete_page` cannot bypass the validator chain.
 from __future__ import annotations
 
 import json
+import unicodedata
 from dataclasses import dataclass, field
+from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -16,6 +18,12 @@ import yaml
 
 from octopus_kb_compound.links import normalize_page_name
 from octopus_kb_compound.proposals import validate_proposal_dict
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    contained_destination,
+    find_inconsistent_dir_case,
+    is_canonical_rel_path,
+)
 from octopus_kb_compound.schema import validate_frontmatter
 
 
@@ -28,6 +36,9 @@ SUPPORTED_PRIMITIVES = {
     "new_frontmatter_schema_invalid",
     "op_target_outside_vault",
     "op_target_in_forbidden_area",
+    "op_target_exists",
+    "op_target_noncanonical",
+    "op_target_inconsistent_dir_case",
 }
 VERDICT_RANK = {"pass": 0, "downgrade": 1, "defer": 2, "reject": 3}
 FORBIDDEN_ROOTS = {".octopus-kb", ".git", ".venv"}
@@ -41,6 +52,8 @@ class RuleSchemaError(ValueError):
 class VaultState:
     canonical_keys: set[str]
     page_titles: set[str]
+    vault_root: Path | None = None
+    existing_paths: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -69,8 +82,8 @@ class Verdict:
     overridden_rules: list[str] = field(default_factory=list)
 
 
-def load_rules(builtin_path: Path, user_rules_path: Path | None = None) -> list[Rule]:
-    rules = _load_rule_file(Path(builtin_path))
+def load_rules(builtin_path: Any, user_rules_path: Path | None = None) -> list[Rule]:
+    rules = _load_rule_file(builtin_path)
     if user_rules_path is not None:
         rules.extend(_load_rule_file(Path(user_rules_path)))
     return rules
@@ -82,6 +95,7 @@ def evaluate_chain(
     rules: list[Rule],
     *,
     human_override: bool = False,
+    allowed_override_ids: set[str] | None = None,
 ) -> Verdict:
     results: list[RuleResult] = []
     overridden: list[str] = []
@@ -89,16 +103,21 @@ def evaluate_chain(
     for rule in _schema_first(rules):
         if not _rule_applies(rule, proposal):
             continue
-        context = _evaluation_context(proposal)
         if not all(_primitive_fires(name, value, proposal, vault) for name, value in rule.check.items()):
             continue
 
-        if human_override and rule.human_overridable and rule.verdict in {"downgrade", "defer"}:
+        if (
+            human_override
+            and rule.human_overridable
+            and rule.verdict in {"downgrade", "defer"}
+            and (allowed_override_ids is None or rule.id in allowed_override_ids)
+        ):
             overridden.append(rule.id)
             continue
 
         if rule.verdict == "pass":
             continue
+        context = _evaluation_context(proposal, vault)
         results.append(
             RuleResult(
                 rule_id=rule.id,
@@ -151,9 +170,15 @@ def _primitive_fires(
             if op.get("op") == "create_page"
         )
     if name == "op_target_outside_vault":
-        return bool(value) and any(_target_outside_vault(path) for path in _op_targets(proposal))
+        return bool(value) and any(_target_outside_vault(path, vault) for path in _op_targets(proposal))
     if name == "op_target_in_forbidden_area":
-        return bool(value) and any(_target_in_forbidden_area(path) for path in _op_targets(proposal))
+        return bool(value) and any(_target_in_forbidden_area(path, vault) for path in _op_targets(proposal))
+    if name == "op_target_exists":
+        return bool(value) and _op_target_exists(proposal, vault)
+    if name == "op_target_noncanonical":
+        return bool(value) and any(not is_canonical_rel_path(path) for path in _op_targets(proposal))
+    if name == "op_target_inconsistent_dir_case":
+        return bool(value) and (find_inconsistent_dir_case(_op_targets(proposal), vault.vault_root) is not None)
     raise RuleSchemaError(f"unsupported check primitive: {name}")
 
 
@@ -173,18 +198,81 @@ def _vault_has_canonical_key_for_new_page(proposal: dict[str, Any], vault: Vault
     return False
 
 
-def _target_outside_vault(path: str) -> bool:
-    if not path:
+def _normalize_target_key(path: str) -> str:
+    return unicodedata.normalize("NFC", PurePosixPath(path).as_posix()).casefold()
+
+
+def _op_target_exists(proposal: dict[str, Any], vault: VaultState) -> bool:
+    existing_keys = {_normalize_target_key(p) for p in vault.existing_paths}
+    seen_creates: set[str] = set()
+    for op in _ops(proposal):
+        if op.get("op") != "create_page":
+            continue
+        target = op.get("path")
+        if not isinstance(target, str) or not target:
+            continue
+        key = _normalize_target_key(target)
+        if key in seen_creates or key in existing_keys:
+            return True
+        seen_creates.add(key)
+        if vault.vault_root is not None:
+            if _disk_target_exists(vault.vault_root, target):
+                return True
+    return False
+
+
+def _disk_target_exists(vault_root: Path, target: str) -> bool:
+    if "\\" in target:
+        return False
+    pure = PurePosixPath(target)
+    if pure.is_absolute() or ".." in pure.parts or "." in pure.parts:
+        return False
+    candidate = vault_root.joinpath(*pure.parts)
+    if candidate.is_symlink() or candidate.exists():
+        return True
+    parent = candidate.parent
+    if parent.is_dir() and not parent.is_symlink():
+        want = unicodedata.normalize("NFC", candidate.name).casefold()
+        try:
+            for child in parent.iterdir():
+                if unicodedata.normalize("NFC", child.name).casefold() == want:
+                    return True
+        except OSError:
+            return False
+    return False
+
+
+def _target_outside_vault(path: str, vault: VaultState | None = None) -> bool:
+    if not path or "\\" in path or "\x00" in path:
         return True
     pure = PurePosixPath(path)
-    return pure.is_absolute() or ".." in pure.parts or any(part.startswith(".") for part in pure.parts)
+    if pure.is_absolute() or ".." in pure.parts or "." in pure.parts or any(part.startswith(".") for part in pure.parts):
+        return True
+    if vault is not None and vault.vault_root is not None:
+        try:
+            contained_destination(vault.vault_root, path)
+        except VaultRootError as exc:
+            if exc.reason in ("outside_root", "symlink_in_path"):
+                return True
+    return False
 
 
-def _target_in_forbidden_area(path: str) -> bool:
+def _target_in_forbidden_area(path: str, vault: VaultState | None = None) -> bool:
     if not path:
         return False
-    parts = PurePosixPath(path).parts
-    return any(part in FORBIDDEN_ROOTS for part in parts)
+    pure = PurePosixPath(path)
+    parts = pure.parts
+    if any(part in FORBIDDEN_ROOTS for part in parts):
+        return True
+    if len(parts) < 2 or parts[0] != "wiki":
+        return True
+    if vault is not None and vault.vault_root is not None:
+        try:
+            contained_destination(vault.vault_root, path)
+        except VaultRootError as exc:
+            if exc.reason == "outside_wiki":
+                return True
+    return False
 
 
 def _op_targets(proposal: dict[str, Any]) -> list[str]:
@@ -215,8 +303,15 @@ def _confidence(op: dict[str, Any]) -> float:
         return 0.0
 
 
-def _evaluation_context(proposal: dict[str, Any]) -> dict[str, Any]:
-    return {"op_count": _op_count(proposal)}
+def _evaluation_context(proposal: dict[str, Any], vault: VaultState | None = None) -> dict[str, Any]:
+    targets = _op_targets(proposal)
+    noncanonical = next((p for p in targets if not is_canonical_rel_path(p)), "")
+    dir_conflict = find_inconsistent_dir_case(targets, vault.vault_root if vault is not None else None)
+    return {
+        "op_count": _op_count(proposal),
+        "noncanonical_path": noncanonical,
+        "inconsistent_dir_case": f"{dir_conflict[0]}|{dir_conflict[1]}" if dir_conflict else "",
+    }
 
 
 def _render_reason(template: str, context: dict[str, Any]) -> str:
@@ -226,9 +321,10 @@ def _render_reason(template: str, context: dict[str, Any]) -> str:
         return template
 
 
-def _load_rule_file(path: Path) -> list[Rule]:
+def _load_rule_file(path: Any) -> list[Rule]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8") if hasattr(path, "read_text") else Path(path).read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
     except OSError as exc:
         raise RuleSchemaError(f"cannot read rule file {path}: {exc}") from exc
     if data is None:
@@ -249,9 +345,9 @@ def _load_rule_file(path: Path) -> list[Rule]:
     ]
 
 
-def _validate_rule_file(data: Any, path: Path) -> None:
-    schema_path = Path(__file__).resolve().parents[3] / "schemas" / "rules" / "v1.json"
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+def _validate_rule_file(data: Any, path: Any) -> None:
+    schema_resource = files("octopus_kb_compound").joinpath("_schemas", "rules", "v1.json")
+    schema = json.loads(schema_resource.read_text(encoding="utf-8"))
     validator = jsonschema.Draft202012Validator(schema)
     errors = sorted(validator.iter_errors(data), key=lambda error: list(error.absolute_path))
     if errors:

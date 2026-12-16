@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +24,15 @@ from octopus_kb_compound.controls import (
 )
 from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import (
     VaultRootError,
+    atomic_write_bytes,
+    check_control_tree,
     deployment_tenant,
+    fsync_dir,
     is_revision_tree,
+    require_control_dir,
     require_inside,
     resolve_vault,
     vault_relative,
@@ -109,6 +113,10 @@ def propose_from_raw(
     root = resolve_vault(vault)
     source = require_inside(root, raw_file)
     _validate_inputs(source, root)
+    try:
+        check_control_tree(root)
+    except ValidateInputError as exc:
+        raise ProposeInputError(str(exc)) from exc
 
     canonical = managed_source(root, source)
     relative = canonical if canonical is not None else vault_relative(root, source)
@@ -244,6 +252,9 @@ def _stamp_proposal(
     proposal["status"] = "pending"
 
 
+_PART_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
 def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = None) -> ProposeResult:
     """Propose one envelope part. The prompt contains that part and no others.
 
@@ -251,24 +262,42 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
     any raw file is written and before a model is called.
     """
     root = resolve_vault(vault)
+    try:
+        check_control_tree(root)
+    except ValidateInputError as exc:
+        raise ProposeInputError(str(exc)) from exc
     if not isinstance(part, dict):
         raise ProposeInputError("part_digest_mismatch")
     claimed = part.get("part_digest")
-    if not isinstance(claimed, str) or not claimed:
+    if not isinstance(claimed, str) or not _PART_DIGEST_RE.fullmatch(claimed):
         raise ProposeInputError("part_digest_mismatch")
     relpath = f".octopus-kb/part-propose/{claimed}.md"
     try:
         binding = trusted_part_binding(root, relpath, proposed=part)
     except PartBindingError as exc:
         raise ProposeInputError(exc.reason) from exc
-    source = root / (binding.raw_path if binding is not None else relpath)
-    source.parent.mkdir(parents=True, exist_ok=True)
+    source_rel = binding.raw_path if binding is not None else relpath
+    source_candidate = root / source_rel
+    try:
+        rel_parts = Path(source_rel).parts
+        if len(rel_parts) >= 2 and rel_parts[0] == ".octopus-kb":
+            require_control_dir(root, *rel_parts[1:-1], create=True)
+        else:
+            require_control_dir(root, "part-propose", create=True)
+    except ValidateInputError as exc:
+        raise ProposeInputError(str(exc)) from exc
+    if source_candidate.is_symlink():
+        raise ProposeInputError("unmanaged_part")
+    require_inside(root, source_candidate.parent)
+    source = require_inside(root, source_candidate)
     if binding is None:
-        source.write_text(str(part.get("body") or ""), encoding="utf-8")
+        payload = str(part.get("body") or "").encode("utf-8")
         provenance = claimed
     else:
-        source.write_bytes(binding.raw_bytes)
+        payload = binding.raw_bytes
         provenance = str(binding.part.get("part_digest") or claimed)
+    atomic_write_bytes(source, payload)
+    fsync_dir(source.parent)
     if managed_source(root, source) is None:
         raise ProposeInputError("unmanaged_part")
     return propose_from_raw(source, root, profile_name=profile_name, provenance=provenance)
@@ -516,11 +545,11 @@ def _defer(
     source_path: str,
     diagnostic: str | None = None,
 ) -> None:
-    directory = vault / ".octopus-kb" / "inbox"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = require_control_dir(vault, "deferred", create=True)
     proposal_id = "deferred-" + uuid.uuid4().hex[:16]
     payload = {
         "id": proposal_id,
+        "kind": "deferred_request",
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reason": reason,
         "measured_size": measured_size,
@@ -531,8 +560,9 @@ def _defer(
     if diagnostic:
         payload["diagnostic"] = diagnostic
     target = directory / f"{proposal_id}.json"
-    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    raise ProposeDeferred(reason, measured_size, target.relative_to(vault).as_posix())
+    atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    fsync_dir(directory)
+    raise ProposeDeferred(reason, measured_size, target.relative_to(vault.resolve()).as_posix())
 
 
 def _retry_schema_reminder() -> str:
@@ -572,33 +602,18 @@ def _render_template(template: str, values: dict[str, str]) -> str:
 
 
 def _write_rejection(vault: Path, suffix: str, payload: dict[str, Any]) -> Path:
-    directory = vault / ".octopus-kb" / "rejections"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = require_control_dir(vault, "rejections", create=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
     target = directory / f"{timestamp}-{suffix}.json"
-    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.stem}.",
-        suffix=".tmp",
-        dir=directory,
-        text=True,
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    content = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_bytes(target, content)
+    fsync_dir(directory)
     return target
 
 
-def _prompt_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "prompts" / "propose.md"
+def _prompt_path():
+    return files("octopus_kb_compound").joinpath("_prompts", "propose.md")
 
 
-def _proposal_schema_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "schemas" / "llm" / "proposal.json"
+def _proposal_schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "llm", "proposal.json")

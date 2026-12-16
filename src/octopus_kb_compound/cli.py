@@ -143,13 +143,29 @@ def build_parser() -> argparse.ArgumentParser:
     validate_parser.add_argument("--approval", type=Path)
     validate_parser.add_argument("--json", action="store_true")
 
-    recover_parser = subparsers.add_parser("recover", help="Recover a proposal apply interrupted mid-commit.")
-    recover_parser.add_argument("proposal_id")
+    recover_parser = subparsers.add_parser(
+        "recover",
+        help="Recover a proposal apply interrupted mid-commit.",
+        usage="octopus-kb recover [-h] --vault VAULT [--force-legacy] -- proposal_id",
+    )
+    recover_parser.add_argument(
+        "proposal_id",
+        help="Proposal ID to recover (pass after `--` if it starts with `-`).",
+    )
     recover_parser.add_argument("--vault", required=True, type=Path)
+    recover_parser.add_argument(
+        "--force-legacy",
+        action="store_true",
+        help="Allow recovering a legacy pending audit entry without file hashes.",
+    )
 
     inbox_parser = subparsers.add_parser("inbox", help="List, review, accept, or reject deferred proposals.")
     inbox_parser.add_argument("--vault", required=True, type=Path)
-    inbox_parser.add_argument("--list", action="store_true")
+    inbox_parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List deferred proposals (read-only exception: exits 0 even when an open transaction exists and includes an open_transaction field).",
+    )
     inbox_parser.add_argument("--review")
     inbox_parser.add_argument("--accept", action="store_true")
     inbox_parser.add_argument("--approval", type=Path)
@@ -267,6 +283,22 @@ def _main(argv: list[str] | None = None) -> int:
             return 2
 
         print(output_path)
+        if metadata.get("source_sha256"):
+            print(f"source_sha256: {metadata['source_sha256']}")
+        images_dropped = metadata.get("images_dropped")
+        if images_dropped is not None:
+            print(f"images_dropped: {images_dropped}")
+            if images_dropped == "unknown":
+                fmt = metadata.get("original_format") or "file"
+                print(
+                    f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)",
+                    file=sys.stderr,
+                )
+            elif isinstance(images_dropped, int) and images_dropped > 0:
+                print(
+                    f"warning: {images_dropped} embedded image(s) dropped during DOCX conversion (images_dropped: {images_dropped})",
+                    file=sys.stderr,
+                )
         return 0
 
     if args.command == "ingest-envelope":
@@ -474,11 +506,15 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
         else:
             _print_apply_result(result)
-        return 0
+        return _apply_result_exit_code(result)
 
     if args.command == "recover":
         try:
-            result = recover_proposal(args.proposal_id, args.vault).to_dict()
+            result = recover_proposal(
+                args.proposal_id,
+                args.vault,
+                force_legacy=args.force_legacy,
+            ).to_dict()
         except ValidateInputError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -486,7 +522,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         _print_apply_result(result)
-        return 0
+        return _apply_result_exit_code(result)
 
     if args.command == "inbox":
         try:
@@ -515,6 +551,8 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
         else:
             _print_inbox_result(result)
+        if args.review and args.accept:
+            return _apply_result_exit_code(result)
         return 0
 
     if args.command == "eval":
@@ -664,6 +702,30 @@ def _load_approval(path: Path | None) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_UNRESOLVED_RESULT_STATUSES = frozenset(
+    {"pending", "recovery_refused", "rolled_back_with_conflicts"}
+)
+
+
+def _apply_result_exit_code(result: dict) -> int:
+    if result.get("open_transaction") is not None:
+        return 2
+    if (
+        result.get("cleanup_pending")
+        or result.get("status") in _UNRESOLVED_RESULT_STATUSES
+    ):
+        return 1
+    return 0
+
+
+def _print_open_transaction(open_txn: dict) -> None:
+    pending = str(bool(open_txn.get("cleanup_pending"))).lower()
+    print(
+        f"open_transaction\t{open_txn['proposal_id']}\t{open_txn['status']}\t"
+        f"cleanup_pending={pending}"
+    )
+
+
 def _print_apply_result(result: dict) -> None:
     print(f"status\t{result['status']}")
     if "verdict" in result:
@@ -672,6 +734,12 @@ def _print_apply_result(result: dict) -> None:
         print(f"audit\t{result['audit_path']}")
     if "message" in result:
         print(f"message\t{result['message']}")
+    if result.get("cleanup_pending"):
+        print("cleanup_pending\ttrue")
+    if result.get("open_transaction") is not None:
+        _print_open_transaction(result["open_transaction"])
+    for conflict in result.get("conflicts", []):
+        print(f"conflict\t{conflict['path']}\t{conflict['reason']}")
     for rule in result.get("rule_results", []):
         print(f"rule\t{rule['rule_id']}\t{rule['verdict']}\t{rule['reason']}")
 
@@ -683,6 +751,8 @@ def _print_inbox_result(result: dict) -> None:
                 f"deferred\t{item['id']}\t{item.get('created_at') or ''}\t"
                 f"{item.get('reason') or ''}\t{item.get('operations') or 0}"
             )
+        if result.get("open_transaction") is not None:
+            _print_open_transaction(result["open_transaction"])
         print(f"count\t{result['count']}")
         return
     if "current_verdict" in result:

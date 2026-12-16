@@ -1,10 +1,31 @@
 # Changelog
 
-## Unreleased
+## [0.6.1] - Unreleased
 
 ### Changed
 
 - Rename the public project and distribution name to `octopus-kb` while keeping the Python import namespace unchanged.
+- Ship `validators/builtins.yaml`, `_prompts/propose.md`, and `_schemas/{llm,rules,eval}/*.json` as package data loaded via `importlib.resources`.
+- Change the `[ingest]` optional dependency to `markitdown[docx,pdf]>=0.1.5` so DOCX and PDF conversion work on clean wheel installs. PPTX is unsupported (converting a `.pptx` fails with a missing-dependency error).
+
+### Known limitations
+
+- **Threat model guarantee and boundaries:** `octopus-kb` enforces one open transaction per vault (`pending` or `cleanup_pending: true` blocks new applies with `vault_has_open_transaction:<id>`) and conservative recovery (any read error or doubt stops recovery and preserves evidence). Any conflict detected before a mutation is preserved and reported (`rolled_back_with_conflicts` with retained conflicting backups). In scope: crashes at any point, cooperating `octopus-kb` processes, vaults cloned or synced with pre-planted symlinks or hard links in writable control namespaces and `wiki/` targets (see S3 below for ingest and frozen envelope exceptions), concurrent user edits in an editor (subject to R4 timestamp granularity below), case-insensitive filesystems (APFS), and I/O errors. Explicitly out of scope:
+  - **(a) Hostile concurrent directory swaps:** A hostile local process racing directory swaps between our path check and our filesystem syscall (e.g. swapping a checked subdirectory under `wiki/` for a symlink to `raw/` immediately before `os.replace`, tracked as xfail `test_wiki_swap`); `openat`/dirfd directory pinning is not implemented.
+  - **(b) Irreducible POSIX compare-then-mutate window:** A concurrent write landing in the irreducible window between our final comparison (SHA-256 content check plus `(st_size, st_mtime_ns, st_ctime_ns, st_dev, st_ino)` stability check, performed *after* temp file preparation and `fsync`) and the immediately following `os.replace` / `os.unlink` syscall (tracked as xfail `test_write_in_irreducible_replace_window_xfail`). POSIX has no compare-and-swap for regular files, and git and text editors share this window; every mutation prepares and fsyncs its temp file first.
+  - **Filesystem timestamp granularity (R4):** In-place same-length overwrite detection during guarded reads (`guarded_replace`, `guarded_unlink`, and `prepare_ops` snapshots) relies on checking `(st_size, st_mtime_ns, st_ctime_ns, st_dev, st_ino)` before and after the read via both `fstat` and `lstat`. Detection therefore relies on filesystem timestamp granularity; an in-place same-length overwrite completing within the same timestamp tick cannot be distinguished by POSIX metadata alone.
+- **Documented limitations planned for v0.6.2:**
+  - **No-hardlink `O_EXCL` create fallback race (B3):** On filesystems without hard links (the `O_EXCL` fallback path in `_exclusive_create_bytes`), a concurrent save racing the fallback's failed `fsync` can still be lost if it occurs before the post-write stability stamp is captured or within the same filesystem timestamp tick. Minimal v0.6.1 mitigation: the fallback error handler checks the R4 stability stamp before unlinking and leaves the file intact as a conflict when unstable.
+  - **Persistent sync failure barrier re-issue (B7):** After a persistent directory or file sync failure, a retry may not re-issue every durability barrier across all code paths. Minimal v0.6.1 mitigation: retries and terminal cleanup re-fsync operation-relevant barriers (vault root, `.octopus-kb/`, `rejections/`, `inbox/`, and `apply-log.jsonl` for applied cleanup) before dropping evidence.
+  - **Pre-planted links in ingest and frozen envelope paths (S3, pre-existing on `main`):** Ordinary ingest destinations (`raw/`) and frozen envelope writes (`revisions/`, `activations/`, `staging/`) follow pre-planted links. Addressing frozen envelope paths requires a §9.4 governance freeze decision; tracked for v0.6.2.
+  - **Out-of-order sync across retries (shared `txn/<id>`):** In a vault copy where sync delivers files out of order, an older cleanup record can remove a newer attempt's backup, and the page then stays but must be rolled back manually. Planned for v0.6.2 (attempt-scoped transaction directories).
+  - **Apply-log reader disagreement on lone CR or malformed rejection lines:** The two `apply-log.jsonl` readers (`txn._apply_log_has_record` and `lineage.record_apply`) disagree on a lone carriage-return line ending or malformed/non-object lines when appending rejection entries. Planned for v0.6.2.
+  - **Unexpected metadata files under `txn/`:** Regular metadata files such as `.DS_Store` directly under `.octopus-kb/txn/` are conservatively reported as an orphan transaction rather than distinguished as unexpected non-transaction files. Planned for v0.6.2.
+- **Scope and CLI contract notes (v0.6.1):**
+  - **`inbox --list` read-only exception:** `octopus-kb inbox --list` deliberately exits `0` even when an open transaction exists and includes an `open_transaction` field; mutating and dry-run proposal gates (`validate`, `validate --apply`, and `inbox --accept`) all exit `2` on an open transaction.
+  - **Draft generation during an open transaction:** `octopus-kb propose` remains allowed while a transaction is open because it writes no `wiki/` page.
+  - **Direct adapter calls:** `ObsidianStore.apply_ops` is internal to the transaction layer (`txn.py`); direct callers are outside the D9 single-open-transaction and crash-recovery guarantee.
+  - **Pre-release branch vaults:** Vaults touched by earlier pre-release builds of the v0.6.1 branch are not supported for cross-build upgrade recovery.
 
 ## [0.6.0] - 2026-04-18
 

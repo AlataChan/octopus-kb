@@ -4,19 +4,44 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import stat
 import tempfile
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 import jsonschema
 
 
+_PROPOSAL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+class ValidateInputError(ValueError):
+    """Raised for invalid user input or unsafe retry state."""
+
+
+class ValidateRuntimeError(RuntimeError):
+    """Raised for unexpected apply/runtime failures."""
+
+
 class ProposalCollisionError(ValueError):
     """Raised when a proposal id would overwrite an existing proposal file."""
 
 
-def _schema_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "schemas" / "llm" / "proposal.json"
+def safe_proposal_id(value: object) -> str:
+    """Validate and return a safe proposal identifier.
+
+    Uses ``re.fullmatch`` so trailing newlines are rejected.
+    """
+
+    if not isinstance(value, str) or not _PROPOSAL_ID_RE.fullmatch(value):
+        raise ValidateInputError("invalid_proposal_id")
+    return value
+
+
+def _schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "llm", "proposal.json")
 
 
 def _load_schema() -> dict[str, Any]:
@@ -28,15 +53,23 @@ def validate_proposal_dict(data: dict[str, Any]) -> list[str]:
 
     validator = jsonschema.Draft202012Validator(_load_schema())
     errors = sorted(validator.iter_errors(data), key=lambda error: list(error.path))
-    return [error.message for error in errors]
+    messages = [error.message for error in errors]
+    if isinstance(data, dict) and isinstance(data.get("id"), str):
+        try:
+            safe_proposal_id(data["id"])
+        except ValidateInputError:
+            if not any(list(error.path) == ["id"] for error in errors):
+                messages.insert(0, "id is not a valid proposal identifier")
+    return messages
 
 
 def proposal_id_from_key(interpretation_key: str) -> str:
     """Identity is the interpretation key. A model-supplied id is not used."""
 
-    if not interpretation_key or "/" in interpretation_key or "\\" in interpretation_key:
-        raise ValueError("proposal id source is not a safe interpretation key")
-    return interpretation_key
+    try:
+        return safe_proposal_id(interpretation_key)
+    except ValidateInputError as exc:
+        raise ValueError("proposal id source is not a safe interpretation key") from exc
 
 
 def proposal_bytes(proposal: dict[str, Any]) -> bytes:
@@ -52,14 +85,22 @@ def save_proposal(proposal: dict[str, Any], vault_root: Path | str) -> Path:
     same id is a collision and is never overwritten.
     """
 
-    proposal_id = str(proposal["id"])
-    if "/" in proposal_id or "\\" in proposal_id:
-        raise ValueError("proposal id must not contain path separators")
+    proposal_id = safe_proposal_id(proposal.get("id"))
+
+    from octopus_kb_compound.resolver import fsync_dir, require_control_dir
 
     root = Path(vault_root)
-    proposal_dir = root / ".octopus-kb" / "proposals"
-    proposal_dir.mkdir(parents=True, exist_ok=True)
+    proposal_dir = require_control_dir(root, "proposals", create=True, sync_parent=True)
     target = proposal_dir / f"{proposal_id}.json"
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+        raise ValidateInputError(
+            f"control_tree_unsafe:.octopus-kb/proposals/{proposal_id}.json "
+            f"(control_dir_symlink:.octopus-kb/proposals/{proposal_id}.json)"
+        )
     payload = proposal_bytes(proposal)
     if _identical_or_collision(target, payload, proposal_id):
         return target
@@ -76,11 +117,13 @@ def save_proposal(proposal: dict[str, Any], vault_root: Path | str) -> Path:
             handle.flush()
             os.fsync(handle.fileno())
         if _identical_or_collision(target, payload, proposal_id):
+            tmp_path.unlink(missing_ok=True)
             return target
         os.replace(tmp_path, target)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    fsync_dir(proposal_dir)
 
     return target
 

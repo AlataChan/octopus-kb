@@ -63,10 +63,19 @@ def render_frontmatter(meta: PageMeta) -> str:
         lines.append(f'source_url: "{_quote(meta.source_url)}"')
     if meta.source_file:
         lines.append(f'source_file: "{_quote(meta.source_file)}"')
+    if meta.source_sha256:
+        lines.append(f'source_sha256: "{_quote(meta.source_sha256)}"')
     if meta.original_format:
         lines.append(f'original_format: "{_quote(meta.original_format)}"')
     if meta.ingest_method:
         lines.append(f'ingest_method: "{_quote(meta.ingest_method)}"')
+    if meta.images_dropped is not None:
+        if isinstance(meta.images_dropped, bool):
+            lines.append(f'images_dropped: "{_quote(str(meta.images_dropped))}"')
+        elif isinstance(meta.images_dropped, int):
+            lines.append(f"images_dropped: {meta.images_dropped}")
+        else:
+            lines.append(f'images_dropped: "{_quote(str(meta.images_dropped))}"')
     if meta.fetched_at:
         lines.append(f'fetched_at: "{_quote(meta.fetched_at)}"')
     if meta.converted_at:

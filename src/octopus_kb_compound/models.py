@@ -20,8 +20,10 @@ class PageMeta:
     aliases: list[str] | None = None
     source_url: str | None = None
     source_file: str | None = None
+    source_sha256: str | None = None
     original_format: str | None = None
     ingest_method: str | None = None
+    images_dropped: int | str | None = None
     fetched_at: str | None = None
     converted_at: str | None = None
     canonical_name: str | None = None
