@@ -362,6 +362,10 @@ def test_recover_restores_modified_and_removes_created(tmp_path):
     backup.mkdir(parents=True)
     (backup / "wiki").mkdir()
     (backup / "wiki" / "LOG.md").write_text("# Log\n", encoding="utf-8")
+    staged = txn / "new"
+    (staged / "wiki" / "concepts").mkdir(parents=True)
+    (staged / "wiki" / "LOG.md").write_text("# Partial\n", encoding="utf-8")
+    (staged / "wiki" / "concepts" / "NewPage.md").write_text("junk", encoding="utf-8")
 
     (vault / "wiki" / "LOG.md").write_text("# Partial\n", encoding="utf-8")
     (vault / "wiki" / "concepts").mkdir(exist_ok=True)

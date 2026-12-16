@@ -142,6 +142,152 @@ def _legacy_txn_ambiguous_error(root: Path, proposal_id: str) -> ValidateInputEr
     )
 
 
+def _legacy_txn_ownership_unproven_error(root: Path, proposal_id: str, detail: str) -> ValidateInputError:
+    return ValidateInputError(
+        f"legacy_txn_ownership_unproven:{proposal_id} "
+        f"({detail}; legacy .octopus-kb/txn/{proposal_id} bytes do not match audit record in {root}; "
+        f"inspect backup/new evidence before retrying)"
+    )
+
+
+def _verify_legacy_txn_ownership(
+    root: Path,
+    txn_dir: Path,
+    proposal_id: str,
+    entry: dict[str, Any],
+    norm_modified: list[str],
+    norm_created: list[str],
+    raw_by_canonical: dict[str, str],
+    *,
+    status: str,
+    conflicting_paths: set[str] | None = None,
+) -> None:
+    """Prove by bytes that legacy bare ``txn/<id>/`` belongs to ``entry`` before any restore or deletion."""
+    try:
+        st = os.lstat(txn_dir)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValidateInputError(
+            f"control_tree_unsafe:.octopus-kb/txn/{proposal_id} "
+            f"(control_dir_symlink:.octopus-kb/txn/{proposal_id})"
+        )
+
+    vault_real = root.resolve()
+    dirs, non_dirs = _check_subtree_entries_safe(vault_real, txn_dir)
+
+    raw_hashes = entry.get("file_hashes")
+    raw_modified = list(entry.get("modified") or [])
+    raw_created = list(entry.get("created") or [])
+    if not isinstance(raw_hashes, dict) or not audit.has_valid_file_hashes(
+        raw_hashes, raw_modified, raw_created
+    ):
+        raise _legacy_txn_ownership_unproven_error(root, proposal_id, "missing_file_hashes")
+
+    expected_backups = set(norm_modified)
+    expected_staged = set(norm_modified) | set(norm_created)
+    txn_parts = (".octopus-kb", "txn", proposal_id)
+    seen_backups: set[str] = set()
+    seen_staged: set[str] = set()
+
+    for entry_path, _ in non_dirs:
+        entry_parts = _relative_lexical_parts(root, entry_path)
+        entry_rel = "/".join(entry_parts)
+        if entry_parts[:3] != txn_parts or len(entry_parts) < 5 or entry_parts[3] not in ("backup", "new"):
+            raise _legacy_txn_ownership_unproven_error(root, proposal_id, f"unverifiable_entry:{entry_rel}")
+        try:
+            sub_norm = normalize_rel_path("/".join(entry_parts[4:]))
+        except ValueError as exc:
+            raise _legacy_txn_ownership_unproven_error(
+                root, proposal_id, f"unverifiable_entry:{entry_rel}"
+            ) from exc
+        raw_key = raw_by_canonical.get(sub_norm)
+        info = raw_hashes.get(raw_key) if raw_key is not None else None
+
+        if entry_parts[3] == "backup":
+            if sub_norm not in expected_backups or not isinstance(info, dict):
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_before_hash:{sub_norm}"
+                )
+            expected_sha = info.get("before_sha256")
+            if not audit._is_sha256(expected_sha):
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_before_hash:{sub_norm}"
+                )
+            read_res = _read_regular_nofollow(entry_path)
+            if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"unreadable_backup:{sub_norm}"
+                )
+            if hashlib.sha256(read_res[1]).hexdigest() != expected_sha:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"backup_hash_mismatch:{sub_norm}"
+                )
+            seen_backups.add(sub_norm)
+        else:
+            if sub_norm not in expected_staged or not isinstance(info, dict):
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_after_hash:{sub_norm}"
+                )
+            expected_sha = info.get("after_sha256")
+            if not audit._is_sha256(expected_sha):
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_after_hash:{sub_norm}"
+                )
+            read_res = _read_regular_nofollow(entry_path)
+            if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"unreadable_staged:{sub_norm}"
+                )
+            if hashlib.sha256(read_res[1]).hexdigest() != expected_sha:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"staged_hash_mismatch:{sub_norm}"
+                )
+            seen_staged.add(sub_norm)
+
+    allowed_backup_dirs = _dir_ancestors(expected_backups)
+    allowed_new_dirs = _dir_ancestors(expected_staged)
+    for dir_path in dirs:
+        dir_parts = _relative_lexical_parts(root, dir_path)
+        dir_rel = "/".join(dir_parts)
+        if dir_parts[:3] != txn_parts or len(dir_parts) < 4 or dir_parts[3] not in ("backup", "new"):
+            raise _legacy_txn_ownership_unproven_error(root, proposal_id, f"unverifiable_dir:{dir_rel}")
+        if len(dir_parts) > 4:
+            try:
+                sub_dir = normalize_rel_path("/".join(dir_parts[4:]))
+            except ValueError as exc:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"unverifiable_dir:{dir_rel}"
+                ) from exc
+            allowed_dirs = allowed_backup_dirs if dir_parts[3] == "backup" else allowed_new_dirs
+            if sub_dir not in allowed_dirs:
+                raise _legacy_txn_ownership_unproven_error(root, proposal_id, f"unverifiable_dir:{dir_rel}")
+
+    if status == "rolled_back_with_conflicts":
+        norm_conflicts_cf = {normalize_rel_path(c).casefold() for c in (conflicting_paths or ())}
+        required_backups = {m for m in expected_backups if m.casefold() in norm_conflicts_cf}
+        for rel_path in sorted(required_backups):
+            if rel_path not in seen_backups:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_backup:{rel_path}"
+                )
+        if not seen_backups and not seen_staged:
+            raise _legacy_txn_ownership_unproven_error(root, proposal_id, "missing_txn_evidence")
+    else:
+        for rel_path in sorted(expected_backups):
+            if rel_path not in seen_backups:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_backup:{rel_path}"
+                )
+        for rel_path in sorted(expected_staged):
+            if rel_path not in seen_staged:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"missing_staged:{rel_path}"
+                )
+        if not seen_backups and not seen_staged:
+            raise _legacy_txn_ownership_unproven_error(root, proposal_id, "missing_txn_evidence")
+
+
 def require_no_open_transaction(root: Path) -> None:
     """Refuse mutating operations if ANY proposal in ``root`` has an open transaction."""
     try:
@@ -919,11 +1065,25 @@ def _run_terminal_cleanup(
     txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(
         root, proposal_id, entry.get("staging_path"), attempt_num=attempt_num
     )
-    norm_modified, norm_created, _, _ = _validate_recovery_paths(
+    norm_modified, norm_created, raw_by_canonical, _ = _validate_recovery_paths(
         root, txn_dir, modified, created, conflicting_paths=conflicting_paths
     )
+    is_legacy_bare_txn = not is_legacy_dir and txn_dir.name == proposal_id
 
     try:
+        if is_legacy_bare_txn:
+            _verify_legacy_txn_ownership(
+                root,
+                txn_dir,
+                proposal_id,
+                entry,
+                norm_modified,
+                norm_created,
+                raw_by_canonical,
+                status=status,
+                conflicting_paths=conflicting_paths,
+            )
+
         # B7 minimal mitigation: re-fsync key durability barriers before dropping evidence.
         meta_dir = root / ".octopus-kb"
         if meta_dir.is_dir() and not meta_dir.is_symlink():
@@ -1243,8 +1403,10 @@ def _check_orphan_or_ambiguous_txn_for_proposal(
     root: Path,
     proposal_id: str,
     attempts_map: dict[int, tuple[Path, dict[str, Any]]],
+    *,
+    check_numbered_orphans: bool = True,
 ) -> None:
-    """Refuse if ``.octopus-kb/txn/`` has an orphan attempt folder or ambiguous legacy folder for ``proposal_id``."""
+    """Refuse if ``.octopus-kb/txn/`` has an ambiguous legacy folder (or orphan when requested) for ``proposal_id``."""
     txn_root = require_control_dir(root, "txn", create=False)
     try:
         scanner = os.scandir(txn_root)
@@ -1256,10 +1418,6 @@ def _check_orphan_or_ambiguous_txn_for_proposal(
         entries = sorted(it, key=lambda item: item.name)
 
     want_cf = proposal_id.casefold()
-    audit_tuples = {
-        att: (p, str(d["status"]), bool(d.get("cleanup_pending", False)), d)
-        for att, (p, d) in attempts_map.items()
-    }
     for entry in entries:
         name = entry.name
         est = entry.stat(follow_symlinks=False)
@@ -1279,16 +1437,18 @@ def _check_orphan_or_ambiguous_txn_for_proposal(
         if kind in ("attempt", "attempt_casefold") and base_id.casefold() == want_cf:
             if base_id != proposal_id or kind == "attempt_casefold":
                 raise ValidateInputError("proposal_id_casefold_collision")
-            assert att is not None
-            rec = attempts_map.get(att)
-            if rec is None or rec[1].get("staging_path") != f".octopus-kb/txn/{name}":
-                raise _orphan_txn_error(root, name)
+            if check_numbered_orphans:
+                assert att is not None
+                rec = attempts_map.get(att)
+                if rec is None or rec[1].get("staging_path") != f".octopus-kb/txn/{name}":
+                    raise _orphan_txn_error(root, name)
         elif kind == "legacy" and base_id.casefold() == want_cf:
             if base_id != proposal_id:
                 raise ValidateInputError("proposal_id_casefold_collision")
-            if not attempts_map:
+            decision, _ = audit.resolve_legacy_txn_owner(proposal_id, attempts_map)
+            if decision == "orphan":
                 raise _orphan_txn_error(root, proposal_id)
-            if not audit._legacy_txn_owner_ok(proposal_id, audit_tuples):
+            if decision == "ambiguous":
                 raise _legacy_txn_ambiguous_error(root, proposal_id)
 
 
@@ -1307,21 +1467,29 @@ def recover_locked(
     except OSError as exc:
         raise ValidateRuntimeError(str(exc)) from exc
     if audit_path is None:
-        _check_orphan_or_ambiguous_txn_for_proposal(root, proposal_id, attempts_map)
+        _check_orphan_or_ambiguous_txn_for_proposal(
+            root, proposal_id, attempts_map, check_numbered_orphans=True
+        )
         return ApplyResult(status="nothing_to_recover")
     entry = _read_audit_entry(audit_path)
     status = entry.get("status")
+    is_closed_terminal = (
+        status in ("applied", "rolled_back", "rolled_back_with_conflicts")
+        and not entry.get("cleanup_pending")
+    )
+    _check_orphan_or_ambiguous_txn_for_proposal(
+        root, proposal_id, attempts_map, check_numbered_orphans=is_closed_terminal
+    )
     if status in ("applied", "rolled_back", "rolled_back_with_conflicts"):
-        if not entry.get("cleanup_pending"):
-            _check_orphan_or_ambiguous_txn_for_proposal(root, proposal_id, attempts_map)
         return reconcile_terminal_cleanup(root, audit_path, entry, proposal_id)
     if status != "pending":
         return ApplyResult(status="nothing_to_recover", audit_path=_rel(audit_path, root))
 
     attempt_num = audit.entry_attempt(audit_path)
     txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(
-        root, proposal_id, entry.get("staging_path"), attempt_num=attempt_num
+        root, proposal_id, entry.get("staging_path"), attempt_num=attempt_num, attempts_map=attempts_map
     )
+    is_legacy_bare_txn = not is_legacy_dir and txn_dir.name == proposal_id
     backup = txn_dir / "backup"
 
     modified = entry.get("modified", [])
@@ -1340,6 +1508,17 @@ def recover_locked(
     verified_backups: dict[str, bytes] = {}
     preflight_conflicts: set[str] = set()
     try:
+        if is_legacy_bare_txn:
+            _verify_legacy_txn_ownership(
+                root,
+                txn_dir,
+                proposal_id,
+                entry,
+                norm_modified,
+                norm_created,
+                raw_by_canonical,
+                status="pending",
+            )
         if not has_file_hashes_field:
             if not is_legacy_audit:
                 raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
@@ -1517,6 +1696,7 @@ def _resolve_recovery_txn_dir(
     raw_staging: object,
     *,
     attempt_num: int | None = None,
+    attempts_map: dict[int, tuple[Path, dict[str, Any]]] | None = None,
 ) -> tuple[Path, bool]:
     expected_attempt_txn = (
         f".octopus-kb/txn/{audit.txn_dir_name(proposal_id, attempt_num)}"
@@ -1534,13 +1714,13 @@ def _resolve_recovery_txn_dir(
         kind = "txn"
         folder = audit.txn_dir_name(proposal_id, attempt_num)
     elif raw_staging == expected_legacy_txn:
-        attempts_map = audit.proposal_audit_attempts(root, proposal_id)
-        non_terminal = [
-            att
-            for att, (_, data) in attempts_map.items()
-            if data.get("status") == "pending" or bool(data.get("cleanup_pending", False))
-        ]
-        if len(non_terminal) != 1 or (attempt_num is not None and non_terminal[0] != attempt_num):
+        resolved_attempts = (
+            attempts_map
+            if attempts_map is not None
+            else audit.proposal_audit_attempts(root, proposal_id)
+        )
+        decision, owner_att = audit.resolve_legacy_txn_owner(proposal_id, resolved_attempts)
+        if decision != "owned" or (attempt_num is not None and owner_att != attempt_num):
             raise _legacy_txn_ambiguous_error(root, proposal_id)
         is_legacy = False
         kind = "txn"

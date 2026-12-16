@@ -16,6 +16,7 @@ import re
 import shlex
 import stat
 import tempfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -332,29 +333,47 @@ def proposal_audit_attempts(
     return matches
 
 
-def _legacy_txn_owner_ok(
+def resolve_legacy_txn_owner(
     proposal_id: str,
-    attempts: dict[int, tuple[Path, str, bool, dict[str, Any]]],
-) -> bool:
-    """Return True iff a legacy ``txn/<id>/`` folder unambiguously belongs to one audit for ``proposal_id``."""
+    attempts: Mapping[int, tuple[Path, dict[str, Any]]],
+) -> tuple[str, int | None]:
+    """Single ownership decision for a legacy bare ``.octopus-kb/txn/<proposal_id>/`` folder.
+
+    Returns:
+      - ``("orphan", None)`` when no audit exists for ``proposal_id``.
+      - ``("owned", attempt_num)`` when exactly one non-terminal (``pending`` or
+        ``cleanup_pending``) audit exists and its ``staging_path`` is
+        ``.octopus-kb/txn/<proposal_id>``.
+      - ``("retained_conflict", latest_attempt)`` when no non-terminal audit exists
+        and the latest audit is a completed ``rolled_back_with_conflicts`` whose
+        ``staging_path`` is ``.octopus-kb/txn/<proposal_id>``.
+      - ``("ambiguous", None)`` in all other cases.
+    """
+    if not attempts:
+        return "orphan", None
     expected_staging = f".octopus-kb/txn/{proposal_id}"
     non_terminal = [
-        (att, info)
-        for att, info in attempts.items()
-        if info[1] == "pending" or info[2]
+        (att, data)
+        for att, (_, data) in sorted(attempts.items())
+        if data.get("status") == "pending" or bool(data.get("cleanup_pending", False))
     ]
     if len(non_terminal) == 1:
-        return non_terminal[0][1][3].get("staging_path") == expected_staging
+        att, data = non_terminal[0]
+        if data.get("staging_path") == expected_staging:
+            return "owned", att
+        return "ambiguous", None
     if non_terminal:
-        return False
+        return "ambiguous", None
     # Completed v0.6.1 rolled_back_with_conflicts deliberately retains its conflict backup in txn/<id>/.
     latest_att = max(attempts)
-    _, latest_status, latest_cleanup, latest_data = attempts[latest_att]
-    return (
-        latest_status == "rolled_back_with_conflicts"
-        and not latest_cleanup
+    _, latest_data = attempts[latest_att]
+    if (
+        latest_data.get("status") == "rolled_back_with_conflicts"
+        and not bool(latest_data.get("cleanup_pending", False))
         and latest_data.get("staging_path") == expected_staging
-    )
+    ):
+        return "retained_conflict", latest_att
+    return "ambiguous", None
 
 
 def find_open_transaction(
@@ -458,14 +477,17 @@ def find_open_transaction(
                 raise ValidateInputError("proposal_id_casefold_collision")
             seen_txn_base_cf[base_cf] = base_id
 
-            attempts_map = by_proposal.get(base_id)
-            if not attempts_map:
+            attempts_map = {
+                att: (p, data) for att, (p, _, _, data) in by_proposal.get(base_id, {}).items()
+            }
+            decision, _ = resolve_legacy_txn_owner(base_id, attempts_map)
+            if decision == "orphan":
                 if name != ignore_orphan_txn and name != ignore_orphan_id:
                     open_records.append(
                         (2, name, 0, Path(entry.path), {"status": "orphan", "cleanup_pending": True})
                     )
                 continue
-            if _legacy_txn_owner_ok(base_id, attempts_map):
+            if decision in ("owned", "retained_conflict"):
                 continue
             open_records.append(
                 (-1, name, 0, Path(entry.path), {"status": "legacy_txn_ambiguous", "cleanup_pending": True})
