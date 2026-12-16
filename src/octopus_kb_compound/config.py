@@ -6,7 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from octopus_kb_compound.controls import endpoint_credential_error, safe_diag
+from octopus_kb_compound.controls import INVALID_SERVED_MODEL, endpoint_credential_error, safe_diag
 
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
@@ -55,6 +55,8 @@ class Config:
         cred_err = endpoint_credential_error(raw.base_url)
         if cred_err is not None:
             raise ConfigError(f"LLM profile '{profile_name}' base_url {cred_err}")
+        if raw.model.strip() == INVALID_SERVED_MODEL:
+            raise ConfigError(f"LLM profile '{profile_name}' model must not be the invalid served model placeholder")
         api_key = os.environ.get(raw.api_key_env, "") if raw.api_key_env else ""
         return Profile(
             base_url=raw.base_url,
@@ -101,6 +103,8 @@ def load_config(vault_root: str | Path) -> Config:
         cred_err = endpoint_credential_error(cfg.base_url)
         if cred_err is not None:
             raise ConfigError(f"LLM profile '{name}' base_url {cred_err}")
+        if cfg.model.strip() == INVALID_SERVED_MODEL:
+            raise ConfigError(f"LLM profile '{name}' model must not be the invalid served model placeholder")
         profiles[name] = cfg
     default_profile = str(llm.get("default_profile") or "default")
     if not profiles:

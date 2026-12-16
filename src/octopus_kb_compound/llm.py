@@ -11,10 +11,12 @@ from pydantic import BaseModel, ValidationError
 
 from octopus_kb_compound import __version__
 from octopus_kb_compound.controls import (
+    INVALID_SERVED_MODEL,
+    contains_active_secret,
     endpoint_credential_error,
+    is_valid_served_model,
     safe_diag,
     sanitize_endpoint,
-    sanitize_served_model,
     secret_scope,
 )
 
@@ -95,6 +97,10 @@ class LLMInvalidOutputError(LLMError):
     """JSON mode was requested but the model response was not JSON."""
 
 
+class LLMCredentialLeakError(LLMError):
+    """Model response contained an active configured credential."""
+
+
 class _NonJsonBody:
     """Marker returned by transport when an HTTP response body is not a JSON object."""
 
@@ -160,6 +166,8 @@ class ChatClient:
         cred_err = endpoint_credential_error(base_url)
         if cred_err is not None:
             raise ValueError(f"LLM base_url {cred_err}")
+        if isinstance(default_model, str) and default_model.strip() == INVALID_SERVED_MODEL:
+            raise ValueError("LLM default_model must not be the invalid served model placeholder")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.default_model = default_model
@@ -193,6 +201,14 @@ class ChatClient:
                 self.max_retries if retries is None else retries,
             )
             parsed = _parse_response(response, self.default_model)
+            if contains_active_secret(parsed.content):
+                raw_bytes = parsed.content.encode("utf-8")
+                raise LLMCredentialLeakError(
+                    "model_output_contains_credential: model response contained an active credential",
+                    status_code=200,
+                    body_length=len(raw_bytes),
+                    body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                ) from None
             if req.json_object:
                 try:
                     json.loads(parsed.content)
@@ -305,7 +321,14 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
         raise LLMError(f"LLM returned non-string content ({type(raw_content).__name__})")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     raw_model = data.get("model")
-    served_model = default_model if raw_model is None or raw_model == "" else sanitize_served_model(raw_model)
+    if raw_model is None or raw_model == "":
+        served_model = default_model
+    elif is_valid_served_model(raw_model):
+        served_model = raw_model
+    else:
+        raise LLMError(
+            f"served_model_invalid: provider returned invalid model identifier ({INVALID_SERVED_MODEL})"
+        ) from None
     try:
         return ChatResponse(
             content=raw_content,

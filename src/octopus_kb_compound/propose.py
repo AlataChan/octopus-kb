@@ -14,11 +14,14 @@ from typing import Any
 
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.controls import (
+    INVALID_SERVED_MODEL,
     InterpretationStore,
     PolicyError,
     Reservation,
     accounted_input,
+    contains_active_secret,
     interpretation_key,
+    is_valid_served_model,
     load_budget,
     load_policy,
     request_digest,
@@ -53,6 +56,7 @@ from octopus_kb_compound import llm as llm_mod
 from octopus_kb_compound.llm import (
     ChatClient,
     ChatRequest,
+    LLMCredentialLeakError,
     LLMError,
     LLMInvalidOutputError,
     LLMNetworkError,
@@ -167,9 +171,9 @@ def propose_from_raw(
         },
     )
 
-    client = ChatClient(**profile.as_client_kwargs())
     source_provenance = provenance or raw_rel_path
     with secret_scope((profile.api_key,)):
+        client = ChatClient(**profile.as_client_kwargs())
         try:
             proposal, raw_response, response_key, replayed, producing_attempt, base_digest, served_model = _request_proposal_json(
                 client,
@@ -458,6 +462,20 @@ def _controlled_send(
     store = InterpretationStore(vault)
     cached = store.lookup(base.key)
     if isinstance(cached, str):
+        if contains_active_secret(cached):
+            raw_cached = cached.encode("utf-8")
+            _write_rejection(
+                vault,
+                "model_output_contains_credential",
+                {
+                    "reason": "model_output_contains_credential",
+                    "byte_length": len(raw_cached),
+                    "sha256": hashlib.sha256(raw_cached).hexdigest(),
+                },
+            )
+            raise LLMError(
+                "model_output_contains_credential: replayed response contained an active credential"
+            ) from None
         winner = store.read_winner(base.key)
         return _Send(
             cached,
@@ -522,6 +540,18 @@ def _controlled_send(
             _defer(vault, reason, measured + output_allowance, source_path)
         try:
             response = client.chat(request, retries=0)
+        except LLMCredentialLeakError as exc:
+            budget.settle(reservation, None, timeout=True)
+            _write_rejection(
+                vault,
+                "model_output_contains_credential",
+                {
+                    "reason": "model_output_contains_credential",
+                    "byte_length": exc.body_length if exc.body_length is not None else 0,
+                    "sha256": exc.body_sha256 or hashlib.sha256(b"").hexdigest(),
+                },
+            )
+            raise
         except LLMInvalidOutputError as exc:
             budget.settle(reservation, None)
             return _Send(
@@ -545,19 +575,42 @@ def _controlled_send(
             budget.settle(reservation, None, timeout=True)
             raise
         budget.settle(reservation, _observed_usage(response, reservation))
-        served_model = sanitize_served_model(response.model)
-        if served_model != model:
+        if contains_active_secret(response.content):
+            raw_leaked = response.content.encode("utf-8")
+            _write_rejection(
+                vault,
+                "model_output_contains_credential",
+                {
+                    "reason": "model_output_contains_credential",
+                    "byte_length": len(raw_leaked),
+                    "sha256": hashlib.sha256(raw_leaked).hexdigest(),
+                },
+            )
+            raise LLMError(
+                "model_output_contains_credential: model response contained an active credential"
+            ) from None
+        raw_served = response.model
+        if not is_valid_served_model(raw_served):
             safe_endpoint = sanitize_endpoint(endpoint)
             safe_profile = safe_diag(profile_name, limit=128)
             safe_requested = sanitize_served_model(model)
-            snippet = _allowlist_snippet(safe_profile, safe_endpoint, served_model)
+            raise LLMError(
+                f"served_model_invalid: profile '{safe_profile}' ({safe_endpoint}) requested model "
+                f"'{safe_requested}', but the provider returned an invalid model identifier "
+                f"({INVALID_SERVED_MODEL})"
+            ) from None
+        if raw_served != model or policy._entry(endpoint, raw_served, None) is None:
+            safe_endpoint = sanitize_endpoint(endpoint)
+            safe_profile = safe_diag(profile_name, limit=128)
+            safe_requested = sanitize_served_model(model)
+            snippet = _allowlist_snippet(safe_profile, safe_endpoint, raw_served)
             raise LLMError(
                 f"served_model_mismatch: profile '{safe_profile}' ({safe_endpoint}) requested model "
-                f"'{safe_requested}', but the provider served '{served_model}'. "
-                f"To allow the served model, update the profile's model to '{served_model}' "
+                f"'{safe_requested}', but the provider served '{raw_served}'. "
+                f"To allow the served model, update the profile's model to '{raw_served}' "
                 f"and allowlist it via OCTOPUS_KB_MODEL_POLICY='{snippet}'"
             ) from None
-        return _Send(response.content, base.key, False, base.digest, bound.digest, served_model)
+        return _Send(response.content, base.key, False, base.digest, bound.digest, raw_served)
     if last_error is not None:
         raise last_error
     raise LLMError("LLM request failed")

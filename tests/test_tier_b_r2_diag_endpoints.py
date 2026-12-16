@@ -183,7 +183,8 @@ def test_rc_invalid_served_model_sanitized_everywhere(tmp_path, monkeypatch, cap
         stderr = capsys.readouterr().err
         diag = stderr
 
-    assert "served_model_mismatch" in diag
+    assert "served_model_invalid" in diag
+    assert "OCTOPUS_KB_MODEL_POLICY=" not in diag
     assert controls.INVALID_SERVED_MODEL in diag
     _assert_zero_canaries(vault, stderr=stderr, logs=caplog.text, extra_text=diag)
 

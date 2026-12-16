@@ -118,6 +118,19 @@ def secret_scope(values: Iterable[str | None]):
         _ACTIVE_SECRETS.reset(token)
 
 
+def active_secrets() -> tuple[str, ...]:
+    """Return normalized active secrets currently bound in ``secret_scope``."""
+    return _ACTIVE_SECRETS.get()
+
+
+def contains_active_secret(value: str, *, extra_secrets: Iterable[str | None] = ()) -> bool:
+    """Return True if ``value`` contains any active (or extra) known secret."""
+    if not value:
+        return False
+    known = _normalize_secrets((*_ACTIVE_SECRETS.get(), *extra_secrets))
+    return any(secret in value for secret in known)
+
+
 def scrub(text: str, *, secrets: Iterable[str | None] = ()) -> str:
     """Remove known runtime secrets and R-A secret spans in a single right-to-left pass."""
     raw = str(text or "")
@@ -127,11 +140,19 @@ def scrub(text: str, *, secrets: Iterable[str | None] = ()) -> str:
     return _apply_spans(raw, spans) if spans else raw
 
 
+def is_valid_served_model(value: object) -> bool:
+    """Return True only for raw model identifiers matching strict syntax with no secret spans."""
+    return (
+        isinstance(value, str)
+        and value.strip() != INVALID_SERVED_MODEL
+        and _SERVED_MODEL_RE.fullmatch(value) is not None
+        and scrub(value) == value
+    )
+
+
 def sanitize_served_model(value: object) -> str:
     """Allow only safe provider-reported model identifiers; reject everything else."""
-    if isinstance(value, str) and _SERVED_MODEL_RE.fullmatch(value) and scrub(value) == value:
-        return value
-    return INVALID_SERVED_MODEL
+    return value if is_valid_served_model(value) else INVALID_SERVED_MODEL
 
 
 def endpoint_credential_error(endpoint: str) -> str | None:
@@ -311,6 +332,12 @@ class Policy:
                 if cred_err is not None:
                     label = str(entry.get("name") or f"endpoints[{idx}]")
                     raise PolicyError(f"model policy endpoint '{label}' base_url {cred_err}")
+            raw_model = entry.get("model")
+            if isinstance(raw_model, str) and raw_model.strip() == INVALID_SERVED_MODEL:
+                label = str(entry.get("name") or f"endpoints[{idx}]")
+                raise PolicyError(
+                    f"model policy endpoint '{label}' model must not be the invalid served model placeholder"
+                )
             if "text_f4" in entry:
                 _validate_text_f4_mode(entry["text_f4"])
 
@@ -339,6 +366,8 @@ class Policy:
         return Decision(True, "allowed", hits=hits, texts=tuple(redacted), accounting=dict(accounting))
 
     def _entry(self, endpoint: str, model: str, endpoint_name: str | None) -> dict | None:
+        if isinstance(model, str) and model.strip() == INVALID_SERVED_MODEL:
+            return None
         wanted = endpoint.rstrip("/")
         for entry in self.endpoints:
             if endpoint_name is not None and entry.get("name") != endpoint_name:
@@ -383,7 +412,7 @@ def scan_text(value: str, mode: str) -> tuple[str, int]:
     when ``mode == "observe"``. Any other mode raises ``PolicyError``.
     """
     _validate_text_f4_mode(mode)
-    secret_spans = _merge_spans(_secret_spans(value, include_active=False))
+    secret_spans = _merge_spans(_secret_spans(value))
     pii_spans = _merge_spans([span for span in _pii_spans(value) if not _overlaps_any(span, secret_spans)])
     hits = len(secret_spans) + len(pii_spans)
     if mode == "observe":
