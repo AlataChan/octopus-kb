@@ -629,9 +629,11 @@ def _build_vault_state(vault: Path) -> VaultState:
 
 
 def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool:
-    before = _severe_lint_signature(lint_pages(ObsidianStore(vault).list_page_records()))
+    before = _severe_lint_signature(
+        lint_pages(ObsidianStore(vault).list_page_records(), vault_root=vault)
+    )
     after_pages = _overlay_pages(vault, staged_content)
-    after = _severe_lint_signature(lint_pages(after_pages))
+    after = _severe_lint_signature(lint_pages(after_pages, vault_root=vault))
     return bool(after - before)
 
 

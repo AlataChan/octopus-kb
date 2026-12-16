@@ -6,10 +6,11 @@ from pathlib import Path
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.canonical import _canonical_key
 from octopus_kb_compound.links import (
-    build_alias_index,
-    extract_wikilinks,
+    PageLinkIndex,
+    build_page_link_index,
     frontmatter_aliases,
-    normalize_page_name,
+    is_asset_embed,
+    parse_wikilinks,
 )
 from octopus_kb_compound.models import PageRecord
 
@@ -43,12 +44,10 @@ def compute_neighbors(page_rel_path: str, vault: Path) -> NeighborsResult:
     if target is None:
         raise ValueError(f"Page not found in vault: {page_rel_path}")
 
-    alias_index = build_alias_index(pages)
-    by_title = {page.title: page for page in pages}
-    target_keys = _target_keys(target)
+    page_index = build_page_link_index(pages)
 
-    inbound = _inbound_neighbors(pages, target.path, target_keys)
-    outbound = _outbound_neighbors(target, alias_index, by_title)
+    inbound = _inbound_neighbors(pages, target, page_index)
+    outbound = _outbound_neighbors(target, page_index)
     return NeighborsResult(
         page=target.path,
         inbound=inbound,
@@ -67,26 +66,22 @@ def _page_by_path(pages: list[PageRecord], path: str) -> PageRecord | None:
     return None
 
 
-def _target_keys(page: PageRecord) -> set[str]:
-    keys = {normalize_page_name(page.title), normalize_page_name(Path(page.path).stem)}
-    keys.update(normalize_page_name(alias) for alias in frontmatter_aliases(page))
-    return {key for key in keys if key}
-
-
 def _inbound_neighbors(
     pages: list[PageRecord],
-    target_path: str,
-    target_keys: set[str],
+    target: PageRecord,
+    page_index: PageLinkIndex,
 ) -> list[dict]:
     inbound: list[dict] = []
     for page in pages:
-        if page.path == target_path:
+        if page.path == target.path:
             continue
-        count = sum(
-            1
-            for link in extract_wikilinks(page.body)
-            if normalize_page_name(link) in target_keys
-        )
+        count = 0
+        for link in parse_wikilinks(page.body):
+            if not link.target or is_asset_embed(link):
+                continue
+            resolved = page_index.resolve_link(link, source_page=page)
+            if resolved is not None and resolved.path == target.path:
+                count += 1
         if count:
             inbound.append({"path": page.path, "via": "wikilink", "count": count})
     return sorted(inbound, key=lambda item: (-item["count"], item["path"]))
@@ -94,34 +89,24 @@ def _inbound_neighbors(
 
 def _outbound_neighbors(
     target: PageRecord,
-    alias_index: dict[str, str],
-    by_title: dict[str, PageRecord],
+    page_index: PageLinkIndex,
 ) -> list[dict]:
     outbound: list[dict] = []
-    for link in extract_wikilinks(target.body):
-        resolved = _resolve_page(link, alias_index, by_title)
+    for link in parse_wikilinks(target.body):
+        if not link.target or is_asset_embed(link):
+            continue
+        resolved = page_index.resolve_link(link, source_page=target)
         if resolved is not None:
             outbound.append({"path": resolved.path, "via": "wikilink"})
 
     related = target.frontmatter.get("related_entities", [])
     if isinstance(related, list):
         for item in related:
-            resolved = _resolve_page(str(item), alias_index, by_title)
+            resolved = page_index.resolve_target(str(item))
             if resolved is not None:
                 outbound.append({"path": resolved.path, "via": "related_entities"})
 
     return sorted(_dedupe_outbound(outbound), key=lambda item: (item["path"], item["via"]))
-
-
-def _resolve_page(
-    name: str,
-    alias_index: dict[str, str],
-    by_title: dict[str, PageRecord],
-) -> PageRecord | None:
-    title = alias_index.get(normalize_page_name(name))
-    if title is None:
-        return None
-    return by_title.get(title)
 
 
 def _dedupe_outbound(outbound: list[dict]) -> list[dict]:

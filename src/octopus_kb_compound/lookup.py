@@ -6,8 +6,7 @@ from pathlib import Path
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.canonical import _canonical_pages_by_key
 from octopus_kb_compound.links import (
-    build_alias_index,
-    find_alias_collisions,
+    build_page_link_index,
     normalize_page_name,
 )
 from octopus_kb_compound.models import PageRecord
@@ -36,16 +35,29 @@ class LookupResult:
 def lookup_term(term: str, vault: Path) -> LookupResult:
     store = ObsidianStore(vault)
     pages = store.list_page_records()
-    key = normalize_page_name(term)
-    title_pages = _pages_by_title(pages)
-    alias_collisions = find_alias_collisions(pages)
+    page_index = build_page_link_index(pages)
 
-    if key in alias_collisions:
-        collisions = sorted(
-            page.path
-            for title in alias_collisions[key]
-            for page in title_pages.get(title, [])
+    # Explicit vault-relative path resolves first.
+    explicit = page_index.resolve_explicit_path(term)
+    if explicit is not None:
+        canonical = _canonical_payload(explicit)
+        canonical["provenance"] = store.provenance_for(explicit.path)
+        return LookupResult(
+            term=term,
+            canonical=canonical,
+            aliases=[{"text": term, "resolves_to": explicit.path}],
+            ambiguous=False,
+            collisions=[],
+            next=[
+                f'octopus-kb retrieve-bundle "{explicit.path}" --vault "{vault}" --json',
+                f'octopus-kb neighbors "{explicit.path}" --vault "{vault}" --json',
+            ],
         )
+
+    key = normalize_page_name(term)
+    matched_alias_pages = page_index.alias_pages.get(key, [])
+    if len(matched_alias_pages) > 1:
+        collisions = sorted(page.path for page in matched_alias_pages)
         return LookupResult(
             term=term,
             canonical=None,
@@ -67,8 +79,7 @@ def lookup_term(term: str, vault: Path) -> LookupResult:
             next=[],
         )
 
-    alias_index = build_alias_index(pages)
-    target_page = _resolve_unique_page(key, alias_index, title_pages)
+    target_page = matched_alias_pages[0] if len(matched_alias_pages) == 1 else None
     alias_rows: list[dict] = []
     if target_page is not None:
         alias_rows.append({"text": term, "resolves_to": target_page.path})
@@ -98,27 +109,6 @@ def lookup_term(term: str, vault: Path) -> LookupResult:
             f'octopus-kb neighbors "{target_page.path}" --vault "{vault}" --json',
         ],
     )
-
-
-def _pages_by_title(pages: list[PageRecord]) -> dict[str, list[PageRecord]]:
-    by_title: dict[str, list[PageRecord]] = {}
-    for page in pages:
-        by_title.setdefault(page.title, []).append(page)
-    return by_title
-
-
-def _resolve_unique_page(
-    key: str,
-    alias_index: dict[str, str],
-    title_pages: dict[str, list[PageRecord]],
-) -> PageRecord | None:
-    title = alias_index.get(key)
-    if title is None:
-        return None
-    candidates = title_pages.get(title, [])
-    if len(candidates) != 1:
-        return None
-    return candidates[0]
 
 
 def _canonical_payload(page: PageRecord) -> dict:

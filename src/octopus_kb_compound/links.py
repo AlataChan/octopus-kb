@@ -1,27 +1,310 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from octopus_kb_compound.models import LinkSuggestion, PageRecord
 
+_WIKILINK_RE = re.compile(r"(!)?\[\[([^\[\]\r\n]+)\]\]")
+
+
+@dataclass(frozen=True, slots=True)
+class WikiLink:
+    target: str
+    heading: str | None = None
+    block: str | None = None
+    alias: str | None = None
+    is_embed: bool = False
+    span: tuple[int, int] = (0, 0)
+
+
+def mask_markdown_code(text: str) -> str:
+    """Replace fenced code blocks (``` / ~~~) and inline code spans with spaces.
+
+    Preserves string length and line breaks so parsed spans index directly into ``text``.
+    """
+    chars = list(text)
+    length = len(chars)
+    fence_char: str | None = None
+    fence_len = 0
+
+    line_start = 0
+    while line_start < length:
+        nl = text.find("\n", line_start)
+        line_end = length if nl == -1 else nl
+        line = text[line_start:line_end]
+        stripped_leading = line.lstrip(" ")
+        leading_spaces = len(line) - len(stripped_leading)
+
+        if fence_char is None:
+            if leading_spaces <= 3 and stripped_leading:
+                ch = stripped_leading[0]
+                if ch in ("`", "~"):
+                    run = 0
+                    while run < len(stripped_leading) and stripped_leading[run] == ch:
+                        run += 1
+                    rest = stripped_leading[run:]
+                    if run >= 3 and (ch == "~" or "`" not in rest):
+                        fence_char = ch
+                        fence_len = run
+                        for idx in range(line_start, line_end):
+                            if chars[idx] != "\r":
+                                chars[idx] = " "
+        else:
+            for idx in range(line_start, line_end):
+                if chars[idx] != "\r":
+                    chars[idx] = " "
+            if leading_spaces <= 3 and stripped_leading.startswith(fence_char * fence_len):
+                run = 0
+                while run < len(stripped_leading) and stripped_leading[run] == fence_char:
+                    run += 1
+                if stripped_leading[run:].strip(" \t\r") == "":
+                    fence_char = None
+                    fence_len = 0
+
+        if nl == -1:
+            break
+        line_start = nl + 1
+
+    masked_pass1 = "".join(chars)
+    pos = 0
+    while pos < length:
+        if masked_pass1[pos] == "`":
+            tick_end = pos
+            while tick_end < length and masked_pass1[tick_end] == "`":
+                tick_end += 1
+            tick_len = tick_end - pos
+            search = tick_end
+            close_end = -1
+            while search < length:
+                idx = masked_pass1.find("`", search)
+                if idx == -1 or "\n\n" in masked_pass1[tick_end:idx]:
+                    break
+                run_end = idx
+                while run_end < length and masked_pass1[run_end] == "`":
+                    run_end += 1
+                if run_end - idx == tick_len:
+                    close_end = run_end
+                    break
+                search = run_end
+            if close_end != -1:
+                for i in range(pos, close_end):
+                    if chars[i] not in ("\n", "\r"):
+                        chars[i] = " "
+                pos = close_end
+                continue
+            pos = tick_end
+            continue
+        pos += 1
+
+    return "".join(chars)
+
+
+def _split_target_fragment(raw_target: str) -> tuple[str, str | None, str | None]:
+    raw = raw_target.strip()
+    if not raw:
+        return "", None, None
+
+    if raw.startswith("#"):
+        target = ""
+        frag = raw[1:]
+    else:
+        lower = raw.casefold()
+        md_hash = lower.find(".md#")
+        if md_hash != -1:
+            target = raw[: md_hash + 3]
+            frag = raw[md_hash + 4 :]
+        elif lower.endswith(".md"):
+            target = raw
+            frag = ""
+        elif "##" in raw:
+            idx = raw.index("##")
+            target = raw[: idx + 1]
+            frag = raw[idx + 2 :]
+        elif "#" in raw:
+            idx = raw.index("#")
+            if idx == len(raw) - 1:
+                # Trailing '#' belongs to the page name (e.g., C#, F#, wiki/C#)
+                target = raw
+                frag = ""
+            else:
+                target = raw[:idx]
+                frag = raw[idx + 1 :]
+        else:
+            target = raw
+            frag = ""
+
+    target = target.strip()
+    frag = frag.strip()
+    if not frag:
+        return target, None, None
+    if frag.startswith("^"):
+        return target, None, frag[1:].strip() or None
+    if "#^" in frag:
+        heading_part, block_part = frag.split("#^", 1)
+        return target, heading_part.strip() or None, block_part.strip() or None
+    return target, frag, None
+
+
+def parse_wikilinks(text: str) -> list[WikiLink]:
+    """Parse wikilinks and embeds from Markdown, stripping fenced and inline code."""
+    masked = mask_markdown_code(text)
+    links: list[WikiLink] = []
+    for match in _WIKILINK_RE.finditer(masked):
+        is_embed = bool(match.group(1))
+        inner = match.group(2)
+        if "|" in inner:
+            raw_target, raw_alias = inner.split("|", 1)
+            alias = raw_alias.strip() or None
+        else:
+            raw_target = inner
+            alias = None
+        target, heading, block = _split_target_fragment(raw_target)
+        links.append(
+            WikiLink(
+                target=target,
+                heading=heading,
+                block=block,
+                alias=alias,
+                is_embed=is_embed,
+                span=(match.start(), match.end()),
+            )
+        )
+    return links
+
+
+def is_asset_embed(link: WikiLink) -> bool:
+    """Return True if ``link`` is an embed whose target has a non-.md file extension."""
+    if not link.is_embed or not link.target:
+        return False
+    suffix = PurePosixPath(link.target.replace("\\", "/")).suffix.casefold()
+    return bool(suffix) and suffix != ".md"
+
 
 def extract_wikilinks(text: str) -> list[str]:
-    return re.findall(r"\[\[([^|\]]+)(?:\|[^\]]+)?\]\]", text)
+    """Return page targets of wikilinks in ``text`` (compatibility wrapper over parse_wikilinks)."""
+    return [
+        link.target
+        for link in parse_wikilinks(text)
+        if link.target and not is_asset_embed(link)
+    ]
 
 
 def normalize_page_name(name: str) -> str:
     normalized = name.strip().casefold()
-    normalized = re.sub(r"[\W_]+", "", normalized, flags=re.UNICODE)
+    normalized = re.sub(r"[^\w+#]+|_", "", normalized, flags=re.UNICODE)
+    if not any(ch.isalnum() for ch in normalized):
+        return ""
     return normalized
 
 
+def _normalize_rel_path(value: str) -> str:
+    cleaned = value.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    return cleaned
+
+
+class PageLinkIndex:
+    """Path-first wikilink and alias resolver backed by vault-relative PageRecord paths."""
+
+    def __init__(self, pages: list[PageRecord]):
+        self.pages = list(pages)
+        self.by_path: dict[str, PageRecord] = {}
+        self._exact_rel: dict[str, PageRecord] = {}
+        self._ci_rel: dict[str, list[PageRecord]] = {}
+        self.alias_pages: dict[str, list[PageRecord]] = collect_alias_pages(pages)
+
+        for page in pages:
+            rel = PurePosixPath(page.path).as_posix()
+            self.by_path[page.path] = page
+            rel_no_ext = PurePosixPath(rel).with_suffix("").as_posix() if rel.casefold().endswith(".md") else rel
+            for candidate in (rel, rel_no_ext):
+                self._exact_rel[candidate] = page
+                bucket = self._ci_rel.setdefault(candidate.casefold(), [])
+                if all(existing.path != page.path for existing in bucket):
+                    bucket.append(page)
+
+    def resolve_explicit_path(self, raw_target: str) -> PageRecord | None:
+        cleaned = _normalize_rel_path(raw_target)
+        if not cleaned:
+            return None
+        exact = self._exact_rel.get(cleaned)
+        if exact is not None:
+            return exact
+        ci_matches = self._ci_rel.get(cleaned.casefold(), [])
+        if len(ci_matches) == 1:
+            return ci_matches[0]
+        return None
+
+    def resolve_target(self, raw_target: str) -> PageRecord | None:
+        cleaned = _normalize_rel_path(raw_target)
+        if not cleaned:
+            return None
+
+        # 1. Explicit vault-relative path resolves first.
+        by_rel = self.resolve_explicit_path(cleaned)
+        if by_rel is not None:
+            return by_rel
+
+        # If target looks like an explicit directory path, only accept an unambiguous
+        # normalized path match (never fall back to an unrelated bare title).
+        key = normalize_page_name(raw_target)
+        if not key:
+            return None
+        if "/" in cleaned:
+            matched = [
+                page
+                for page in self.alias_pages.get(key, [])
+                if "/" in page.path
+            ]
+            return matched[0] if len(matched) == 1 else None
+
+        # 2. Title or alias applies only when unambiguous across vault paths.
+        matched = self.alias_pages.get(key, [])
+        if len(matched) == 1:
+            return matched[0]
+        return None
+
+    def resolve_link(
+        self,
+        link: WikiLink,
+        *,
+        source_page: PageRecord | None = None,
+    ) -> PageRecord | None:
+        if is_asset_embed(link):
+            return None
+        if not link.target:
+            return source_page
+        return self.resolve_target(link.target)
+
+
+def build_page_link_index(pages: list[PageRecord]) -> PageLinkIndex:
+    return PageLinkIndex(pages)
+
+
+def collect_alias_pages(pages: list[PageRecord]) -> dict[str, list[PageRecord]]:
+    """Map normalized alias keys to the distinct PageRecords (by path) that claim them."""
+    alias_pages: dict[str, list[PageRecord]] = {}
+    for page in pages:
+        for alias in _page_aliases(page):
+            key = normalize_page_name(alias)
+            if not key:
+                continue
+            bucket = alias_pages.setdefault(key, [])
+            if all(existing.path != page.path for existing in bucket):
+                bucket.append(page)
+    return alias_pages
+
+
 def build_alias_index(pages: list[PageRecord]) -> dict[str, str]:
-    alias_targets = _collect_alias_targets(pages)
+    alias_pages = collect_alias_pages(pages)
     return {
-        alias: titles[0]
-        for alias, titles in alias_targets.items()
-        if len(titles) == 1
+        alias: matched[0].title
+        for alias, matched in alias_pages.items()
+        if len(matched) == 1
     }
 
 
@@ -33,12 +316,28 @@ def frontmatter_aliases(page: PageRecord) -> list[str]:
 
 
 def find_alias_collisions(pages: list[PageRecord]) -> dict[str, list[str]]:
-    alias_targets = _collect_alias_targets(pages)
+    alias_pages = collect_alias_pages(pages)
     return {
-        alias: titles
-        for alias, titles in alias_targets.items()
-        if len(titles) > 1
+        alias: [page.title for page in matched]
+        for alias, matched in alias_pages.items()
+        if len(matched) > 1
     }
+
+
+def _is_ascii_word(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _mask_wikilink_spans(masked_text: str, links: list[WikiLink]) -> str:
+    if not links:
+        return masked_text
+    chars = list(masked_text)
+    for link in links:
+        start, end = link.span
+        for idx in range(start, min(end, len(chars))):
+            if chars[idx] not in ("\n", "\r"):
+                chars[idx] = " "
+    return "".join(chars)
 
 
 def suggest_links(
@@ -46,36 +345,57 @@ def suggest_links(
     pages: list[PageRecord],
     max_suggestions: int = 10,
     current_title: str | None = None,
+    *,
+    current_path: str | None = None,
 ) -> list[LinkSuggestion]:
-    alias_index = build_alias_index(pages)
-    existing = {normalize_page_name(link) for link in extract_wikilinks(body)}
+    page_index = build_page_link_index(pages)
+    parsed_links = parse_wikilinks(body)
+    existing_paths: set[str] = set()
+    existing_keys: set[str] = set()
+    for link in parsed_links:
+        if not link.target or is_asset_embed(link):
+            continue
+        existing_keys.add(normalize_page_name(link.target))
+        resolved = page_index.resolve_link(link)
+        if resolved is not None:
+            existing_paths.add(resolved.path)
+
     current_key = normalize_page_name(current_title or "")
-    body_casefold = body.casefold()
+    searchable = _mask_wikilink_spans(mask_markdown_code(body), parsed_links).casefold()
     hits: list[tuple[int, LinkSuggestion]] = []
-    seen_targets: set[str] = set()
+    seen_paths: set[str] = set()
 
     for page in pages:
+        if current_path is not None and page.path == current_path:
+            continue
+        if current_path is None and current_key and normalize_page_name(page.title) == current_key:
+            continue
+        if page.path in existing_paths:
+            continue
         for alias in _page_aliases(page):
+            alias_cf = alias.casefold()
+            if not alias_cf:
+                continue
             key = normalize_page_name(alias)
-            if key in existing:
+            if not key or key in existing_keys:
                 continue
-            target = alias_index.get(key)
-            if target is None:
+            resolved = page_index.resolve_target(alias)
+            if resolved is None or resolved.path != page.path:
                 continue
-            pattern = rf"(?<!\w){re.escape(alias.casefold())}(?!\w)"
-            match = re.search(pattern, body_casefold)
+            prefix = r"(?<![A-Za-z0-9_])" if _is_ascii_word(alias_cf[0]) else ""
+            suffix = r"(?![A-Za-z0-9_])" if _is_ascii_word(alias_cf[-1]) else ""
+            pattern = f"{prefix}{re.escape(alias_cf)}{suffix}"
+            match = re.search(pattern, searchable)
             if not match:
                 continue
-            if normalize_page_name(target) == current_key:
+            if page.path in seen_paths:
                 continue
-            if target in seen_targets:
-                continue
-            seen_targets.add(target)
+            seen_paths.add(page.path)
             hits.append(
                 (
                     match.start(),
                     LinkSuggestion(
-                        target_title=target,
+                        target_title=page.title,
                         anchor_text=alias,
                         reason=f"Matched canonical title or alias: {alias}",
                     ),
@@ -100,19 +420,6 @@ def _path_aliases(path: str) -> list[str]:
         aliases.append(str(pure_path.with_suffix("")))
         aliases.append(str(pure_path))
     return aliases
-
-
-def _collect_alias_targets(pages: list[PageRecord]) -> dict[str, list[str]]:
-    alias_targets: dict[str, list[str]] = {}
-    for page in pages:
-        for alias in _page_aliases(page):
-            key = normalize_page_name(alias)
-            if not key:
-                continue
-            titles = alias_targets.setdefault(key, [])
-            if page.title not in titles:
-                titles.append(page.title)
-    return alias_targets
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:

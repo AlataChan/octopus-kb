@@ -22,7 +22,7 @@ from octopus_kb_compound.adapters.obsidian.paths import (
 from octopus_kb_compound.ckr.models import CanonicalPage, CanonicalRef, StorageRef
 from octopus_kb_compound.ckr.operations import AddAliasOp, AppendLogOp, CanonicalOp, CreatePageOp
 from octopus_kb_compound.frontmatter import parse_document
-from octopus_kb_compound.links import build_alias_index, normalize_page_name
+from octopus_kb_compound.links import build_page_link_index, normalize_page_name
 from octopus_kb_compound.models import PageRecord, VaultProfile
 from octopus_kb_compound.profile import load_vault_profile
 from octopus_kb_compound.active import UNLEDGERED, load_view
@@ -95,14 +95,10 @@ class ObsidianStore:
 
     def resolve_alias(self, term: str) -> CanonicalRef | None:
         pages = self.list_page_records()
-        alias_index = build_alias_index(pages)
-        title = alias_index.get(normalize_page_name(term))
-        if title is None:
+        resolved = build_page_link_index(pages).resolve_target(term)
+        if resolved is None:
             return None
-        candidates = [page for page in pages if page.title == title]
-        if len(candidates) != 1:
-            return None
-        return page_record_to_canonical(candidates[0]).ref
+        return page_record_to_canonical(resolved).ref
 
     def read_markdown(self, locator: str) -> str:
         pinned = self.view().text_by_path.get(locator)

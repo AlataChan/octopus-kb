@@ -3,8 +3,7 @@ from __future__ import annotations
 from octopus_kb_compound.canonical import _canonical_pages_by_key
 from octopus_kb_compound.ckr.models import CanonicalPage
 from octopus_kb_compound.links import (
-    build_alias_index,
-    find_alias_collisions,
+    collect_alias_pages,
     frontmatter_aliases,
     normalize_page_name,
 )
@@ -27,17 +26,18 @@ def lint_ckr_pages(pages: list[CanonicalPage]) -> list[LintFinding]:
                 )
             )
 
-    alias_index = build_alias_index(records)
-    title_lookup = {page.title: page for page in records}
+    alias_pages = collect_alias_pages(records)
     canonical_by_key = _canonical_pages_by_key(records)
-    alias_collisions = find_alias_collisions(records)
+    alias_collisions = {
+        alias: matched for alias, matched in alias_pages.items() if len(matched) > 1
+    }
 
-    for alias, titles in alias_collisions.items():
+    for alias, matched in alias_collisions.items():
         findings.append(
             LintFinding(
                 "ALIAS_COLLISION",
-                ",".join(sorted(title_lookup[title].path for title in titles)),
-                f"Alias `{alias}` resolves to multiple pages: {', '.join(sorted(titles))}",
+                ",".join(sorted(page.path for page in matched)),
+                f"Alias `{alias}` resolves to multiple pages: {', '.join(sorted(page.path for page in matched))}",
             )
         )
 
@@ -63,7 +63,7 @@ def lint_ckr_pages(pages: list[CanonicalPage]) -> list[LintFinding]:
             findings.append(LintFinding("MISSING_SUMMARY", page.path, "Wiki page is missing `summary`."))
 
         findings.extend(
-            _lint_frontmatter_aliases(page, alias_index, alias_collisions, canonical_by_key)
+            _lint_frontmatter_aliases(page, alias_pages, alias_collisions, canonical_by_key)
         )
 
     return findings
@@ -71,8 +71,8 @@ def lint_ckr_pages(pages: list[CanonicalPage]) -> list[LintFinding]:
 
 def _lint_frontmatter_aliases(
     page: PageRecord,
-    alias_index: dict[str, str],
-    alias_collisions: dict[str, list[str]],
+    alias_pages: dict[str, list[PageRecord]],
+    alias_collisions: dict[str, list[PageRecord]],
     canonical_by_key: dict[str, list[PageRecord]],
 ) -> list[LintFinding]:
     findings: list[LintFinding] = []
@@ -96,7 +96,8 @@ def _lint_frontmatter_aliases(
         if key in alias_collisions:
             continue
 
-        if alias_index.get(key) != page.title:
+        matched = alias_pages.get(key, [])
+        if len(matched) != 1 or matched[0].path != page.path:
             findings.append(LintFinding("UNRESOLVED_ALIAS", page.path, f"Frontmatter alias does not resolve to this page: {alias}"))
     return findings
 

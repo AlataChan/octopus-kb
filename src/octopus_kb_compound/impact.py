@@ -5,7 +5,12 @@ from pathlib import Path
 from octopus_kb_compound.adapters.obsidian.codec import canonical_to_page_record
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.ckr.models import StorageRef
-from octopus_kb_compound.links import build_alias_index, extract_wikilinks, normalize_page_name
+from octopus_kb_compound.links import (
+    PageLinkIndex,
+    build_page_link_index,
+    is_asset_embed,
+    parse_wikilinks,
+)
 from octopus_kb_compound.models import PageRecord
 
 
@@ -15,23 +20,24 @@ def find_impacted_pages(page: str | Path, vault: str | Path) -> list[str]:
     target_ref = StorageRef(adapter="obsidian", locator=_relative_page_path(page, vault_path))
     target = canonical_to_page_record(store.read_page(target_ref))
     pages = store.list_page_records()
-    by_title = {page.title: page for page in pages}
-    alias_index = build_alias_index(pages)
+    page_index = build_page_link_index(pages)
 
     impacted: list[str] = []
     _append(impacted, target.path)
     _append_entry(impacted, pages, "index")
     _append_entry(impacted, pages, "log")
 
-    for related in _related_targets(target, alias_index, by_title):
+    for related in _related_targets(target, page_index):
         _append(impacted, related.path)
 
-    target_key = normalize_page_name(target.title)
     for candidate in pages:
         if candidate.path == target.path:
             continue
-        for link in extract_wikilinks(candidate.body):
-            if normalize_page_name(alias_index.get(normalize_page_name(link), "")) == target_key:
+        for link in parse_wikilinks(candidate.body):
+            if not link.target or is_asset_embed(link):
+                continue
+            resolved = page_index.resolve_link(link, source_page=candidate)
+            if resolved is not None and resolved.path == target.path:
                 _append(impacted, candidate.path)
 
     return impacted
@@ -39,20 +45,21 @@ def find_impacted_pages(page: str | Path, vault: str | Path) -> list[str]:
 
 def _related_targets(
     page: PageRecord,
-    alias_index: dict[str, str],
-    by_title: dict[str, PageRecord],
+    page_index: PageLinkIndex,
 ) -> list[PageRecord]:
     targets: list[PageRecord] = []
-    for link in extract_wikilinks(page.body):
-        title = alias_index.get(normalize_page_name(link))
-        if title and title in by_title:
-            targets.append(by_title[title])
+    for link in parse_wikilinks(page.body):
+        if not link.target or is_asset_embed(link):
+            continue
+        resolved = page_index.resolve_link(link, source_page=page)
+        if resolved is not None:
+            targets.append(resolved)
     raw_related = page.frontmatter.get("related_entities", [])
     if isinstance(raw_related, list):
         for related in raw_related:
-            title = alias_index.get(normalize_page_name(str(related)))
-            if title and title in by_title:
-                targets.append(by_title[title])
+            resolved = page_index.resolve_target(str(related))
+            if resolved is not None:
+                targets.append(resolved)
     return targets
 
 

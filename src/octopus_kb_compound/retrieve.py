@@ -4,7 +4,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
-from octopus_kb_compound.links import build_alias_index, extract_wikilinks, frontmatter_aliases, normalize_page_name
+from octopus_kb_compound.links import (
+    PageLinkIndex,
+    build_page_link_index,
+    frontmatter_aliases,
+    is_asset_embed,
+    normalize_page_name,
+    parse_wikilinks,
+)
 from octopus_kb_compound.models import PageRecord
 
 
@@ -61,8 +68,7 @@ def build_retrieval_bundle(
     root = Path(vault)
     store = store or ObsidianStore(root)
     pages = store.list_page_records()
-    alias_index = build_alias_index(pages)
-    by_title = {page.title: page for page in pages}
+    page_index = build_page_link_index(pages)
     markdown_by_path = store.markdown_by_path(pages)
 
     warnings: list[dict[str, str]] = []
@@ -80,7 +86,7 @@ def build_retrieval_bundle(
         _matching_terms(pages, terms, match, role="concept")
         if terms is not None else _matching_concepts(pages, query)
     )
-    entity_matches = _related_entities(concepts, alias_index, by_title)
+    entity_matches = _related_entities(concepts, page_index)
     entities = [page for page, _reason in entity_matches]
     raw_sources = (
         _matching_terms(pages, terms, match, role="raw_source")
@@ -213,17 +219,18 @@ def _matching_concepts(pages: list[PageRecord], query: str) -> list[PageRecord]:
 
 def _related_entities(
     concepts: list[PageRecord],
-    alias_index: dict[str, str],
-    by_title: dict[str, PageRecord],
+    page_index: PageLinkIndex,
 ) -> list[tuple[PageRecord, str]]:
     entities: list[tuple[PageRecord, str]] = []
     for concept in concepts:
         for name in _frontmatter_entity_names(concept):
-            page = _entity_page_for_name(name, alias_index, by_title)
+            page = _entity_page_for_name(name, page_index)
             if page is not None:
                 entities.append((page, "related_entities"))
-        for name in extract_wikilinks(concept.body):
-            page = _entity_page_for_name(name, alias_index, by_title)
+        for link in parse_wikilinks(concept.body):
+            if not link.target or is_asset_embed(link):
+                continue
+            page = _entity_page_for_name(link.target, page_index)
             if page is not None:
                 entities.append((page, "backlink"))
     return sorted(_dedupe_entity_matches(entities), key=lambda item: item[0].path)
@@ -239,11 +246,9 @@ def _frontmatter_entity_names(page: PageRecord) -> list[str]:
 
 def _entity_page_for_name(
     name: str,
-    alias_index: dict[str, str],
-    by_title: dict[str, PageRecord],
+    page_index: PageLinkIndex,
 ) -> PageRecord | None:
-    title = alias_index.get(normalize_page_name(name))
-    page = by_title.get(title or "")
+    page = page_index.resolve_target(name)
     if page is not None and page.frontmatter.get("role") == "entity":
         return page
     return None

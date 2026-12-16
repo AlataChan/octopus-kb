@@ -1,0 +1,343 @@
+"""T2 RED-first tests: unified wikilink parser, path-first resolution (R11), embeds, C++/C#/C, and CJK suggest-links."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.cli import main
+from octopus_kb_compound.export import export_graph_artifacts
+from octopus_kb_compound.frontmatter import render_frontmatter
+from octopus_kb_compound.impact import find_impacted_pages
+from octopus_kb_compound.links import (
+    build_alias_index,
+    find_alias_collisions,
+    normalize_page_name,
+    suggest_links,
+)
+from octopus_kb_compound.lint import lint_pages
+from octopus_kb_compound.lookup import lookup_term
+from octopus_kb_compound.models import PageRecord
+from octopus_kb_compound.neighbors import compute_neighbors
+from octopus_kb_compound.page_types import make_concept_meta
+from octopus_kb_compound.retrieve import build_retrieval_bundle
+from octopus_kb_mcp.tools import export_graph
+
+
+def _put(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _page_text(title: str, *, role: str = "concept", aliases: list[str] | None = None, body: str = "") -> str:
+    alias_block = ""
+    if aliases:
+        alias_block = "aliases:\n" + "".join(f'  - "{a}"\n' for a in aliases)
+    page_type = "meta" if role in ("index", "schema") else role
+    return (
+        "---\n"
+        f'title: "{title}"\n'
+        f"type: {page_type}\n"
+        "lang: en\n"
+        f"role: {role}\n"
+        "layer: wiki\n"
+        f"{alias_block}"
+        "tags: []\n"
+        'summary: "Summary."\n'
+        "---\n"
+        f"{body}\n"
+    )
+
+
+def test_parse_wikilinks_variants_spans_and_code_stripping():
+    from octopus_kb_compound.links import WikiLink, parse_wikilinks
+
+    text = (
+        "Plain [[Target]] and aliased [[Target|Alias Text]].\n"
+        "Heading [[Guide#Install]] and heading+alias [[Guide#Install|Setup]].\n"
+        "Block [[Notes#^blk-1]] and same-page [[#Overview]] and [[#^top]].\n"
+        "Embed asset ![[diagram.png]] and sized ![[assets/arch.png|400]].\n"
+        "Embed page ![[OtherPage#Sec]].\n"
+        "Langs [[C]], [[C++]], [[C#]], [[C#|C Sharp]], [[C##Generics]], [[wiki/C#.md#Intro]].\n"
+        "Inline code `[[InInline]]` and double ``[[InDoubleInline]]``.\n"
+        "```python\n"
+        "x = [[InBacktickFence]]\n"
+        "![[in_fence.png]]\n"
+        "```\n"
+        "~~~markdown\n"
+        "[[InTildeFence]]\n"
+        "~~~\n"
+        "After fences [[Final]].\n"
+    )
+
+    links = parse_wikilinks(text)
+    assert all(isinstance(link, WikiLink) for link in links)
+
+    # Spans must slice the exact original text
+    for link in links:
+        start, end = link.span
+        sliced = text[start:end]
+        assert sliced.startswith("![[") if link.is_embed else sliced.startswith("[[")
+        assert sliced.endswith("]]")
+
+    summary = [
+        (link.target, link.heading, link.block, link.alias, link.is_embed)
+        for link in links
+    ]
+    assert summary == [
+        ("Target", None, None, None, False),
+        ("Target", None, None, "Alias Text", False),
+        ("Guide", "Install", None, None, False),
+        ("Guide", "Install", None, "Setup", False),
+        ("Notes", None, "blk-1", None, False),
+        ("", "Overview", None, None, False),
+        ("", None, "top", None, False),
+        ("diagram.png", None, None, None, True),
+        ("assets/arch.png", None, None, "400", True),
+        ("OtherPage", "Sec", None, None, True),
+        ("C", None, None, None, False),
+        ("C++", None, None, None, False),
+        ("C#", None, None, None, False),
+        ("C#", None, None, "C Sharp", False),
+        ("C#", "Generics", None, None, False),
+        ("wiki/C#.md", "Intro", None, None, False),
+        ("Final", None, None, None, False),
+    ]
+
+
+def test_code_stripped_across_all_consumers_and_headings_resolve(tmp_path: Path):
+    vault = tmp_path / "vault"
+    _put(
+        vault / "wiki" / "INDEX.md",
+        _page_text("INDEX", role="index", body="See [[RAG#Eval]] and [[Vector Store#^b1]] and [[#Local]]."),
+    )
+    _put(
+        vault / "wiki" / "concepts" / "RAG.md",
+        _page_text(
+            "RAG",
+            role="concept",
+            body=(
+                "Links to [[Vector Store#Index]] and `[[FakeInline]]`.\n"
+                "```\n[[FakeBacktick]]\n```\n"
+                "~~~\n[[FakeTilde]]\n~~~\n"
+            ),
+        ),
+    )
+    _put(
+        vault / "wiki" / "entities" / "Vector Store.md",
+        _page_text("Vector Store", role="entity", body="Body."),
+    )
+    _put(
+        vault / "wiki" / "entities" / "FakeInline.md",
+        _page_text("FakeInline", role="entity", body="Should not be linked from code."),
+    )
+    _put(
+        vault / "wiki" / "entities" / "FakeBacktick.md",
+        _page_text("FakeBacktick", role="entity", body="Should not be linked from code."),
+    )
+    _put(
+        vault / "wiki" / "entities" / "FakeTilde.md",
+        _page_text("FakeTilde", role="entity", body="Should not be linked from code."),
+    )
+
+    pages = ObsidianStore(vault).list_page_records()
+    # No BROKEN_LINK, and RAG is NOT orphan because [[RAG#Eval]] points to it
+    assert lint_pages(pages, vault_root=vault) == []
+
+    # Neighbors: only Vector Store outbound from RAG; code links excluded
+    rag_neighbors = compute_neighbors("wiki/concepts/RAG.md", vault)
+    assert rag_neighbors.outbound == [{"path": "wiki/entities/Vector Store.md", "via": "wikilink"}]
+    assert rag_neighbors.inbound == [{"path": "wiki/INDEX.md", "via": "wikilink", "count": 1}]
+
+    # Impact: Fake* pages not impacted by RAG
+    impacted = find_impacted_pages("wiki/concepts/RAG.md", vault)
+    assert "wiki/entities/Vector Store.md" in impacted
+    assert "wiki/INDEX.md" in impacted
+    assert "wiki/entities/FakeInline.md" not in impacted
+    assert "wiki/entities/FakeBacktick.md" not in impacted
+    assert "wiki/entities/FakeTilde.md" not in impacted
+
+    # Retrieve: only Vector Store in entities
+    bundle = build_retrieval_bundle(vault, "RAG")
+    assert bundle.entities == ["wiki/entities/Vector Store.md"]
+
+    # Export: edges ignore code links and resolve #heading
+    graph = export_graph(vault)
+    rag_edges = [e["target"] for e in graph["edges"] if e["source"] == "page:wiki/concepts/RAG.md"]
+    assert rag_edges == ["page:wiki/entities/Vector Store.md"]
+
+
+def test_asset_embeds_checked_by_relative_path_and_unique_basename(tmp_path: Path, capsys):
+    vault = tmp_path / "embed-vault"
+    (vault / "raw" / "assets").mkdir(parents=True)
+    (vault / "raw" / "assets" / "unique.png").write_bytes(b"png")
+    (vault / "assets").mkdir(parents=True)
+    (vault / "assets" / "rel.svg").write_bytes(b"svg")
+    (vault / "dir1").mkdir(parents=True)
+    (vault / "dir2").mkdir(parents=True)
+    (vault / "dir1" / "dup.png").write_bytes(b"1")
+    (vault / "dir2" / "dup.png").write_bytes(b"2")
+
+    _put(
+        vault / "wiki" / "INDEX.md",
+        _page_text(
+            "INDEX",
+            role="index",
+            body=(
+                "[[Guide]]\n"
+                "![[assets/rel.svg]]\n"
+                "![[unique.png]]\n"
+                "![[dir1/dup.png]]\n"
+            ),
+        ),
+    )
+    _put(
+        vault / "wiki" / "concepts" / "Guide.md",
+        _page_text("Guide", role="concept", body="![[INDEX]]\n"),
+    )
+
+    rc = main(["lint", str(vault), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["findings"] == []
+
+    # Missing embed and ambiguous basename embed must report BROKEN_LINK saying missing embed
+    _put(
+        vault / "wiki" / "concepts" / "Guide.md",
+        _page_text(
+            "Guide",
+            role="concept",
+            body="![[missing.png]]\n![[dup.png]]\n",
+        ),
+    )
+    rc = main(["lint", str(vault), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    broken = [f for f in out["findings"] if f["code"] == "BROKEN_LINK"]
+    assert len(broken) == 2
+    assert all("missing embed" in f["message"].lower() for f in broken)
+    assert any("missing.png" in f["message"] for f in broken)
+    assert any("dup.png" in f["message"] for f in broken)
+
+
+def test_r11_probes_path_first_resolution_and_duplicate_title_collisions(tmp_path: Path):
+    vault = tmp_path / "r11-vault"
+    a, b, c = "wiki/a/overview.md", "wiki/b/overview.md", "wiki/root.md"
+    for rel in (a, b):
+        _put(vault / rel, _page_text("Overview", role="entity", body="text"))
+    _put(vault / c, render_frontmatter(make_concept_meta("Root", summary="root")) + "\n[[wiki/a/overview]]\n")
+
+    pages = ObsidianStore(vault).list_page_records()
+
+    # R11.1: duplicate title detected in collisions, omitted from unambiguous alias index
+    collisions = find_alias_collisions(pages)
+    assert "overview" in collisions
+    assert "overview" not in build_alias_index(pages)
+
+    # Lookup: ambiguous for bare "Overview", unambiguous for explicit path
+    amb = lookup_term("Overview", vault)
+    assert amb.ambiguous is True
+    assert amb.collisions == [a, b]
+    exact = lookup_term("wiki/a/overview", vault)
+    assert exact.ambiguous is False
+    assert exact.canonical is not None and exact.canonical["path"] == a
+
+    # R11.2: neighbors and impact resolve [[wiki/a/overview]] to a, NOT b
+    assert compute_neighbors(c, vault).outbound == [{"path": a, "via": "wikilink"}]
+    assert compute_neighbors(a, vault).inbound == [{"path": c, "via": "wikilink", "count": 1}]
+    assert compute_neighbors(b, vault).inbound == []
+    assert a in find_impacted_pages(c, vault)
+    assert b not in find_impacted_pages(c, vault)
+    assert c in find_impacted_pages(a, vault)
+    assert c not in find_impacted_pages(b, vault)
+
+    # R11.3: retrieve and export resolve [[wiki/a/overview]] to a, NOT b
+    assert build_retrieval_bundle(vault, "Root").entities == [a]
+    graph = export_graph(vault)
+    assert {"source": f"page:{c}", "target": f"page:{a}", "relation_type": "wikilink"} in graph["edges"]
+    assert {"source": f"page:{c}", "target": f"page:{b}", "relation_type": "wikilink"} not in graph["edges"]
+    export_dir = tmp_path / "export"
+    export_graph_artifacts(vault, export_dir)
+    exported_edges = json.loads((export_dir / "edges.json").read_text(encoding="utf-8"))
+    assert {"source": f"page:{c}", "target": f"page:{a}", "relation_type": "wikilink"} in exported_edges
+    assert {"source": f"page:{c}", "target": f"page:{b}", "relation_type": "wikilink"} not in exported_edges
+
+    # Store.resolve_alias resolves explicit path cleanly and returns None for ambiguous bare title
+    store = ObsidianStore(vault)
+    assert store.resolve_alias("Overview") is None
+    assert store.resolve_alias("wiki/a/overview") is not None
+
+    # R11.4: adding a 3rd page with alias Overview reports all 3 paths in ALIAS_COLLISION
+    _put(
+        vault / "wiki" / "third.md",
+        render_frontmatter(make_concept_meta("Third", summary="other", aliases=["Overview"])) + "\n",
+    )
+    alias_findings = [
+        f for f in lint_pages(ObsidianStore(vault).list_page_records(), vault_root=vault)
+        if f.code == "ALIAS_COLLISION" and "`overview`" in f.message
+    ]
+    assert len(alias_findings) == 1
+    assert alias_findings[0].path == "wiki/a/overview.md,wiki/b/overview.md,wiki/third.md"
+
+
+def test_cpp_csharp_and_c_are_distinct_with_no_collision(tmp_path: Path):
+    assert len({normalize_page_name("C"), normalize_page_name("C++"), normalize_page_name("C#")}) == 3
+    assert normalize_page_name("+++") == ""
+    assert normalize_page_name("###") == ""
+
+    vault = tmp_path / "langs"
+    _put(vault / "wiki" / "INDEX.md", _page_text("INDEX", role="index", body="[[C]], [[C++]], [[C#]]"))
+    _put(vault / "wiki" / "concepts" / "C.md", _page_text("C", role="concept", body="Systems language."))
+    _put(vault / "wiki" / "concepts" / "C++.md", _page_text("C++", role="concept", body="Extends [[C]]."))
+    _put(vault / "wiki" / "concepts" / "C#.md", _page_text("C#", role="concept", body="Managed language."))
+
+    pages = ObsidianStore(vault).list_page_records()
+    assert lint_pages(pages, vault_root=vault) == []
+
+    assert lookup_term("C", vault).canonical["path"] == "wiki/concepts/C.md"
+    assert lookup_term("C++", vault).canonical["path"] == "wiki/concepts/C++.md"
+    assert lookup_term("C#", vault).canonical["path"] == "wiki/concepts/C#.md"
+
+    idx_out = [row["path"] for row in compute_neighbors("wiki/INDEX.md", vault).outbound]
+    assert idx_out == ["wiki/concepts/C#.md", "wiki/concepts/C++.md", "wiki/concepts/C.md"]
+
+
+def test_cjk_suggest_links_and_ascii_word_boundaries():
+    pages = [
+        PageRecord(
+            path="wiki/concepts/LLM.md",
+            title="大语言模型",
+            body="",
+            frontmatter={"aliases": ["大模型"]},
+        ),
+        PageRecord(
+            path="wiki/concepts/RAG.md",
+            title="检索增强生成",
+            body="",
+            frontmatter={"aliases": ["RAG"]},
+        ),
+        PageRecord(
+            path="wiki/concepts/Agent.md",
+            title="Agent设计模式",
+            body="",
+            frontmatter={},
+        ),
+    ]
+
+    # Finds Chinese alias inside running Chinese text AND ASCII alias inside Chinese text
+    body = "我们在项目中使用了大模型和RAG技术，并结合Agent设计模式落地。`大模型`"
+    suggestions = suggest_links(body, pages)
+    assert [s.target_title for s in suggestions] == ["大语言模型", "检索增强生成", "Agent设计模式"]
+    assert [s.anchor_text for s in suggestions] == ["大模型", "RAG", "Agent设计模式"]
+
+    # ASCII word boundary still blocks substring inside English word
+    assert suggest_links("This page discusses storage and myAgent设计模式.", pages) == []
+
+    # Code blocks (``` and ~~~) and inline code are excluded from suggestions
+    code_only = "```text\n大模型 RAG\n```\n~~~\n大模型\n~~~\n`RAG`\n"
+    assert suggest_links(code_only, pages) == []
+
+    # Already-linked page (even via #heading) is not re-suggested
+    already = "参考[[大模型#训练]]，本文继续讨论大模型。"
+    assert suggest_links(already, pages) == []

@@ -217,7 +217,7 @@ def _main(argv: list[str] | None = None) -> int:
         profile = load_vault_profile(args.vault)
         store = ObsidianStore(args.vault, profile)
         pages = store.list_page_records()
-        findings = lint_pages(pages)
+        findings = lint_pages(pages, vault_root=args.vault)
         if args.json:
             rows = []
             for finding in findings:
@@ -240,7 +240,12 @@ def _main(argv: list[str] | None = None) -> int:
         profile = load_vault_profile(args.vault)
         pages = ObsidianStore(args.vault, profile).list_page_records()
         target_page = load_page(args.vault / page_rel, root=args.vault)
-        suggestions = suggest_links(target_page.body, pages, current_title=target_page.title)
+        suggestions = suggest_links(
+            target_page.body,
+            pages,
+            current_title=target_page.title,
+            current_path=target_page.path,
+        )
         for suggestion in suggestions:
             print(f"{suggestion.target_title}\t{suggestion.anchor_text}\t{suggestion.reason}")
         return 0

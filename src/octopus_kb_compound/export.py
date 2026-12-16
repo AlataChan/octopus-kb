@@ -7,7 +7,14 @@ import tempfile
 from pathlib import Path
 
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
-from octopus_kb_compound.links import build_alias_index, extract_wikilinks, frontmatter_aliases, normalize_page_name
+from octopus_kb_compound.links import (
+    build_alias_index,
+    build_page_link_index,
+    frontmatter_aliases,
+    is_asset_embed,
+    normalize_page_name,
+    parse_wikilinks,
+)
 from octopus_kb_compound.models import PageRecord
 
 
@@ -99,13 +106,15 @@ def _nodes(pages: list[PageRecord]) -> list[dict]:
 
 
 def _edges(pages: list[PageRecord], alias_index: dict[str, str], node_ids: set[str]) -> list[dict]:
-    by_title = {page.title: page for page in pages}
+    del alias_index
+    page_index = build_page_link_index(pages)
     edges: list[dict] = []
     for page in pages:
         source = _page_id(page)
-        for link in extract_wikilinks(page.body):
-            target_title = alias_index.get(normalize_page_name(link))
-            target = by_title.get(target_title or "")
+        for link in parse_wikilinks(page.body):
+            if not link.target or is_asset_embed(link):
+                continue
+            target = page_index.resolve_link(link, source_page=page)
             if target is None:
                 continue
             edges.append({"source": source, "target": _page_id(target), "relation_type": "wikilink"})
@@ -115,8 +124,7 @@ def _edges(pages: list[PageRecord], alias_index: dict[str, str], node_ids: set[s
             for entity in related:
                 if not isinstance(entity, str):
                     continue
-                target_title = alias_index.get(normalize_page_name(entity))
-                target = by_title.get(target_title or "")
+                target = page_index.resolve_target(entity)
                 if target is None or target.path == page.path:
                     continue
                 edges.append({"source": source, "target": _page_id(target), "relation_type": "wikilink"})
