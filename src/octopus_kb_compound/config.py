@@ -6,7 +6,12 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from octopus_kb_compound.controls import INVALID_SERVED_MODEL, endpoint_credential_error, safe_diag
+from octopus_kb_compound.controls import (
+    INVALID_SERVED_MODEL,
+    endpoint_credential_error,
+    format_validation_error,
+    safe_diag,
+)
 
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
@@ -99,7 +104,7 @@ def load_config(vault_root: str | Path) -> Config:
         try:
             cfg = _ProfileConfig.model_validate(value)
         except ValidationError as exc:
-            raise ConfigError(f"Invalid LLM profile '{name}': {safe_diag(exc, limit=200)}") from None
+            raise ConfigError(f"Invalid LLM profile '{name}': {format_validation_error(exc)}") from None
         cred_err = endpoint_credential_error(cfg.base_url)
         if cred_err is not None:
             raise ConfigError(f"LLM profile '{name}' base_url {cred_err}")

@@ -33,7 +33,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, unquote_plus, urlparse
 
 from octopus_kb_compound.jsoncanon import canonical_json, sha256_canonical
 
@@ -87,24 +87,35 @@ _VAL_PAT = r"(?P<quote>[\"']?)(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])(?P=q
 _AUTH_SCHEME_RE = re.compile(rf"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic|Token)(?:[ \t]+|\\[nrt]){_VAL_PAT}", re.IGNORECASE)
 _API_KEY_HEADER_RE = re.compile(rf"(?<![A-Za-z0-9_-])(?:X-)?(?:API-Key|Auth-Token|Access-Token)[ \t]*:[ \t]*{_VAL_PAT}", re.IGNORECASE)
 _CRED_CHAR_RE = re.compile(r"[0-9._~+/=-]")
-_SENSITIVE_QUERY_KEY_RE = re.compile(r"(?i)key|token|secret|sig|auth|pass|cred")
+_SENSITIVE_QUERY_TOKENS = frozenset({"key", "token", "secret", "sig", "auth", "pass", "cred"})
+_QUERY_TOKEN_SPLIT_RE = re.compile(r"[_.\-]+")
 _QUERY_PAIR_RE = re.compile(r"(?:^|[?&;])([^=&#;\s]+)=([^&#;\s]+)")
 _URL_RE = re.compile(r"https?://(?:\?<redacted>|[^\s\"'<>])+", re.IGNORECASE)
 _SERVED_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
 INVALID_SERVED_MODEL = "<invalid served model name>"
+_MIN_KNOWN_SECRET_LEN = 8
 _ACTIVE_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_ACTIVE_SECRETS", default=())
 
 
+def _is_sensitive_query_key(name: str) -> bool:
+    return any(tok in _SENSITIVE_QUERY_TOKENS for tok in _QUERY_TOKEN_SPLIT_RE.split(name.lower()) if tok)
+
+
 def _normalize_secrets(values: Iterable[str | None]) -> tuple[str, ...]:
+    """Normalize active secrets for exact scrubbing; values shorter than 8 chars are ignored."""
     collected: set[str] = set()
     for raw in values:
-        if not isinstance(raw, str) or len(raw.strip()) < 3:
+        if not isinstance(raw, str):
             continue
         text = raw.strip()
+        if len(text) < _MIN_KNOWN_SECRET_LEN:
+            continue
         collected.add(text)
         parts = text.split(None, 1)
-        if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token"} and len(parts[1].strip()) >= 3:
-            collected.add(parts[1].strip())
+        if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token"}:
+            candidate = parts[1].strip()
+            if len(candidate) >= _MIN_KNOWN_SECRET_LEN:
+                collected.add(candidate)
     return tuple(sorted(collected, key=len, reverse=True))
 
 
@@ -168,8 +179,13 @@ def endpoint_credential_error(endpoint: str) -> str | None:
         return "must not contain URL userinfo credentials"
     if parsed.query:
         keys = {k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)}
-        keys.update(seg.split("=", 1)[0] for seg in re.split(r"[&;]", parsed.query) if seg)
-        if any(_SENSITIVE_QUERY_KEY_RE.search(k) for k in keys if k):
+        for seg in re.split(r"[&;]", parsed.query):
+            if not seg:
+                continue
+            raw_key = seg.split("=", 1)[0]
+            keys.add(raw_key)
+            keys.add(unquote_plus(raw_key))
+        if any(_is_sensitive_query_key(k) for k in keys if k):
             return "must not contain credential query parameters"
     return None
 
@@ -193,16 +209,53 @@ def sanitize_endpoint(endpoint: str) -> str:
     return f"{parsed.scheme}://{netloc}{safe_path}{'?<redacted>' if parsed.query else ''}"
 
 
+def sanitize_urls_in_text(text: str) -> str:
+    """Replace embedded HTTP(S) URLs with their ``sanitize_endpoint`` forms."""
+    if not text:
+        return ""
+    return _URL_RE.sub(
+        lambda m: sanitize_endpoint(m.group(0).rstrip("),.;")) + m.group(0)[len(m.group(0).rstrip("),.;")):],
+        text,
+    )
+
+
+def format_validation_error(exc: object) -> str:
+    """Format a Pydantic-like validation error as field paths and error types only (no input values)."""
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return safe_diag(exc, limit=200)
+    try:
+        items = errors_fn(include_input=False, include_url=False)
+    except TypeError:
+        items = errors_fn()
+    parts: list[str] = []
+    for err in items:
+        if not isinstance(err, dict):
+            continue
+        loc = err.get("loc") or ()
+        path = ".".join(safe_diag(seg, limit=64) for seg in loc) if loc else "<root>"
+        err_type = safe_diag(err.get("type") or "validation_error", limit=64)
+        parts.append(f"{path}: {err_type}")
+    return "; ".join(parts)[:200] if parts else "validation_error"
+
+
 def safe_diag(value: object, limit: int | None = 200, *, secrets: Iterable[str | None] = ()) -> str:
     """Single diagnostic boundary: sanitize URLs, scrub secrets, redact PII, and bound length."""
-    raw = "" if value is None else str(value)
+    if value is None:
+        return ""
+    if callable(getattr(value, "errors", None)) and isinstance(value, Exception):
+        formatted = format_validation_error(value)
+        return formatted[:limit] if limit is not None else formatted
+    raw = str(value)
     if not raw:
         return ""
-    cleaned = _URL_RE.sub(
-        lambda m: sanitize_endpoint(m.group(0).rstrip("),.;")) + m.group(0)[len(m.group(0).rstrip("),.;")):],
-        raw,
-    )
-    cleaned, _ = scan_text(scrub(cleaned, secrets=secrets), "enforce")
+    cleaned = sanitize_urls_in_text(raw)
+    extra = tuple(secrets)
+    if extra:
+        with secret_scope(extra):
+            cleaned, _ = scan_text(cleaned, "enforce")
+    else:
+        cleaned, _ = scan_text(cleaned, "enforce")
     return " ".join(cleaned.split())[:limit] if limit is not None else cleaned
 
 
@@ -705,7 +758,7 @@ def _secret_spans(value: str, *, extra_secrets: Iterable[str | None] = (), inclu
             spans.extend(
                 (base + q_idx + 1 + qm.start(2), base + q_idx + 1 + qm.end(2), "[REDACTED_SECRET]", 0)
                 for qm in _QUERY_PAIR_RE.finditer(q_str)
-                if _SENSITIVE_QUERY_KEY_RE.search(qm.group(1))
+                if _is_sensitive_query_key(qm.group(1))
             )
     return spans
 

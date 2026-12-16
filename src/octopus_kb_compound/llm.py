@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -14,9 +16,12 @@ from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
     contains_active_secret,
     endpoint_credential_error,
+    format_validation_error,
     is_valid_served_model,
     safe_diag,
     sanitize_endpoint,
+    sanitize_urls_in_text,
+    scrub,
     secret_scope,
 )
 
@@ -104,10 +109,106 @@ class LLMCredentialLeakError(LLMError):
 class _NonJsonBody:
     """Marker returned by transport when an HTTP response body is not a JSON object."""
 
-    def __init__(self, text: str, content_type: str = "", raw_bytes: bytes | None = None) -> None:
+    def __init__(
+        self,
+        text: str,
+        content_type: str = "",
+        raw_bytes: bytes | None = None,
+        *,
+        body_length: int | None = None,
+        body_sha256: str | None = None,
+    ) -> None:
         self.text = text
         self.content_type = content_type
         self.raw_bytes = raw_bytes
+        self.body_length = body_length
+        self.body_sha256 = body_sha256
+
+
+class _JsonBody:
+    """Parsed JSON object paired with wire metadata captured before parsing."""
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        content_type: str = "",
+        body_length: int,
+        body_sha256: str,
+    ) -> None:
+        self.payload = payload
+        self.content_type = content_type
+        self.body_length = body_length
+        self.body_sha256 = body_sha256
+
+
+_HTTP_LOG_NAMES = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
+
+
+def _sanitize_log_text(text: str, *, preserve_format: bool) -> str:
+    if not text:
+        return ""
+    if not preserve_format:
+        return safe_diag(text, limit=None)
+    return scrub(sanitize_urls_in_text(text))
+
+
+def _sanitize_log_arg(arg: Any) -> Any:
+    if arg is None or isinstance(arg, (bool, int, float)):
+        return arg
+    if isinstance(arg, httpx.URL):
+        return scrub(sanitize_endpoint(str(arg)))
+    if isinstance(arg, (bytes, bytearray)):
+        return safe_diag(arg.decode("utf-8", errors="replace"), limit=200)
+    if isinstance(arg, str):
+        stripped = arg.strip()
+        if stripped.lower().startswith(("http://", "https://")) and not any(ch.isspace() for ch in stripped):
+            return scrub(sanitize_endpoint(stripped))
+        return safe_diag(arg, limit=200)
+    return safe_diag(arg, limit=200)
+
+
+class _HTTPLogFilter(logging.Filter):
+    """Rewrite httpx/httpcore log messages and args through the diagnostic boundary."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = _sanitize_log_text(record.msg, preserve_format=bool(record.args))
+        elif record.msg is not None:
+            record.msg = safe_diag(record.msg, limit=200)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_sanitize_log_arg(arg) for arg in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {k: _sanitize_log_arg(v) for k, v in record.args.items()}
+        elif record.args is not None:
+            record.args = _sanitize_log_arg(record.args)
+        return True
+
+
+_HTTP_LOG_FILTER = _HTTPLogFilter()
+
+
+def _install_http_log_filter() -> None:
+    """Idempotently attach the diagnostic filter to httpx/httpcore loggers without changing log levels."""
+    for name in _HTTP_LOG_NAMES:
+        logger = logging.getLogger(name)
+        if _HTTP_LOG_FILTER not in logger.filters:
+            logger.addFilter(_HTTP_LOG_FILTER)
+
+
+def _completion_url(base_url: str) -> str:
+    """Append ``/chat/completions`` to the parsed URL path, preserving any query string."""
+    parts = urlsplit(base_url.strip())
+    path = f"{parts.path.rstrip('/')}/chat/completions"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def _extract_content_type(raw: str) -> str:
@@ -123,18 +224,34 @@ def _default_transport() -> Transport:
         if method.upper() != "POST":
             raise ValueError(f"Unsupported method: {method}")
         response = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+        raw_bytes = response.content
+        body_length = len(raw_bytes)
+        body_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         content_type = _extract_content_type(response.headers.get("content-type", ""))
         try:
             payload = response.json()
         except ValueError:
             return response.status_code, _NonJsonBody(
-                response.text, content_type=content_type, raw_bytes=response.content
+                response.text,
+                content_type=content_type,
+                raw_bytes=raw_bytes,
+                body_length=body_length,
+                body_sha256=body_sha256,
             )
         if not isinstance(payload, dict):
             return response.status_code, _NonJsonBody(
-                response.text, content_type=content_type, raw_bytes=response.content
+                response.text,
+                content_type=content_type,
+                raw_bytes=raw_bytes,
+                body_length=body_length,
+                body_sha256=body_sha256,
             )
-        return response.status_code, payload
+        return response.status_code, _JsonBody(
+            payload,
+            content_type=content_type,
+            body_length=body_length,
+            body_sha256=body_sha256,
+        )
 
     return _call
 
@@ -168,7 +285,9 @@ class ChatClient:
             raise ValueError(f"LLM base_url {cred_err}")
         if isinstance(default_model, str) and default_model.strip() == INVALID_SERVED_MODEL:
             raise ValueError("LLM default_model must not be the invalid served model placeholder")
-        self.base_url = base_url.rstrip("/")
+        _install_http_log_filter()
+        stripped_url = base_url.strip()
+        self.base_url = stripped_url.rstrip("/") if "?" not in stripped_url else stripped_url
         self.api_key = api_key
         self.default_model = default_model
         self.timeout = timeout
@@ -195,7 +314,7 @@ class ChatClient:
         with secret_scope(_request_secrets(headers, self.api_key)):
             response = self._send_with_retries(
                 "POST",
-                f"{self.base_url}/chat/completions",
+                _completion_url(self.base_url),
                 headers,
                 body,
                 self.max_retries if retries is None else retries,
@@ -251,21 +370,41 @@ class ChatClient:
                 detail = safe_diag(exc, limit=200)
                 raise LLMError(f"LLM returned non-JSON response: {detail}") from None
 
+            raw_meta: dict[str, Any] | None = None
+            if isinstance(response_json, _JsonBody):
+                raw_meta = {
+                    "status_code": status,
+                    "content_type": response_json.content_type or "application/json",
+                    "body_length": response_json.body_length,
+                    "body_sha256": response_json.body_sha256,
+                }
+                response_json = response_json.payload
+
             if isinstance(response_json, _NonJsonBody) or not isinstance(response_json, dict):
                 raw_text = response_json.text if isinstance(response_json, _NonJsonBody) else str(response_json)
-                raw_bytes = (
-                    response_json.raw_bytes
-                    if isinstance(response_json, _NonJsonBody) and response_json.raw_bytes is not None
-                    else raw_text.encode("utf-8")
-                )
+                if (
+                    isinstance(response_json, _NonJsonBody)
+                    and response_json.body_length is not None
+                    and response_json.body_sha256 is not None
+                ):
+                    body_length = response_json.body_length
+                    body_sha256 = response_json.body_sha256
+                else:
+                    raw_bytes = (
+                        response_json.raw_bytes
+                        if isinstance(response_json, _NonJsonBody) and response_json.raw_bytes is not None
+                        else raw_text.encode("utf-8")
+                    )
+                    body_length = len(raw_bytes)
+                    body_sha256 = hashlib.sha256(raw_bytes).hexdigest()
                 content_type = _extract_content_type(
                     response_json.content_type if isinstance(response_json, _NonJsonBody) else ""
                 )
                 meta = {
                     "status_code": status,
                     "content_type": content_type or "application/octet-stream",
-                    "body_length": len(raw_bytes),
-                    "body_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "body_length": body_length,
+                    "body_sha256": body_sha256,
                 }
                 snippet = safe_diag(raw_text, limit=200)
                 ct_part = f" ({content_type})" if content_type else ""
@@ -280,13 +419,16 @@ class ChatClient:
                 raise LLMError(msg, **meta)
 
             if status >= 400:
-                raw_bytes = json.dumps(response_json, sort_keys=True, ensure_ascii=False).encode("utf-8")
-                meta = {
-                    "status_code": status,
-                    "content_type": "application/json",
-                    "body_length": len(raw_bytes),
-                    "body_sha256": hashlib.sha256(raw_bytes).hexdigest(),
-                }
+                if raw_meta is not None:
+                    meta = raw_meta
+                else:
+                    raw_bytes = json.dumps(response_json, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    meta = {
+                        "status_code": status,
+                        "content_type": "application/json",
+                        "body_length": len(raw_bytes),
+                        "body_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    }
                 msg = _error_message(response_json, status)
                 if status in (401, 403):
                     raise LLMAuthError(msg, **meta)
@@ -338,7 +480,7 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
             finish_reason=choice.get("finish_reason"),
         )
     except ValidationError as exc:
-        raise LLMError(f"LLM returned malformed response metadata: {safe_diag(exc, limit=200)}") from None
+        raise LLMError(f"LLM returned malformed response metadata: {format_validation_error(exc)}") from None
 
 
 def _error_message(response_json: dict, status: int) -> str:
