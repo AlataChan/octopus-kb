@@ -224,11 +224,57 @@ def _legacy_txn_evidence_missing_error(root: Path, proposal_id: str) -> Validate
     )
 
 
+def _legacy_txn_superseded_error(root: Path, proposal_id: str, attempt: int) -> ValidateInputError:
+    q_hint = _quarantine_hint(root, proposal_id)
+    return ValidateInputError(
+        f"legacy_txn_superseded:{proposal_id}@a{attempt} "
+        f"(apply-log.jsonl already records {proposal_id} attempt {attempt} as applied in {root}; "
+        f"let replicas finish syncing, then recover again{q_hint}; see {_RECOVERY_GUIDE})"
+    )
+
+
+def _check_legacy_txn_not_superseded(root: Path, proposal_id: str, attempt_num: int) -> None:
+    """Refuse pending legacy bare-folder recovery when ``apply-log.jsonl`` already records an applied attempt >= ``attempt_num``."""
+    superseding: int | None = None
+    for item in read_apply_log(root):
+        if item.get("proposal_id") != proposal_id or item.get("outcome") != "applied":
+            continue
+        raw_att = item.get("attempt")
+        if raw_att is None:
+            logged_att = 1
+        elif isinstance(raw_att, int) and not isinstance(raw_att, bool):
+            logged_att = raw_att
+        else:
+            continue
+        if logged_att >= attempt_num and (superseding is None or logged_att > superseding):
+            superseding = logged_att
+    if superseding is not None:
+        raise _legacy_txn_superseded_error(root, proposal_id, superseding)
+
+
+def _fsync_legacy_quarantine_parents(root: Path) -> None:
+    """Fsync ``.octopus-kb/legacy-quarantine/`` and ``.octopus-kb/txn/`` when present."""
+    for name in ("legacy-quarantine", "txn"):
+        parent = require_control_dir(root, name, create=False)
+        try:
+            st = os.lstat(parent)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            suffix = f"; see {_RECOVERY_GUIDE}" if name == "legacy-quarantine" else ""
+            raise ValidateInputError(
+                f"control_tree_unsafe:.octopus-kb/{name} "
+                f"(control_dir_symlink:.octopus-kb/{name}{suffix})"
+            )
+        fsync_dir(parent)
+
+
 def _quarantine_legacy_txn_dir(root: Path, txn_dir: Path, proposal_id: str) -> Path | None:
     """Atomically rename legacy bare ``txn/<id>/`` into ``.octopus-kb/legacy-quarantine/<id>.<n>/``."""
     try:
         st = os.lstat(txn_dir)
     except FileNotFoundError:
+        _fsync_legacy_quarantine_parents(root)
         return None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ValidateInputError(
@@ -249,9 +295,7 @@ def _quarantine_legacy_txn_dir(root: Path, txn_dir: Path, proposal_id: str) -> P
                 break
         n += 1
     os.rename(txn_dir, dest)
-    fsync_dir(quarantine_root)
-    if txn_dir.parent.is_dir():
-        fsync_dir(txn_dir.parent)
+    _fsync_legacy_quarantine_parents(root)
     return dest
 
 
@@ -269,8 +313,11 @@ def _verify_legacy_rollback_reflected_on_disk(
     for rel_path in norm_modified:
         raw_key = raw_by_canonical.get(rel_path, rel_path)
         info = raw_hashes.get(raw_key) if isinstance(raw_hashes, dict) else None
+        before_sha = info.get("before_sha256") if isinstance(info, dict) else None
         after_sha = info.get("after_sha256") if isinstance(info, dict) else None
         if not audit._is_sha256(after_sha):
+            continue
+        if audit._is_sha256(before_sha) and before_sha == after_sha:
             continue
         dest = root / rel_path
         read_res = _read_regular_nofollow(dest)
@@ -1336,6 +1383,8 @@ def _run_terminal_cleanup(
                 conflicting_paths=conflicting_paths,
                 txn_dir=txn_dir,
             )
+        if is_legacy_dir:
+            _fsync_legacy_quarantine_parents(root)
         audit.mark_cleanup_done(audit_path)
     except ApplyLogIOError:
         return True
@@ -1726,6 +1775,7 @@ def recover_locked(
     preflight_conflicts: set[str] = set()
     try:
         if is_legacy_bare_txn:
+            _check_legacy_txn_not_superseded(root, proposal_id, attempt_num)
             _verify_legacy_txn_ownership(
                 root,
                 txn_dir,
