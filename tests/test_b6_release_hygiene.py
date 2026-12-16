@@ -76,13 +76,22 @@ def test_llm_and_ingest_user_agent_derived_from_version_and_no_hardcoded_0_6(mon
     assert hardcoded == [], f"hardcoded 0.6 version strings found in: {hardcoded}"
 
 
+_HEADER_062 = re.compile(r"^## \[0\.6\.2\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
+
+
+def _section_062(changelog: str) -> str:
+    match = _HEADER_062.search(changelog)
+    assert match, "CHANGELOG.md lacks a 0.6.2 header (Unreleased or dated)"
+    return changelog[match.end():].split("## [0.6.1]", 1)[0]
+
+
 def test_changelog_has_0_6_2_unreleased_and_0_6_1_contract_changes():
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.6.2] - Unreleased" in changelog
+    assert _HEADER_062.search(changelog)
     assert "## [0.6.1] - 2026-12-16" in changelog
     assert "Documented limitations planned for v0.6.2" not in changelog
 
-    sec_062 = changelog.split("## [0.6.2] - Unreleased", 1)[1].split("## [0.6.1]", 1)[0]
+    sec_062 = _section_062(changelog)
     for needle in (
         "V1",
         "orphan_transaction:<id>.a<N>",
@@ -149,7 +158,7 @@ def test_recovery_guide_exists_and_is_linked_from_readme_and_changelog():
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    sec_062 = changelog.split("## [0.6.2] - Unreleased", 1)[1].split("## [0.6.1]", 1)[0]
+    sec_062 = _section_062(changelog)
     assert "docs/recovery.md" in readme
     assert "docs/recovery.md" in sec_062
     assert "legacy-quarantine" in sec_062
