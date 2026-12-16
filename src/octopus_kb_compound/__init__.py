@@ -6,18 +6,19 @@ import tomllib
 
 
 def _resolve_version() -> str:
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            project = data.get("project") or {}
+            ver = project.get("version")
+            if project.get("name") == "octopus-kb" and isinstance(ver, str) and ver:
+                return ver
+        except (OSError, ValueError):
+            pass
     try:
         return _dist_version("octopus-kb")
     except PackageNotFoundError:
-        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
-        if pyproject.is_file():
-            try:
-                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-                ver = data.get("project", {}).get("version")
-                if isinstance(ver, str) and ver:
-                    return ver
-            except (OSError, ValueError):
-                pass
         return "0.0.0+unknown"
 
 

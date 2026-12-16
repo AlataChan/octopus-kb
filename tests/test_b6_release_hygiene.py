@@ -20,15 +20,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = REPO_ROOT / "src" / "octopus_kb_compound"
 
 
-def test_pyproject_version_is_0_6_2():
+def test_pyproject_version_is_0_7_0():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.6.2"
+    assert data["project"]["version"] == "0.7.0"
 
 
 def test_package_exposes_version_from_metadata():
     assert hasattr(octopus_kb_compound, "__version__")
     assert "__version__" in octopus_kb_compound.__all__
-    assert octopus_kb_compound.__version__ == "0.6.2"
+    assert octopus_kb_compound.__version__ == "0.7.0"
 
 
 def test_cli_version_flag_outputs_version_and_exits_0(capsys):
@@ -76,7 +76,16 @@ def test_llm_and_ingest_user_agent_derived_from_version_and_no_hardcoded_0_6(mon
     assert hardcoded == [], f"hardcoded 0.6 version strings found in: {hardcoded}"
 
 
+_HEADER_070 = re.compile(r"^## \[0\.7\.0\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
 _HEADER_062 = re.compile(r"^## \[0\.6\.2\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
+
+
+def _section_070(changelog: str) -> str:
+    match = _HEADER_070.search(changelog)
+    assert match, "CHANGELOG.md lacks a 0.7.0 header (Unreleased or dated)"
+    match_062 = _HEADER_062.search(changelog)
+    assert match_062 and match.start() < match_062.start(), "0.7.0 must appear above 0.6.2"
+    return changelog[match.end():match_062.start()]
 
 
 def _section_062(changelog: str) -> str:
@@ -85,11 +94,24 @@ def _section_062(changelog: str) -> str:
     return changelog[match.end():].split("## [0.6.1]", 1)[0]
 
 
-def test_changelog_has_0_6_2_unreleased_and_0_6_1_contract_changes():
+def test_changelog_has_0_7_0_and_0_6_2_and_0_6_1_contract_changes():
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert _HEADER_070.search(changelog)
     assert _HEADER_062.search(changelog)
     assert "## [0.6.1] - 2026-12-16" in changelog
     assert "Documented limitations planned for v0.6.2" not in changelog
+
+    sec_070 = _section_070(changelog)
+    for needle in (
+        "yamlcodec.py",
+        "parse_wikilinks",
+        "120 UTF-8",
+        "ingest.max_file_bytes",
+        "ingest_file_too_large:<bytes>><limit>",
+        "legacy_txn_superseded:<id>@a<N>",
+        "apply_log_invalid_attempt:<id>",
+    ):
+        assert needle in sec_070, f"CHANGELOG [0.7.0] missing {needle!r}"
 
     sec_062 = _section_062(changelog)
     for needle in (
