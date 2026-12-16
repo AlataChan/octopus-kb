@@ -86,6 +86,7 @@ __all__ = [
     "apply_proposal",
     "fsync_dir",
     "preflight",
+    "read_only_audit_state",
     "recover_proposal",
     "validate_proposal_file",
 ]
@@ -381,6 +382,25 @@ def preflight(
     )
 
 
+def read_only_audit_state(
+    root: Path,
+    proposal_id: str,
+) -> tuple[dict[str, Any] | None, ApplyResult | None]:
+    """Read-only open-transaction and existing-audit check shared by dry validate and inbox review."""
+    try:
+        open_txn = audit.find_open_transaction(root)
+        existing_audit = audit.find_entry(root, proposal_id)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    if existing_audit is not None:
+        entry = _read_audit_entry(existing_audit)
+        if entry.get("status") != "rolled_back" or entry.get("cleanup_pending"):
+            return open_txn, audit_status_result(root, existing_audit, entry, open_transaction=open_txn)
+    return open_txn, None
+
+
 def validate_proposal_file(
     proposal_path: Path | str,
     vault: Path | str,
@@ -418,17 +438,9 @@ def validate_proposal_file(
     if not isinstance(raw_proposal, dict):
         raise ValidateInputError("invalid_proposal_id")
     proposal_id = safe_proposal_id(raw_proposal.get("id"))
-    try:
-        open_txn = audit.find_open_transaction(root)
-        existing_audit = audit.find_entry(root, proposal_id)
-    except (ValidateInputError, ValidateRuntimeError):
-        raise
-    except OSError as exc:
-        raise ValidateRuntimeError(str(exc)) from exc
-    if existing_audit is not None:
-        entry = _read_audit_entry(existing_audit)
-        if entry.get("status") != "rolled_back" or entry.get("cleanup_pending"):
-            return audit_status_result(root, existing_audit, entry, open_transaction=open_txn)
+    open_txn, existing_result = read_only_audit_state(root, proposal_id)
+    if existing_result is not None:
+        return existing_result
 
     return preflight(
         raw_proposal,

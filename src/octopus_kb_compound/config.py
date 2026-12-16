@@ -87,9 +87,13 @@ def load_config(vault_root: str | Path) -> Config:
         raise ConfigError(f"Unsupported config version in {path}: {data.get('version')!r}")
 
     llm = data.get("llm") or {}
+    if isinstance(llm, dict) and "text_f4" in llm:
+        raise ConfigError("set text_f4 in OCTOPUS_KB_MODEL_POLICY")
     profiles_raw = llm.get("profiles") or {}
     profiles: dict[str, _ProfileConfig] = {}
     for name, value in profiles_raw.items():
+        if isinstance(value, dict) and "text_f4" in value:
+            raise ConfigError(f"LLM profile '{name}': set text_f4 in OCTOPUS_KB_MODEL_POLICY")
         try:
             cfg = _ProfileConfig.model_validate(value)
         except ValidationError as exc:

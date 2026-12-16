@@ -7,6 +7,7 @@ unsupported operation such as `delete_page` cannot bypass the validator chain.
 from __future__ import annotations
 
 import json
+import math
 import string
 import unicodedata
 from dataclasses import dataclass, field
@@ -344,7 +345,8 @@ def _op_count(proposal: dict[str, Any]) -> int:
 
 def _confidence(op: dict[str, Any]) -> float:
     try:
-        return float(op.get("confidence", 1.0))
+        val = float(op.get("confidence", 1.0))
+        return val if math.isfinite(val) else 0.0
     except (TypeError, ValueError):
         return 0.0
 
@@ -386,12 +388,24 @@ def _validate_reason_template(template: str, path: Any) -> None:
         raise RuleSchemaError(f"{path}: invalid reason_template: {exc}") from exc
 
 
+def _reject_nonfinite(value: Any, path: Any) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise RuleSchemaError(f"{path}: non-finite numeric value is not allowed in rules")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _reject_nonfinite(k, path)
+            _reject_nonfinite(v, path)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_nonfinite(item, path)
+
+
 def _load_rule_file(path: Any) -> list[Rule]:
     try:
         raw_bytes = path.read_bytes() if hasattr(path, "read_bytes") else Path(path).read_bytes()
         text = raw_bytes.decode("utf-8", errors="strict")
         data = yaml.load(text, Loader=_UniqueKeySafeLoader)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError, OverflowError) as exc:
         raise RuleSchemaError(f"cannot read rule file {path}: {exc}") from exc
     if data is None:
         data = {}
@@ -412,6 +426,7 @@ def _load_rule_file(path: Any) -> list[Rule]:
 
 
 def _validate_rule_file(data: Any, path: Any) -> None:
+    _reject_nonfinite(data, path)
     schema_resource = files("octopus_kb_compound").joinpath("_schemas", "rules", "v1.json")
     schema = json.loads(schema_resource.read_text(encoding="utf-8"))
     validator = jsonschema.Draft202012Validator(schema)

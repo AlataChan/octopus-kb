@@ -21,11 +21,13 @@ from octopus_kb_compound.apply import (
     _rule_results_to_dicts,
     _vault_apply_lock,
     preflight,
+    read_only_audit_state,
 )
 from octopus_kb_compound.proposals import safe_proposal_id
 from octopus_kb_compound.resolver import (
     atomic_write_bytes,
     check_casefold_dir_collision,
+    check_control_tree,
     fsync_dir,
     require_control_dir,
     resolve_vault,
@@ -114,6 +116,30 @@ def review_inbox(
 ) -> dict[str, Any]:
     proposal_id = safe_proposal_id(proposal_id)
     root = _require_vault(vault)
+    check_control_tree(root)
+    open_txn, audit_result = read_only_audit_state(root, proposal_id)
+    if open_txn is not None:
+        oid = open_txn["proposal_id"]
+        if open_txn.get("status") == "orphan":
+            msg = f"orphan_transaction:{oid}"
+        else:
+            msg = (
+                f"vault_has_open_transaction:{oid} "
+                f"(status={open_txn['status']}; run {audit.format_recover_cmd(root, oid)} first)"
+            )
+        return {
+            "proposal_id": proposal_id,
+            "current_verdict": "blocked",
+            "status": "blocked_open_transaction",
+            "message": msg,
+            "open_transaction": open_txn,
+            "rule_results": [],
+            "preflight": {
+                "status": "blocked_open_transaction",
+                "message": msg,
+                "open_transaction": open_txn,
+            },
+        }
     raw_record, inbox_path = _read_inbox_record(root, proposal_id)
     if _is_deferred_request(raw_record, inbox_path.stem):
         return {
@@ -124,6 +150,22 @@ def review_inbox(
             "reason": raw_record.get("reason"),
             "rule_results": [],
         }
+    if audit_result is not None:
+        audit_dict = audit_result.to_dict()
+        out: dict[str, Any] = {
+            "proposal_id": proposal_id,
+            "current_verdict": audit_result.status,
+            "status": audit_result.status,
+            "rule_results": [],
+            "preflight": audit_dict,
+        }
+        if audit_result.audit_path is not None:
+            out["audit_path"] = audit_result.audit_path
+        if audit_result.conflicts:
+            out["conflicts"] = audit_result.conflicts
+        if audit_result.cleanup_pending:
+            out["cleanup_pending"] = True
+        return out
     proposal = _strip_annotations(raw_record)
     verdict = _evaluate(root, proposal, human_override=False)
     rule_results = _rule_results_to_dicts(verdict)
@@ -132,7 +174,14 @@ def review_inbox(
             "proposal_id": proposal_id,
             "current_verdict": "reject",
             "status": "rejected",
+            "message": "blocked_by_hard_reject",
             "rule_results": rule_results,
+            "preflight": {
+                "status": "rejected",
+                "verdict": "reject",
+                "rule_results": rule_results,
+                "message": "blocked_by_hard_reject",
+            },
         }
     accept_pf = preflight(
         proposal,
@@ -143,7 +192,7 @@ def review_inbox(
     )
     preflight_dict = accept_pf.result.to_dict()
     if not accept_pf.ok:
-        out: dict[str, Any] = {
+        out = {
             "proposal_id": proposal_id,
             "current_verdict": accept_pf.result.verdict or "reject",
             "status": accept_pf.result.status,
@@ -223,9 +272,13 @@ def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, 
 
 def _evaluate(root: Path, proposal: dict[str, Any], *, human_override: bool):
     rules = _load_vault_rules(root)
+    try:
+        vault_state = _build_vault_state(root)
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
     return evaluate_chain(
         proposal,
-        _build_vault_state(root),
+        vault_state,
         rules,
         human_override=human_override,
     )
@@ -243,7 +296,12 @@ def _read_inbox_record(root: Path, proposal_id: str) -> tuple[dict[str, Any], Pa
         raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
     if not stat.S_ISREG(st.st_mode):
         raise ValidateInputError(f"Inbox proposal does not exist: {proposal_id}")
-    raw = _read_json(path)
+    try:
+        raw = _read_json(path)
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidateInputError(f"Invalid inbox proposal JSON: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValidateInputError("inbox_id_mismatch")
     record_id = raw.get("id")

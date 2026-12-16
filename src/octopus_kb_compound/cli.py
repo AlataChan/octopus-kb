@@ -546,7 +546,7 @@ def _main(argv: list[str] | None = None) -> int:
                     return 2
                 result = reject_inbox(args.vault, args.review, args.reason)
             elif args.review:
-                result = review_inbox(args.vault, args.review)
+                result = review_inbox(args.vault, args.review, approval=_load_approval(args.approval))
             else:
                 print("Use --list or --review <id>", file=sys.stderr)
                 return 2
@@ -561,7 +561,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
         else:
             _print_inbox_result(result)
-        if args.review and args.accept:
+        if args.review and (args.accept or not args.reject):
             return _apply_result_exit_code(result)
         return 0
 
@@ -774,6 +774,8 @@ def _print_inbox_result(result: dict) -> None:
             print(f"status\t{result['status']}")
         if result.get("message"):
             print(f"message\t{result['message']}")
+        if result.get("open_transaction") is not None:
+            _print_open_transaction(result["open_transaction"])
         for rule in result.get("rule_results", []):
             print(f"rule\t{rule['rule_id']}\t{rule['verdict']}\t{rule['reason']}")
         return

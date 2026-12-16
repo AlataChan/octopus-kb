@@ -41,120 +41,77 @@ _LOG = logging.getLogger(__name__)
 
 _VALID_TEXT_F4_MODES = frozenset({"observe", "enforce"})
 
-# Explicit ASCII boundaries (never \b / \w, which treat CJK characters as word chars).
+_D, _AN = r"[0-9\uff10-\uff19]", r"A-Za-z0-9\uff10-\uff19"
+# Explicit boundaries (never \b / \w, which treat CJK characters as word chars).
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
+    rf"(?<![{_AN}._%+-])[{_AN}._%+-]+[@\uff20][A-Za-z0-9-]+(?:[.\uff0e][A-Za-z0-9-]+)*[.\uff0e][A-Za-z]{{2,}}(?![A-Za-z0-9-])"
 )
-_CN_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:[0-9]{15}|[0-9]{17}[0-9Xx])(?![A-Za-z0-9])")
-_BANK_CARD_RE = re.compile(r"(?<![A-Za-z0-9])[0-9]{13,19}(?![A-Za-z0-9])")
-_CN_MOBILE_RE = re.compile(r"(?<![A-Za-z0-9])1[0-9]{10}(?![A-Za-z0-9])")
-# Phone matching never crosses newlines ([ \t-] only); handles parenthesized area codes,
-# hyphen/space formatted numbers, and plain 10+ digit numbers outside exempt date/time spans.
+_NUMERIC_PII_RES = (
+    (re.compile(rf"(?<![{_AN}])(?:{_D}{{15}}|{_D}{{17}}[0-9\uff10-\uff19Xx])(?![{_AN}])"), "[REDACTED_ID]", 2),
+    (re.compile(rf"(?<![{_AN}]){_D}{{13,19}}(?![{_AN}])"), "[REDACTED_CARD]", 3),
+    (re.compile(rf"(?<![{_AN}])[1\uff11]{_D}{{10}}(?![{_AN}])"), "[REDACTED_PHONE]", 4),
+)
 _GENERIC_PHONE_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"(?:"
-    r"(?:\+[0-9]{1,3}[ \t-]?)?\([0-9]{2,4}\)[ \t-]?[0-9](?:[ \t-]?[0-9]){5,}"
-    r"|"
-    r"(?:\+[0-9]{1,3}[ \t-])?[0-9](?:[ \t-]?[0-9]){9,}"
-    r")"
-    r"(?![A-Za-z0-9])"
+    rf"(?<![{_AN}])(?:"
+    rf"(?:[+\uff0b]{_D}{{1,3}}[ \t\-\uff0d.\uff0e]?)?[\(\uff08]{_D}{{2,4}}[\)\uff09][ \t\-\uff0d.\uff0e]?{_D}(?:[ \t\-\uff0d.\uff0e]?{_D}){{5,}}"
+    rf"|(?:[+\uff0b]{_D}{{1,3}}[ \t\-\uff0d])?{_D}(?:[ \t\-\uff0d]?{_D}){{9,}}"
+    rf"|(?<![.\uff0e])(?:[+\uff0b]{_D}{{1,3}}[.\uff0e])?{_D}{{2,4}}[.\uff0e]{_D}{{3,4}}[.\uff0e]{_D}{{4}}(?![.\uff0e])"
+    rf")(?![{_AN}])"
 )
-# Exact ISO date / time spans exempted from numeric PII matching (only the date/time span itself).
 _DATE_OR_TIME_RE = re.compile(
     r"(?<![A-Za-z0-9])[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
-    r"(?:[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
-    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?(?![0-9])"
-    r"|"
-    r"(?<![A-Za-z0-9:])(?:[01]?[0-9]|2[0-3]):[0-5][0-9]"
-    r"(?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
-    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?(?![0-9])"
+    r"(?:[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,9})?)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?(?![0-9])"
+    r"|(?<![A-Za-z0-9:])(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,9})?)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?(?![0-9])"
 )
-_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PREFIXED_KEY_RES = (
+    re.compile(r"(?<![A-Za-z0-9-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}(?![A-Za-z0-9_-])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9-])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
 )
-# Allow preceding "_" for Markdown emphasis (_sk-proj-..._); forbid alnum or "-".
-_API_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}(?![A-Za-z0-9_-])",
-    re.IGNORECASE,
-)
-_GITHUB_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_-])"
-)
-_AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")
-_PREFIXED_KEY_RES = (_API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE)
-# Line-wrapped / Markdown-wrapped continuation fragment (>= 8 key chars) after a prefixed key.
+_WRAP = r"[ \t]*\\?[ \t]*\r?\n[ \t]*(?:>[ \t]*)?(?!\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![A-Za-z0-9_]))"
 _PREFIXED_KEY_CONT_RE = re.compile(
-    r"[ \t]*\\?[ \t]*\r?\n[ \t]*(?:>[ \t]*)?"
-    r"(?!\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![A-Za-z0-9_]))"
-    r"(?!(?:sk|rk)-|ghp_|github_pat_|AKIA)"
-    r"(?:"
-    r"(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]|[ \t]*[=:])"
-    r"|"
-    r"[A-Za-z]{8,}(?=[`\"'*_.,;:)\]]*(?:\r?\n|$))"
-    r")",
+    rf"{_WRAP}(?!(?:sk|rk)-|ghp_|github_pat_|AKIA)"
+    r"(?:(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]|[ \t]*[=:])|[A-Za-z]{8,}(?=[`\"'*_.,;:)\]]*(?:\r?\n|$)))",
     re.IGNORECASE,
 )
 _SPLIT_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:sk|rk)-[ \t]*\\?[ \t]*\r?\n[ \t]*(?:>[ \t]*)?"
-    r"(?!\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![A-Za-z0-9_]))"
-    r"(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]|[ \t]*[=:])",
+    rf"(?<![A-Za-z0-9-])(?:sk|rk)-{_WRAP}(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9_-]{{8,}}(?![A-Za-z0-9_-]|[ \t]*[=:])",
     re.IGNORECASE,
 )
-# Authorization / Proxy-Authorization headers mask to end of line (plus single-line folded b64token).
 _AUTH_HEADER_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*:[ \t]*"
-    r"("
-    r"(?:Bearer|Basic|Token)(?:[ \t]+[^\r\n]+|[ \t]*\r?\n[ \t]*[A-Za-z0-9._~+/-]+=*)"
-    r"|"
-    r"[^\r\n]+"
-    r")",
+    r"(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*:[ \t]*((?:Bearer|Basic|Token)(?:[ \t]+[^\r\n]+|[ \t]*\r?\n[ \t]*[A-Za-z0-9._~+/-]+=*)|[^\r\n]+)",
     re.IGNORECASE,
 )
-# Standalone auth scheme: same line (or JSON-escaped whitespace) + credential-like b64token.
-_AUTH_SCHEME_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic|Token)(?:[ \t]+|\\[nrt])"
-    r"(?P<quote>[\"']?)"
-    r"(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])"
-    r"(?P=quote)"
-    r"(?![A-Za-z0-9_~+/=-])",
-    re.IGNORECASE,
-)
-_API_KEY_HEADER_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:X-)?(?:API-Key|Auth-Token|Access-Token)[ \t]*:[ \t]*"
-    r"(?P<quote>[\"']?)"
-    r"(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])"
-    r"(?P=quote)"
-    r"(?![A-Za-z0-9_~+/=-])",
-    re.IGNORECASE,
-)
+_VAL_PAT = r"(?P<quote>[\"']?)(?P<val>[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])(?P=quote)(?![A-Za-z0-9_~+/=-])"
+_AUTH_SCHEME_RE = re.compile(rf"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic|Token)(?:[ \t]+|\\[nrt]){_VAL_PAT}", re.IGNORECASE)
+_API_KEY_HEADER_RE = re.compile(rf"(?<![A-Za-z0-9_-])(?:X-)?(?:API-Key|Auth-Token|Access-Token)[ \t]*:[ \t]*{_VAL_PAT}", re.IGNORECASE)
 _CRED_CHAR_RE = re.compile(r"[0-9._~+/=-]")
 _SENSITIVE_QUERY_KEY_RE = re.compile(r"(?i)key|token|secret|sig|auth|pass|cred")
 _QUERY_PAIR_RE = re.compile(r"(?:^|[?&;])([^=&#;\s]+)=([^&#;\s]+)")
 _URL_RE = re.compile(r"https?://(?:\?<redacted>|[^\s\"'<>])+", re.IGNORECASE)
-
+_SERVED_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
+INVALID_SERVED_MODEL = "<invalid served model name>"
 _ACTIVE_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_ACTIVE_SECRETS", default=())
 
 
 def _normalize_secrets(values: Iterable[str | None]) -> tuple[str, ...]:
     collected: set[str] = set()
     for raw in values:
-        if not isinstance(raw, str):
+        if not isinstance(raw, str) or len(raw.strip()) < 3:
             continue
         text = raw.strip()
-        if len(text) >= 3:
-            collected.add(text)
-            parts = text.split(None, 1)
-            if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token"} and len(parts[1].strip()) >= 3:
-                collected.add(parts[1].strip())
+        collected.add(text)
+        parts = text.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token"} and len(parts[1].strip()) >= 3:
+            collected.add(parts[1].strip())
     return tuple(sorted(collected, key=len, reverse=True))
 
 
 @contextmanager
 def secret_scope(values: Iterable[str | None]):
     """Bind known process/request secrets for ``scrub`` within this scope."""
-    current = _ACTIVE_SECRETS.get()
-    merged = _normalize_secrets((*current, *values))
-    token = _ACTIVE_SECRETS.set(merged)
+    token = _ACTIVE_SECRETS.set(_normalize_secrets((*_ACTIVE_SECRETS.get(), *values)))
     try:
         yield
     finally:
@@ -168,10 +125,6 @@ def scrub(text: str, *, secrets: Iterable[str | None] = ()) -> str:
         return ""
     spans = _merge_spans(_secret_spans(raw, extra_secrets=secrets))
     return _apply_spans(raw, spans) if spans else raw
-
-
-_SERVED_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
-INVALID_SERVED_MODEL = "<invalid served model name>"
 
 
 def sanitize_served_model(value: object) -> str:
@@ -193,13 +146,10 @@ def endpoint_credential_error(endpoint: str) -> str | None:
     if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
         return "must not contain URL userinfo credentials"
     if parsed.query:
-        for key, _ in parse_qsl(parsed.query, keep_blank_values=True):
-            if _SENSITIVE_QUERY_KEY_RE.search(key):
-                return "must not contain credential query parameters"
-        for seg in re.split(r"[&;]", parsed.query):
-            key = seg.split("=", 1)[0]
-            if key and _SENSITIVE_QUERY_KEY_RE.search(key):
-                return "must not contain credential query parameters"
+        keys = {k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+        keys.update(seg.split("=", 1)[0] for seg in re.split(r"[&;]", parsed.query) if seg)
+        if any(_SENSITIVE_QUERY_KEY_RE.search(k) for k in keys if k):
+            return "must not contain credential query parameters"
     return None
 
 
@@ -219,8 +169,7 @@ def sanitize_endpoint(endpoint: str) -> str:
     host_display = f"[{host}]" if ":" in host else host
     netloc = f"{host_display}:{port}" if port is not None else host_display
     safe_path = scrub(parsed.path) if parsed.path else ""
-    query = "?<redacted>" if parsed.query else ""
-    return f"{parsed.scheme}://{netloc}{safe_path}{query}"
+    return f"{parsed.scheme}://{netloc}{safe_path}{'?<redacted>' if parsed.query else ''}"
 
 
 def safe_diag(value: object, limit: int | None = 200, *, secrets: Iterable[str | None] = ()) -> str:
@@ -228,18 +177,12 @@ def safe_diag(value: object, limit: int | None = 200, *, secrets: Iterable[str |
     raw = "" if value is None else str(value)
     if not raw:
         return ""
-
-    def _replace_url(match: re.Match[str]) -> str:
-        token = match.group(0)
-        stripped = token.rstrip("),.;")
-        return sanitize_endpoint(stripped) + token[len(stripped):]
-
-    cleaned = _URL_RE.sub(_replace_url, raw)
-    cleaned = scrub(cleaned, secrets=secrets)
-    cleaned, _ = scan_text(cleaned, "enforce")
-    if limit is not None:
-        cleaned = " ".join(cleaned.split())[:limit]
-    return cleaned
+    cleaned = _URL_RE.sub(
+        lambda m: sanitize_endpoint(m.group(0).rstrip("),.;")) + m.group(0)[len(m.group(0).rstrip("),.;")):],
+        raw,
+    )
+    cleaned, _ = scan_text(scrub(cleaned, secrets=secrets), "enforce")
+    return " ".join(cleaned.split())[:limit] if limit is not None else cleaned
 
 
 class PolicyError(ValueError):
@@ -369,7 +312,7 @@ class Policy:
                     label = str(entry.get("name") or f"endpoints[{idx}]")
                     raise PolicyError(f"model policy endpoint '{label}' base_url {cred_err}")
             if "text_f4" in entry:
-                _validate_text_f4_mode(entry["text_f4"], allow_none=True)
+                _validate_text_f4_mode(entry["text_f4"])
 
     def apply(
         self,
@@ -386,8 +329,7 @@ class Policy:
         if not isinstance(accounting, dict) or not accounting or accounting.get("byte_bounded") is not True:
             return Decision(False, "accounting_unavailable", "accounting_unavailable")
         default_mode = "observe" if _is_loopback_endpoint(endpoint) else "enforce"
-        explicit_mode = _validate_text_f4_mode(entry.get("text_f4"), allow_none=True)
-        mode = default_mode if explicit_mode is None else explicit_mode
+        mode = _validate_text_f4_mode(entry["text_f4"]) if "text_f4" in entry else default_mode
         redacted: list[str] = []
         hits = 0
         for text in texts:
@@ -440,7 +382,7 @@ def scan_text(value: str, mode: str) -> tuple[str, int]:
     PII patterns are masked when ``mode == "enforce"`` and logged/counted only
     when ``mode == "observe"``. Any other mode raises ``PolicyError``.
     """
-    _validate_text_f4_mode(mode, allow_none=False)
+    _validate_text_f4_mode(mode)
     secret_spans = _merge_spans(_secret_spans(value, include_active=False))
     pii_spans = _merge_spans([span for span in _pii_spans(value) if not _overlaps_any(span, secret_spans)])
     hits = len(secret_spans) + len(pii_spans)
@@ -682,14 +624,10 @@ def _is_loopback_endpoint(endpoint: str) -> bool:
         return False
 
 
-def _validate_text_f4_mode(value: object, *, allow_none: bool = False) -> str | None:
-    if value is None and allow_none:
-        return None
+def _validate_text_f4_mode(value: object) -> str:
     if isinstance(value, str) and value in _VALID_TEXT_F4_MODES:
         return value
-    raise PolicyError(
-        "invalid text_f4 redaction mode: expected exact 'observe' or 'enforce'"
-    )
+    raise PolicyError("invalid text_f4 redaction mode: expected exact 'observe' or 'enforce'")
 
 
 _Span = tuple[int, int, str, int]
@@ -699,96 +637,67 @@ def _is_credential_like(val: str) -> bool:
     return len(val) >= 8 and bool(val.strip("=")) and _CRED_CHAR_RE.search(val) is not None
 
 
-def _secret_spans(
-    value: str,
-    *,
-    extra_secrets: Iterable[str | None] = (),
-    include_active: bool = True,
-) -> list[_Span]:
+def _secret_spans(value: str, *, extra_secrets: Iterable[str | None] = (), include_active: bool = True) -> list[_Span]:
     spans: list[_Span] = []
     known = _normalize_secrets((*(_ACTIVE_SECRETS.get() if include_active else ()), *extra_secrets))
     if known:
-        known_re = re.compile("|".join(re.escape(item) for item in known))
-        for m in known_re.finditer(value):
-            spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
-
-    for m in _PRIVATE_KEY_RE.finditer(value):
-        spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
-
+        spans.extend((m.start(), m.end(), "[REDACTED_SECRET]", 0) for m in re.finditer("|".join(map(re.escape, known)), value))
+    for pat in (_PRIVATE_KEY_RE, _SPLIT_PREFIX_RE):
+        spans.extend((m.start(), m.end(), "[REDACTED_SECRET]", 0) for m in pat.finditer(value))
     prefixed_ranges: set[tuple[int, int]] = set()
     for pat in _PREFIXED_KEY_RES:
         for m in pat.finditer(value):
             end = m.end()
-            while True:
-                cont = _PREFIXED_KEY_CONT_RE.match(value, end)
-                if cont is None:
-                    break
+            while (cont := _PREFIXED_KEY_CONT_RE.match(value, end)) is not None:
                 end = cont.end()
             prefixed_ranges.add((m.start(), end))
             spans.append((m.start(), end, "[REDACTED_SECRET]", 0))
-    for m in _SPLIT_PREFIX_RE.finditer(value):
-        spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
-
-    for m in _AUTH_HEADER_RE.finditer(value):
-        spans.append((m.start(1), m.end(1), "[REDACTED_SECRET]", 0))
-
+    spans.extend((m.start(1), m.end(1), "[REDACTED_SECRET]", 0) for m in _AUTH_HEADER_RE.finditer(value))
     for m in _AUTH_SCHEME_RE.finditer(value):
-        val = m.group("val")
-        if not _is_credential_like(val):
+        if not _is_credential_like(m.group("val")):
             continue
         if m.group("scheme").lower() == "token" and not m.group("quote") and (m.start("val"), m.end("val")) in prefixed_ranges:
             continue
         spans.append((m.start(), m.end(), "[REDACTED_SECRET]", 0))
-
     for m in _API_KEY_HEADER_RE.finditer(value):
         if _is_credential_like(m.group("val")):
             spans.append((m.start("val"), m.end("val"), "[REDACTED_SECRET]", 0))
-
     for m in _URL_RE.finditer(value):
-        raw_url = m.group(0)
-        base = m.start()
+        raw_url, base = m.group(0), m.start()
         scheme_end = raw_url.find("://") + 3
-        auth_end = len(raw_url)
-        for sep in ("/", "?", "#"):
-            idx = raw_url.find(sep, scheme_end)
-            if idx != -1 and idx < auth_end:
-                auth_end = idx
+        auth_end = min((raw_url.find(s, scheme_end) for s in ("/", "?", "#") if raw_url.find(s, scheme_end) != -1), default=len(raw_url))
         at_idx = raw_url.rfind("@", scheme_end, auth_end)
-        if at_idx != -1 and at_idx > scheme_end:
+        if at_idx > scheme_end:
             spans.append((base + scheme_end, base + at_idx, "[REDACTED_SECRET]", 0))
         q_idx = raw_url.find("?")
         if q_idx != -1:
-            frag_idx = raw_url.find("#", q_idx)
-            q_end = frag_idx if frag_idx != -1 else len(raw_url)
-            q_str = raw_url[q_idx + 1 : q_end]
-            for qm in _QUERY_PAIR_RE.finditer(q_str):
-                if _SENSITIVE_QUERY_KEY_RE.search(qm.group(1)):
-                    spans.append((base + q_idx + 1 + qm.start(2), base + q_idx + 1 + qm.end(2), "[REDACTED_SECRET]", 0))
+            q_end = raw_url.find("#", q_idx)
+            q_str = raw_url[q_idx + 1 : (q_end if q_end != -1 else len(raw_url))]
+            spans.extend(
+                (base + q_idx + 1 + qm.start(2), base + q_idx + 1 + qm.end(2), "[REDACTED_SECRET]", 0)
+                for qm in _QUERY_PAIR_RE.finditer(q_str)
+                if _SENSITIVE_QUERY_KEY_RE.search(qm.group(1))
+            )
     return spans
 
 
 def _pii_spans(value: str) -> list[_Span]:
     spans: list[_Span] = [(m.start(), m.end(), "[REDACTED_EMAIL]", 1) for m in _EMAIL_RE.finditer(value)]
-    exempt = [(m.start(), m.end()) for m in _DATE_OR_TIME_RE.finditer(value)]
-    segments: list[tuple[int, int]] = []
     cursor = 0
-    for ex_start, ex_end in exempt:
-        if ex_start > cursor:
-            segments.append((cursor, ex_start))
-        cursor = max(cursor, ex_end)
+    segments: list[tuple[int, int]] = []
+    for m in _DATE_OR_TIME_RE.finditer(value):
+        if m.start() > cursor:
+            segments.append((cursor, m.start()))
+        cursor = max(cursor, m.end())
     if cursor < len(value):
         segments.append((cursor, len(value)))
-
     for seg_start, seg_end in segments:
         seg = value[seg_start:seg_end]
-        for m in _CN_ID_RE.finditer(seg):
-            spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_ID]", 2))
-        for m in _BANK_CARD_RE.finditer(seg):
-            spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_CARD]", 3))
-        for m in _CN_MOBILE_RE.finditer(seg):
-            spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_PHONE]", 4))
+        for pat, label, prio in _NUMERIC_PII_RES:
+            for m in pat.finditer(seg):
+                spans.append((seg_start + m.start(), seg_start + m.end(), label, prio))
         for m in _GENERIC_PHONE_RE.finditer(seg):
-            if sum("0" <= ch <= "9" for ch in m.group(0)) >= 10:
+            if sum("0" <= ch <= "9" or "\uff10" <= ch <= "\uff19" for ch in m.group(0)) >= 10:
                 spans.append((seg_start + m.start(), seg_start + m.end(), "[REDACTED_PHONE]", 4))
     return spans
 
