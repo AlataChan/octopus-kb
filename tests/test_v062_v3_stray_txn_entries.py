@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 import pytest
@@ -86,4 +87,28 @@ def test_v3_symlink_under_txn_is_still_refused_even_with_metadata_name(tmp_path,
 
     assert link.is_symlink()
     assert outside.read_bytes() == b"keep-outside"
+    assert (v / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+
+
+def test_v3_stray_fifo_under_txn_gets_unexpected_txn_entry_with_hint_on_lock_walk(tmp_path):
+    """Inverted test_stray_fifo: a FIFO directly under txn/ gets unexpected_txn_entry + hint on lock walk too."""
+    v, k, p = _start(tmp_path)
+    txn_root = k / "txn"
+    txn_root.mkdir(parents=True)
+    fifo = txn_root / "._p1.a1"
+    os.mkfifo(fifo)
+
+    for call in (
+        lambda: audit.find_open_transaction(v),
+        lambda: a.apply_proposal(v, p),
+        lambda: a.recover_proposal("p1", v),
+    ):
+        with pytest.raises(a.ValidateInputError) as exc_info:
+            call()
+        msg = str(exc_info.value)
+        assert "unexpected_txn_entry:._p1.a1" in msg
+        assert "remove" in msg.lower()
+        assert "control_tree_unsafe" not in msg
+
+    assert fifo.is_fifo()
     assert (v / "wiki" / "LOG.md").read_bytes() == b"# Log\n"

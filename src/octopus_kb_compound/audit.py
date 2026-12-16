@@ -22,7 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError, safe_proposal_id
-from octopus_kb_compound.resolver import fsync_dir, normalize_rel_path, require_control_dir
+from octopus_kb_compound.resolver import (
+    fsync_dir,
+    normalize_rel_path,
+    require_control_dir,
+    unexpected_txn_entry_error,
+)
 
 
 _NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.[jJ][sS][oO][nN]$")
@@ -99,14 +104,6 @@ def is_os_metadata_file(name: str, st_mode: int) -> bool:
     if not stat.S_ISREG(st_mode):
         return False
     return name.casefold() in _OS_METADATA_FILENAMES_CF or name.startswith("._")
-
-
-def unexpected_txn_entry_error(name: str) -> ValidateInputError:
-    """Return a clear error for an unexpected non-directory entry directly under ``txn/``."""
-    return ValidateInputError(
-        f"unexpected_txn_entry:{name} "
-        f"(unexpected non-directory entry .octopus-kb/txn/{name}; inspect and remove it before retrying)"
-    )
 
 
 def _is_sha256(value: object) -> bool:

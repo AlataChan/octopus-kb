@@ -429,6 +429,14 @@ def _control_symlink_error(rel: str) -> ValidateInputError:
     return ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
 
 
+def unexpected_txn_entry_error(name: str) -> ValidateInputError:
+    """Return a clear error for an unexpected non-directory entry directly under ``txn/``."""
+    return ValidateInputError(
+        f"unexpected_txn_entry:{name} "
+        f"(unexpected non-directory entry {MANAGED_DIR}/txn/{name}; inspect and remove it before retrying)"
+    )
+
+
 def require_control_dir(
     root: str | Path,
     *parts: str,
@@ -660,6 +668,8 @@ def check_control_tree(root: str | Path) -> None:
                                             f"control_tree_unsafe:{rel}:hardlink"
                                         )
                             else:
+                                if ns == "txn" and current == ns_path:
+                                    raise unexpected_txn_entry_error(entry.name)
                                 raise ValidateInputError(f"control_tree_unsafe:{rel}")
             return
         except FileNotFoundError:
