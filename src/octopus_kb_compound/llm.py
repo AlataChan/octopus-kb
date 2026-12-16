@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from octopus_kb_compound import __version__
-from octopus_kb_compound.controls import sanitize_diagnostic, sanitize_endpoint, scrub, secret_scope
+from octopus_kb_compound.controls import (
+    endpoint_credential_error,
+    safe_diag,
+    sanitize_endpoint,
+    sanitize_served_model,
+    secret_scope,
+)
 
 
 _sleep = time.sleep
@@ -33,6 +40,44 @@ class ChatResponse(BaseModel):
 class LLMError(RuntimeError):
     """Base class for LLM client failures."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        content_type: str | None = None,
+        body_length: int | None = None,
+        body_sha256: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.content_type = content_type
+        self.body_length = body_length
+        self.body_sha256 = body_sha256
+
+    def persisted_meta(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        if self.status_code is not None:
+            meta["status_code"] = self.status_code
+        if self.content_type is not None:
+            meta["content_type"] = self.content_type
+        if self.body_length is not None:
+            meta["byte_length"] = self.body_length
+        if self.body_sha256 is not None:
+            meta["sha256"] = self.body_sha256
+        return meta
+
+    def persisted_summary(self) -> str:
+        if self.status_code is not None:
+            ct = f" ({self.content_type})" if self.content_type else ""
+            parts = [f"HTTP {self.status_code}{ct}"]
+            if self.body_length is not None:
+                parts.append(f"{self.body_length} bytes")
+            if self.body_sha256 is not None:
+                parts.append(f"sha256={self.body_sha256}")
+            return ", ".join(parts)
+        return f"upstream_error ({type(self).__name__})"
+
 
 class LLMNetworkError(LLMError):
     """Network or retryable upstream failure."""
@@ -53,16 +98,15 @@ class LLMInvalidOutputError(LLMError):
 class _NonJsonBody:
     """Marker returned by transport when an HTTP response body is not a JSON object."""
 
-    def __init__(self, text: str, content_type: str = "") -> None:
+    def __init__(self, text: str, content_type: str = "", raw_bytes: bytes | None = None) -> None:
         self.text = text
         self.content_type = content_type
+        self.raw_bytes = raw_bytes
 
 
 def _extract_content_type(raw: str) -> str:
     media_type = str(raw or "").split(";", 1)[0].strip()
-    if not media_type:
-        return ""
-    return sanitize_diagnostic(media_type, max_chars=64)
+    return safe_diag(media_type, limit=64) if media_type else ""
 
 
 Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, Any]]
@@ -77,9 +121,13 @@ def _default_transport() -> Transport:
         try:
             payload = response.json()
         except ValueError:
-            return response.status_code, _NonJsonBody(response.text, content_type=content_type)
+            return response.status_code, _NonJsonBody(
+                response.text, content_type=content_type, raw_bytes=response.content
+            )
         if not isinstance(payload, dict):
-            return response.status_code, _NonJsonBody(response.text, content_type=content_type)
+            return response.status_code, _NonJsonBody(
+                response.text, content_type=content_type, raw_bytes=response.content
+            )
         return response.status_code, payload
 
     return _call
@@ -109,6 +157,9 @@ class ChatClient:
         max_retries: int = 2,
         transport: Transport | None = None,
     ) -> None:
+        cred_err = endpoint_credential_error(base_url)
+        if cred_err is not None:
+            raise ValueError(f"LLM base_url {cred_err}")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.default_model = default_model
@@ -145,8 +196,15 @@ class ChatClient:
             if req.json_object:
                 try:
                     json.loads(parsed.content)
-                except json.JSONDecodeError as exc:
-                    raise LLMInvalidOutputError("Model response was not valid JSON") from exc
+                except json.JSONDecodeError:
+                    raw_bytes = parsed.content.encode("utf-8")
+                    raise LLMInvalidOutputError(
+                        "Model response was not valid JSON",
+                        status_code=200,
+                        content_type="application/json",
+                        body_length=len(raw_bytes),
+                        body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                    ) from None
             return parsed
 
     def _send_with_retries(
@@ -157,55 +215,76 @@ class ChatClient:
         body: dict[str, Any],
         max_retries: int,
     ) -> dict:
-        last_error: Exception | None = None
+        last_error: LLMError | None = None
         attempts = max_retries + 1
         for attempt in range(attempts):
             try:
                 status, response_json = self._transport(method, url, headers, body, self.timeout)
             except httpx.HTTPError as exc:
                 safe_url = sanitize_endpoint(url)
-                detail = sanitize_diagnostic(str(exc), max_chars=200)
+                detail = safe_diag(exc, limit=200)
                 err_msg = f"LLM request to {safe_url} failed ({type(exc).__name__})"
                 if detail:
                     err_msg = f"{err_msg}: {detail}"
                 last_error = LLMNetworkError(err_msg)
                 if attempt == attempts - 1:
-                    raise last_error from exc
+                    raise last_error from None
                 _sleep(_retry_delay(attempt))
                 continue
             except json.JSONDecodeError as exc:
-                detail = sanitize_diagnostic(str(exc), max_chars=200)
-                raise LLMError(f"LLM returned non-JSON response: {detail}") from exc
+                detail = safe_diag(exc, limit=200)
+                raise LLMError(f"LLM returned non-JSON response: {detail}") from None
 
             if isinstance(response_json, _NonJsonBody) or not isinstance(response_json, dict):
                 raw_text = response_json.text if isinstance(response_json, _NonJsonBody) else str(response_json)
-                content_type = response_json.content_type if isinstance(response_json, _NonJsonBody) else ""
-                snippet = sanitize_diagnostic(raw_text, max_chars=200)
+                raw_bytes = (
+                    response_json.raw_bytes
+                    if isinstance(response_json, _NonJsonBody) and response_json.raw_bytes is not None
+                    else raw_text.encode("utf-8")
+                )
+                content_type = _extract_content_type(
+                    response_json.content_type if isinstance(response_json, _NonJsonBody) else ""
+                )
+                meta = {
+                    "status_code": status,
+                    "content_type": content_type or "application/octet-stream",
+                    "body_length": len(raw_bytes),
+                    "body_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                }
+                snippet = safe_diag(raw_text, limit=200)
                 ct_part = f" ({content_type})" if content_type else ""
                 msg = f"LLM HTTP {status}{ct_part} returned non-JSON response"
                 if snippet:
                     msg = f"{msg}: {snippet}"
                 if status >= 500:
                     if attempt == attempts - 1:
-                        raise LLMNetworkError(msg)
+                        raise LLMNetworkError(msg, **meta)
                     _sleep(_retry_delay(attempt))
                     continue
-                raise LLMError(msg)
+                raise LLMError(msg, **meta)
 
-            if status in (401, 403):
-                raise LLMAuthError(_error_message(response_json, status))
-            if status == 429:
-                if attempt == attempts - 1:
-                    raise LLMRateLimitError(_error_message(response_json, status))
-                _sleep(_retry_delay(attempt))
-                continue
-            if status >= 500:
-                if attempt == attempts - 1:
-                    raise LLMNetworkError(_error_message(response_json, status))
-                _sleep(_retry_delay(attempt))
-                continue
             if status >= 400:
-                raise LLMError(_error_message(response_json, status))
+                raw_bytes = json.dumps(response_json, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                meta = {
+                    "status_code": status,
+                    "content_type": "application/json",
+                    "body_length": len(raw_bytes),
+                    "body_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                }
+                msg = _error_message(response_json, status)
+                if status in (401, 403):
+                    raise LLMAuthError(msg, **meta)
+                if status == 429:
+                    if attempt == attempts - 1:
+                        raise LLMRateLimitError(msg, **meta)
+                    _sleep(_retry_delay(attempt))
+                    continue
+                if status >= 500:
+                    if attempt == attempts - 1:
+                        raise LLMNetworkError(msg, **meta)
+                    _sleep(_retry_delay(attempt))
+                    continue
+                raise LLMError(msg, **meta)
             return response_json
 
         raise LLMNetworkError(str(last_error) if last_error else "LLM request failed")
@@ -225,13 +304,18 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
     if not isinstance(raw_content, str):
         raise LLMError(f"LLM returned non-string content ({type(raw_content).__name__})")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    return ChatResponse(
-        content=raw_content,
-        model=str(data.get("model") or default_model),
-        input_tokens=usage.get("prompt_tokens"),
-        output_tokens=usage.get("completion_tokens"),
-        finish_reason=choice.get("finish_reason"),
-    )
+    raw_model = data.get("model")
+    served_model = default_model if raw_model is None or raw_model == "" else sanitize_served_model(raw_model)
+    try:
+        return ChatResponse(
+            content=raw_content,
+            model=served_model,
+            input_tokens=usage.get("prompt_tokens"),
+            output_tokens=usage.get("completion_tokens"),
+            finish_reason=choice.get("finish_reason"),
+        )
+    except ValidationError as exc:
+        raise LLMError(f"LLM returned malformed response metadata: {safe_diag(exc, limit=200)}") from None
 
 
 def _error_message(response_json: dict, status: int) -> str:
@@ -242,8 +326,8 @@ def _error_message(response_json: dict, status: int) -> str:
         raw = str(error)
     else:
         return f"LLM request failed with HTTP {status}"
-    sanitized = sanitize_diagnostic(scrub(raw), max_chars=200)
-    return sanitized or f"LLM request failed with HTTP {status}"
+    sanitized = safe_diag(raw, limit=200)
+    return f"LLM HTTP {status}: {sanitized}" if sanitized else f"LLM request failed with HTTP {status}"
 
 
 def _retry_delay(attempt: int) -> float:

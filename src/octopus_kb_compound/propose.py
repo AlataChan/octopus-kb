@@ -22,8 +22,9 @@ from octopus_kb_compound.controls import (
     load_budget,
     load_policy,
     request_digest,
-    sanitize_diagnostic,
+    safe_diag,
     sanitize_endpoint,
+    sanitize_served_model,
     secret_scope,
 )
 from octopus_kb_compound.active import load_view
@@ -57,7 +58,11 @@ from octopus_kb_compound.llm import (
     LLMNetworkError,
     LLMRateLimitError,
 )
-from octopus_kb_compound.proposals import proposal_id_from_key, save_proposal, validate_proposal_dict
+from octopus_kb_compound.proposals import (
+    proposal_id_from_key,
+    save_proposal,
+    validate_proposal_error_paths,
+)
 from octopus_kb_compound.retrieve import build_retrieval_bundle
 
 
@@ -87,6 +92,8 @@ class _Send:
     base_digest: str
     attempt_digest: str
     served_model: str
+    body_length: int | None = None
+    body_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,7 +150,7 @@ def propose_from_raw(
         profile_key = profile_name or config.default_profile
         profile = config.resolve_profile(profile_name)
     except ConfigError as exc:
-        raise ProposeInputError(str(exc)) from exc
+        raise ProposeInputError(str(exc)) from None
 
     prompt_path = _prompt_path()
     prompt_bytes = prompt_path.read_bytes()
@@ -176,12 +183,20 @@ def propose_from_raw(
                 source_sha256=raw_sha,
             )
         except LLMError as exc:
-            raise ProposeRuntimeError(str(exc)) from exc
+            raise ProposeRuntimeError(str(exc)) from None
+        raw_out_bytes = raw_response.encode("utf-8")
         if not isinstance(proposal, dict):
             _write_rejection(
                 root,
                 "schema_invalid",
-                {"reason": "schema_invalid", "errors": ["proposal must be a JSON object"], "proposal": proposal},
+                {
+                    "reason": "schema_invalid",
+                    "status_code": 200,
+                    "content_type": "application/json",
+                    "byte_length": len(raw_out_bytes),
+                    "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                    "error_paths": ["/"],
+                },
             )
             raise ProposeRuntimeError("proposal schema invalid")
 
@@ -195,12 +210,19 @@ def propose_from_raw(
             prompt_sha=prompt_sha,
         )
 
-        errors = validate_proposal_dict(proposal)
-        if errors:
+        error_paths = validate_proposal_error_paths(proposal)
+        if error_paths:
             _write_rejection(
                 root,
                 "schema_invalid",
-                {"reason": "schema_invalid", "errors": errors, "proposal": proposal},
+                {
+                    "reason": "schema_invalid",
+                    "status_code": 200,
+                    "content_type": "application/json",
+                    "byte_length": len(raw_out_bytes),
+                    "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                    "error_paths": error_paths,
+                },
             )
             raise ProposeRuntimeError("proposal schema invalid")
 
@@ -328,8 +350,9 @@ def _request_proposal_json(
         budget = load_budget()
         policy = load_policy()
     except (PolicyError, ValueError) as exc:
-        raise ProposeInputError(str(exc)) from exc
-    last_output = ""
+        raise ProposeInputError(str(exc)) from None
+    last_body_len = 0
+    last_body_sha = hashlib.sha256(b"").hexdigest()
     response_format = {"type": "json_object"}
     store = InterpretationStore(vault)
     for attempt in range(1, 3):
@@ -355,8 +378,8 @@ def _request_proposal_json(
         if sent.content:
             try:
                 parsed = json.loads(sent.content)
-            except json.JSONDecodeError as exc:
-                last_output = str(exc)
+            except json.JSONDecodeError:
+                pass
         if parsed is not _UNPARSED:
             store.record_attempt(
                 sent.key,
@@ -375,7 +398,9 @@ def _request_proposal_json(
             served_model=sent.served_model,
             reason="non_json",
         )
-        last_output = last_output or sent.content
+        raw_non_json = sent.content.encode("utf-8")
+        last_body_len = sent.body_length if sent.body_length is not None else len(raw_non_json)
+        last_body_sha = sent.body_sha256 or hashlib.sha256(raw_non_json).hexdigest()
         if attempt == 1:
             messages = [*base_messages, {"role": "user", "content": _retry_schema_reminder()}]
             continue
@@ -384,7 +409,10 @@ def _request_proposal_json(
             "llm_non_json",
             {
                 "reason": "llm_non_json",
-                "last_output": sanitize_diagnostic(last_output, max_chars=200),
+                "status_code": 200,
+                "content_type": "application/json",
+                "byte_length": last_body_len,
+                "sha256": last_body_sha,
                 "attempts": 2,
             },
         )
@@ -487,7 +515,8 @@ def _controlled_send(
                     "budget_exhausted",
                     measured + output_allowance,
                     source_path,
-                    diagnostic=str(last_error),
+                    diagnostic=last_error.persisted_summary(),
+                    upstream=last_error.persisted_meta() or None,
                 )
             reason = "oversized_prompt" if exceeded in {"input_tokens", "output_tokens", "images"} else "budget_exhausted"
             _defer(vault, reason, measured + output_allowance, source_path)
@@ -495,7 +524,16 @@ def _controlled_send(
             response = client.chat(request, retries=0)
         except LLMInvalidOutputError as exc:
             budget.settle(reservation, None)
-            return _Send(str(exc), base.key, False, base.digest, bound.digest, "")
+            return _Send(
+                "",
+                base.key,
+                False,
+                base.digest,
+                bound.digest,
+                "",
+                body_length=exc.body_length,
+                body_sha256=exc.body_sha256,
+            )
         except (LLMRateLimitError, LLMNetworkError) as exc:
             budget.settle(reservation, None, timeout=True)
             last_error = exc
@@ -507,16 +545,19 @@ def _controlled_send(
             budget.settle(reservation, None, timeout=True)
             raise
         budget.settle(reservation, _observed_usage(response, reservation))
-        if response.model != model:
+        served_model = sanitize_served_model(response.model)
+        if served_model != model:
             safe_endpoint = sanitize_endpoint(endpoint)
-            snippet = _allowlist_snippet(profile_name, safe_endpoint, response.model)
+            safe_profile = safe_diag(profile_name, limit=128)
+            safe_requested = sanitize_served_model(model)
+            snippet = _allowlist_snippet(safe_profile, safe_endpoint, served_model)
             raise LLMError(
-                f"served_model_mismatch: profile '{profile_name}' ({safe_endpoint}) requested model "
-                f"'{model}', but the provider served '{response.model}'. "
-                f"To allow the served model, update the profile's model to '{response.model}' "
+                f"served_model_mismatch: profile '{safe_profile}' ({safe_endpoint}) requested model "
+                f"'{safe_requested}', but the provider served '{served_model}'. "
+                f"To allow the served model, update the profile's model to '{served_model}' "
                 f"and allowlist it via OCTOPUS_KB_MODEL_POLICY='{snippet}'"
-            )
-        return _Send(response.content, base.key, False, base.digest, bound.digest, response.model)
+            ) from None
+        return _Send(response.content, base.key, False, base.digest, bound.digest, served_model)
     if last_error is not None:
         raise last_error
     raise LLMError("LLM request failed")
@@ -631,10 +672,11 @@ def _defer(
     source_path: str,
     diagnostic: str | None = None,
     message: str | None = None,
+    upstream: dict[str, Any] | None = None,
 ) -> None:
     directory = require_control_dir(vault, "deferred", create=True)
     proposal_id = "deferred-" + uuid.uuid4().hex[:16]
-    payload = {
+    payload: dict[str, Any] = {
         "id": proposal_id,
         "kind": "deferred_request",
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -644,10 +686,12 @@ def _defer(
         "source": {"kind": "propose", "path": source_path},
         "status": "deferred",
     }
-    safe_diagnostic = sanitize_diagnostic(diagnostic) if diagnostic else None
-    safe_message = sanitize_diagnostic(message) if message else None
+    safe_diagnostic = safe_diag(diagnostic, limit=None) if diagnostic else None
+    safe_message = safe_diag(message, limit=None) if message else None
     if safe_diagnostic:
         payload["diagnostic"] = safe_diagnostic
+    if upstream:
+        payload["upstream"] = upstream
     target = directory / f"{proposal_id}.json"
     atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     fsync_dir(directory)

@@ -33,7 +33,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from octopus_kb_compound.jsoncanon import canonical_json, sha256_canonical
 
@@ -170,8 +170,41 @@ def scrub(text: str, *, secrets: Iterable[str | None] = ()) -> str:
     return _apply_spans(raw, spans) if spans else raw
 
 
+_SERVED_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
+INVALID_SERVED_MODEL = "<invalid served model name>"
+
+
+def sanitize_served_model(value: object) -> str:
+    """Allow only safe provider-reported model identifiers; reject everything else."""
+    if isinstance(value, str) and _SERVED_MODEL_RE.fullmatch(value) and scrub(value) == value:
+        return value
+    return INVALID_SERVED_MODEL
+
+
+def endpoint_credential_error(endpoint: str) -> str | None:
+    """Return a reason if an endpoint URL carries userinfo or credential query parameters."""
+    text = str(endpoint or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return "must not contain URL userinfo credentials"
+    if parsed.query:
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            if _SENSITIVE_QUERY_KEY_RE.search(key):
+                return "must not contain credential query parameters"
+        for seg in re.split(r"[&;]", parsed.query):
+            key = seg.split("=", 1)[0]
+            if key and _SENSITIVE_QUERY_KEY_RE.search(key):
+                return "must not contain credential query parameters"
+    return None
+
+
 def sanitize_endpoint(endpoint: str) -> str:
-    """Return ``scheme://host[:port]/path`` without userinfo and with query redacted."""
+    """Return ``scheme://host[:port]/path`` without userinfo, with query redacted and path scrubbed."""
     text = str(endpoint or "").strip()
     if not text:
         return ""
@@ -185,23 +218,27 @@ def sanitize_endpoint(endpoint: str) -> str:
         return "<redacted-endpoint>"
     host_display = f"[{host}]" if ":" in host else host
     netloc = f"{host_display}:{port}" if port is not None else host_display
+    safe_path = scrub(parsed.path) if parsed.path else ""
     query = "?<redacted>" if parsed.query else ""
-    return f"{parsed.scheme}://{netloc}{parsed.path}{query}"
+    return f"{parsed.scheme}://{netloc}{safe_path}{query}"
 
 
-def sanitize_diagnostic(text: str, *, max_chars: int | None = None) -> str:
-    """Sanitize URLs and redact known secrets, secret spans, and PII in diagnostic text."""
+def safe_diag(value: object, limit: int | None = 200, *, secrets: Iterable[str | None] = ()) -> str:
+    """Single diagnostic boundary: sanitize URLs, scrub secrets, redact PII, and bound length."""
+    raw = "" if value is None else str(value)
+    if not raw:
+        return ""
+
     def _replace_url(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        stripped = raw.rstrip("),.;")
-        suffix = raw[len(stripped):]
-        return sanitize_endpoint(stripped) + suffix
+        token = match.group(0)
+        stripped = token.rstrip("),.;")
+        return sanitize_endpoint(stripped) + token[len(stripped):]
 
-    cleaned = scrub(str(text or ""))
-    cleaned = _URL_RE.sub(_replace_url, cleaned)
+    cleaned = _URL_RE.sub(_replace_url, raw)
+    cleaned = scrub(cleaned, secrets=secrets)
     cleaned, _ = scan_text(cleaned, "enforce")
-    if max_chars is not None:
-        cleaned = " ".join(cleaned.split())[:max_chars]
+    if limit is not None:
+        cleaned = " ".join(cleaned.split())[:limit]
     return cleaned
 
 
@@ -323,9 +360,14 @@ class Policy:
         self.document = document
         self.digest = sha256_canonical(document)
         self.endpoints = list(endpoints_raw or [])
-        for entry in self.endpoints:
+        for idx, entry in enumerate(self.endpoints):
             if not isinstance(entry, dict):
                 raise PolicyError("model policy endpoint entry must be a mapping")
+            if "base_url" in entry and entry["base_url"] is not None:
+                cred_err = endpoint_credential_error(str(entry["base_url"]))
+                if cred_err is not None:
+                    label = str(entry.get("name") or f"endpoints[{idx}]")
+                    raise PolicyError(f"model policy endpoint '{label}' base_url {cred_err}")
             if "text_f4" in entry:
                 _validate_text_f4_mode(entry["text_f4"], allow_none=True)
 
@@ -371,7 +413,7 @@ def load_policy() -> Policy:
     try:
         document = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise PolicyError(f"invalid OCTOPUS_KB_MODEL_POLICY JSON: {exc}") from exc
+        raise PolicyError(f"invalid OCTOPUS_KB_MODEL_POLICY JSON: {safe_diag(exc, limit=200)}") from None
     if not isinstance(document, dict):
         raise PolicyError("model policy must be a mapping")
     return Policy(document)
@@ -646,7 +688,7 @@ def _validate_text_f4_mode(value: object, *, allow_none: bool = False) -> str | 
     if isinstance(value, str) and value in _VALID_TEXT_F4_MODES:
         return value
     raise PolicyError(
-        f"invalid text_f4 redaction mode {value!r}: expected exact 'observe' or 'enforce'"
+        "invalid text_f4 redaction mode: expected exact 'observe' or 'enforce'"
     )
 
 

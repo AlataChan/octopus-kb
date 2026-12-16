@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+from octopus_kb_compound.controls import safe_diag
+
 from . import tools
 
 
@@ -42,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload = _dispatch(args)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"ok": False, "error": safe_diag(exc, limit=None)}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0

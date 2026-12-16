@@ -82,29 +82,38 @@ def test_s3_sanitize_endpoint_strips_userinfo_and_redacts_query(raw_url, expecte
 
 def test_s3_denial_sanitizes_url_in_stderr_and_deferred_record(tmp_path, monkeypatch, capsys):
     vault, raw = _vault(tmp_path)
-    url = "https://demo:synthetic-password@denied.invalid/v1?api_key=synthetic-query"
-    _write_external_config(tmp_path, monkeypatch, url)
+    # Credentialed endpoints are rejected at load (R-D), before denial or transport
+    cred_url = "https://demo:synthetic-password@denied.invalid/v1?api_key=synthetic-query"
+    _write_external_config(tmp_path, monkeypatch, cred_url)
     monkeypatch.delenv(POLICY_ENV, raising=False)
     calls = _install_transport(monkeypatch, [])
 
     rc = cli.main(["propose", str(raw), "--vault", str(vault)])
-    assert rc == 1
+    assert rc == 2
     assert calls == []
     stderr = capsys.readouterr().err
-    deferred_files = list((vault / ".octopus-kb" / "deferred").glob("*.json"))
-    assert len(deferred_files) == 1
-    disk = deferred_files[0].read_text(encoding="utf-8")
-
-    for output in (stderr, disk):
-        assert "https://denied.invalid/v1?<redacted>" in output
+    assert "test" in stderr
     _assert_no_canary_in_vault_or_stderr(
         vault, stderr, ["synthetic-password", "synthetic-query", "synthetic-env-canary"]
     )
 
+    # Non-credential query parameters still sanitize query on policy denial
+    clean_url = "https://denied.invalid/v1?api-version=2024-02-01"
+    _write_external_config(tmp_path, monkeypatch, clean_url)
+    rc2 = cli.main(["propose", str(raw), "--vault", str(vault)])
+    assert rc2 == 1
+    stderr2 = capsys.readouterr().err
+    deferred_files = list((vault / ".octopus-kb" / "deferred").glob("*.json"))
+    assert len(deferred_files) == 1
+    disk = deferred_files[0].read_text(encoding="utf-8")
+    for output in (stderr2, disk):
+        assert "https://denied.invalid/v1?<redacted>" in output
+    _assert_no_canary_in_vault_or_stderr(vault, stderr2, ["2024-02-01", "synthetic-env-canary"])
+
 
 def test_s3_mismatch_diagnostic_sanitizes_url_and_preserves_guidance(tmp_path, monkeypatch, capsys):
     vault, raw = _vault(tmp_path)
-    url = "https://demo:synthetic-password@denied.invalid/v1?api_key=synthetic-query"
+    url = "https://denied.invalid/v1?api-version=2024-02-01"
     _write_external_config(tmp_path, monkeypatch, url)
     monkeypatch.setenv(
         POLICY_ENV,
@@ -118,9 +127,7 @@ def test_s3_mismatch_diagnostic_sanitizes_url_and_preserves_guidance(tmp_path, m
     assert rc == 1
     stderr = capsys.readouterr().err
     assert all(x in stderr for x in ["served_model_mismatch", "provider-v2", MODEL, "https://denied.invalid/v1?<redacted>"])
-    _assert_no_canary_in_vault_or_stderr(
-        vault, stderr, ["synthetic-password", "synthetic-query", "synthetic-env-canary"]
-    )
+    _assert_no_canary_in_vault_or_stderr(vault, stderr, ["2024-02-01", "synthetic-env-canary"])
 
 
 def test_s3_b4_echo_redacts_secrets_and_caps_body_without_headers():
@@ -176,10 +183,12 @@ def test_s3_html_deferred_keeps_status_content_type_and_redacts_body_and_headers
     diag = deferred["diagnostic"]
     assert "503" in diag
     assert "text/html" in diag
-    assert "[REDACTED_SECRET]" in diag
-    # Body portion capped at <= 200 chars
-    body_part = diag.split("non-JSON response: ", 1)[1]
-    assert len(body_part) <= 200
+    # R-C: upstream response body is never persisted in deferred/
+    assert "request failed" not in diag
+    assert deferred["upstream"]["status_code"] == 503
+    assert deferred["upstream"]["content_type"] == "text/html"
+    assert deferred["upstream"]["byte_length"] > 0
+    assert len(deferred["upstream"]["sha256"]) == 64
 
     _assert_no_canary_in_vault_or_stderr(
         vault,
@@ -196,7 +205,7 @@ def test_s3_html_deferred_keeps_status_content_type_and_redacts_body_and_headers
 
 def test_s3_httpx_network_error_sanitizes_credential_url(tmp_path, monkeypatch, capsys):
     vault, raw = _vault(tmp_path)
-    url = "https://demo:synthetic-password@denied.invalid/v1?api_key=synthetic-query"
+    url = "https://denied.invalid/v1?api-version=2024-02-01"
     _write_external_config(tmp_path, monkeypatch, url)
     monkeypatch.setenv(
         POLICY_ENV,
@@ -204,7 +213,9 @@ def test_s3_httpx_network_error_sanitizes_credential_url(tmp_path, monkeypatch, 
     )
 
     def fail_post(req_url, *args, **kwargs):
-        raise httpx.ConnectError(f"failed connecting to {req_url}")
+        raise httpx.ConnectError(
+            "failed connecting to https://demo:synthetic-password@denied.invalid/v1?api_key=synthetic-query"
+        )
 
     monkeypatch.setattr(llm.httpx, "post", fail_post)
     monkeypatch.setattr(llm, "_sleep", lambda *a: None)
@@ -246,7 +257,11 @@ def test_s3_llm_non_json_rejection_redacts_upstream_secrets_and_caps_body(tmp_pa
     assert rc == 1
     stderr = capsys.readouterr().err
     rej = json.loads(next((vault / ".octopus-kb" / "rejections").glob("*.json")).read_text(encoding="utf-8"))
-    assert len(rej["last_output"]) <= 200
+    # R-C: upstream body is never persisted; only status/content-type/length/sha256
+    assert "last_output" not in rej
+    assert rej["status_code"] == 200
+    assert rej["byte_length"] > 300
+    assert len(rej["sha256"]) == 64
     _assert_no_canary_in_vault_or_stderr(
         vault, stderr, ["SYNTHETIC_NONJSON_CANARY", "TAIL_NONJSON_CANARY", "synthetic-env-canary"]
     )
