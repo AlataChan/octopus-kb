@@ -15,6 +15,7 @@ from typing import Any
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.controls import (
     InterpretationStore,
+    PolicyError,
     Reservation,
     accounted_input,
     interpretation_key,
@@ -319,8 +320,11 @@ def _request_proposal_json(
 ) -> tuple[Any, str, str, bool, int, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
-    budget = load_budget()
-    policy = load_policy()
+    try:
+        budget = load_budget()
+        policy = load_policy()
+    except (PolicyError, ValueError) as exc:
+        raise ProposeInputError(str(exc)) from exc
     last_output = ""
     response_format = {"type": "json_object"}
     store = InterpretationStore(vault)

@@ -37,26 +37,65 @@ from octopus_kb_compound.jsoncanon import canonical_json, sha256_canonical
 
 _LOG = logging.getLogger(__name__)
 
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_CN_ID_RE = re.compile(r"\b\d{15}\b|\b\d{17}[\dXx]\b")
-_CN_MOBILE_RE = re.compile(r"\b1\d{10}\b")
-_GENERIC_PHONE_RE = re.compile(r"(?<!\w)\d(?:[ \t-]?\d){9,}(?!\w)")
-_ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)")
-_TIME_AFTER_RE = re.compile(r":[0-5]\d(?!\d)")
-_TIME_BEFORE_RE = re.compile(r"(?<!\d)[0-2]\d:$")
-_BANK_CARD_RE = re.compile(r"\b\d{13,19}\b")
+_VALID_TEXT_F4_MODES = frozenset({"observe", "enforce"})
+
+# Explicit ASCII boundaries (never \b / \w, which treat CJK characters as word chars).
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
+)
+_CN_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:[0-9]{15}|[0-9]{17}[0-9Xx])(?![A-Za-z0-9])")
+_BANK_CARD_RE = re.compile(r"(?<![A-Za-z0-9])[0-9]{13,19}(?![A-Za-z0-9])")
+_CN_MOBILE_RE = re.compile(r"(?<![A-Za-z0-9])1[0-9]{10}(?![A-Za-z0-9])")
+# Phone matching never crosses newlines ([ \t-] only); handles parenthesized area codes,
+# hyphen/space formatted numbers, and plain 10+ digit numbers outside exempt date/time spans.
+_GENERIC_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:"
+    r"(?:\+[0-9]{1,3}[ \t-]?)?\([0-9]{2,4}\)[ \t-]?[0-9](?:[ \t-]?[0-9]){5,}"
+    r"|"
+    r"(?:\+[0-9]{1,3}[ \t-])?[0-9](?:[ \t-]?[0-9]){9,}"
+    r")"
+    r"(?![A-Za-z0-9])"
+)
+# Exact ISO date / time spans exempted from numeric PII matching (only the date/time span itself).
+_DATE_OR_TIME_RE = re.compile(
+    r"(?<![A-Za-z0-9])[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    r"(?:[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?(?![0-9])"
+    r"|"
+    r"(?<![A-Za-z0-9:])(?:[01]?[0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9](?:\.[0-9]{1,9})?)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?(?![0-9])"
+)
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-_BEARER_RE = re.compile(r"\bBearer[ \t]+[A-Za-z0-9._+/=-]{8,}(?![A-Za-z0-9._+/=-])")
+# Minimum 8-char suffix after sk-/rk- (11 chars total) is the smallest real format
+# that masks short provider/test keys and line-wrapped 8-char prefixes (e.g.
+# "sk-01234567\n89abcdef") while avoiding short non-secret labels like "sk-dev"
+# or "sk-local". Trailing "-" and "_" are permitted because base64url-encoded
+# sk-proj-/sk-ant- keys may end with either character.
 _API_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{14,}[A-Za-z0-9_](?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_-])(?:sk|rk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
 )
 _GITHUB_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_-])"
 )
 _AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")
-_SECRET_RES = (_PRIVATE_KEY_RE, _BEARER_RE, _API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE)
+# RFC 6750 b64token alphabet: ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" plus trailing "=".
+# Runs after prefixed API-key patterns so "token sk-..." masks the key and preserves the label.
+_AUTH_SCHEME_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+"
+    r"(?=[A-Za-z0-9._~+/=-]{4,})(?=[A-Za-z0-9._~+/-]*[A-Za-z0-9])"
+    r"[A-Za-z0-9._~+/-]+=*",
+    re.IGNORECASE,
+)
+_SECRET_RES = (_PRIVATE_KEY_RE, _API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE, _AUTH_SCHEME_RE)
+
+
+class PolicyError(ValueError):
+    """Invalid model policy configuration."""
 
 _DEFAULT_POLICY = {
     "endpoints": [
@@ -165,9 +204,19 @@ class RunBudget:
 
 class Policy:
     def __init__(self, document: dict):
+        if not isinstance(document, dict):
+            raise PolicyError("model policy must be a mapping")
+        endpoints_raw = document.get("endpoints")
+        if endpoints_raw is not None and not isinstance(endpoints_raw, list):
+            raise PolicyError("model policy 'endpoints' must be a list")
         self.document = document
         self.digest = sha256_canonical(document)
-        self.endpoints = list(document.get("endpoints") or [])
+        self.endpoints = list(endpoints_raw or [])
+        for entry in self.endpoints:
+            if not isinstance(entry, dict):
+                raise PolicyError("model policy endpoint entry must be a mapping")
+            if "text_f4" in entry:
+                _validate_text_f4_mode(entry["text_f4"], allow_none=True)
 
     def apply(
         self,
@@ -188,11 +237,8 @@ class Policy:
             if _is_loopback_endpoint(str(entry.get("base_url") or endpoint))
             else "enforce"
         )
-        explicit_mode = entry.get("text_f4")
-        if explicit_mode is None or explicit_mode == "":
-            mode = default_mode
-        else:
-            mode = "enforce" if explicit_mode == "enforce" else str(explicit_mode)
+        explicit_mode = _validate_text_f4_mode(entry.get("text_f4"), allow_none=True)
+        mode = default_mode if explicit_mode is None else explicit_mode
         redacted: list[str] = []
         hits = 0
         for text in texts:
@@ -218,9 +264,12 @@ def load_policy() -> Policy:
     raw = os.environ.get("OCTOPUS_KB_MODEL_POLICY")
     if raw is None or not raw.strip():
         return Policy(_DEFAULT_POLICY)
-    document = json.loads(raw)
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise PolicyError(f"invalid OCTOPUS_KB_MODEL_POLICY JSON: {exc}") from exc
     if not isinstance(document, dict):
-        raise ValueError("model policy must be a mapping")
+        raise PolicyError("model policy must be a mapping")
     return Policy(document)
 
 
@@ -243,17 +292,17 @@ def scan_text(value: str, mode: str) -> tuple[str, int]:
 
     Secret patterns are always enforced (masked) regardless of ``mode``.
     PII patterns are masked when ``mode == "enforce"`` and logged/counted only
-    when ``mode != "enforce"`` (``observe``).
+    when ``mode == "observe"``. Any other mode raises ``PolicyError``.
     """
-    secret_hits = _count_secret_hits(value)
-    secrets_redacted = _redact_secrets(value)
-    pii_hits = _count_pii_hits(secrets_redacted)
+    _validate_text_f4_mode(mode, allow_none=False)
+    secrets_redacted, secret_hits = _redact_secrets_with_count(value)
+    pii_redacted, pii_hits = _redact_pii_with_count(secrets_redacted)
     hits = secret_hits + pii_hits
-    if mode != "enforce":
+    if mode == "observe":
         if pii_hits > 0:
             _LOG.info("text_f4 observe: detected %d PII match(es); leaving PII unmasked", pii_hits)
         return secrets_redacted, hits
-    return _redact_pii(secrets_redacted), hits
+    return pii_redacted, hits
 
 
 def accounted_input(texts, schema, images, accounting: dict) -> int:
@@ -487,59 +536,85 @@ def _is_loopback_endpoint(endpoint: str) -> bool:
         return False
 
 
-def _is_generic_phone_match(match: re.Match[str], value: str) -> bool:
-    raw = match.group(0)
-    if not re.search(r"[ \t-]", raw):
-        return False
-    if _ISO_DATE_RE.search(raw):
-        return False
-    after = value[match.end() : match.end() + 4]
-    if _TIME_AFTER_RE.match(after):
-        return False
-    before = value[max(0, match.start() - 4) : match.start()]
-    if _TIME_BEFORE_RE.search(before):
-        return False
-    return True
+def _validate_text_f4_mode(value: object, *, allow_none: bool = False) -> str | None:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, str) and value in _VALID_TEXT_F4_MODES:
+        return value
+    raise PolicyError(
+        f"invalid text_f4 redaction mode {value!r}: expected exact 'observe' or 'enforce'"
+    )
+
+
+def _redact_secrets_with_count(value: str) -> tuple[str, int]:
+    redacted = value
+    hits = 0
+    for pattern in _SECRET_RES:
+        redacted, count = pattern.subn("[REDACTED_SECRET]", redacted)
+        hits += count
+    return redacted, hits
+
+
+def _redact_generic_phones(chunk: str) -> tuple[str, int]:
+    hits = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal hits
+        raw = match.group(0)
+        if sum("0" <= ch <= "9" for ch in raw) < 10:
+            return raw
+        hits += 1
+        return "[REDACTED_PHONE]"
+
+    return _GENERIC_PHONE_RE.sub(replace, chunk), hits
+
+
+def _redact_numeric_pii_chunk(chunk: str) -> tuple[str, int]:
+    redacted, id_hits = _CN_ID_RE.subn("[REDACTED_ID]", chunk)
+    redacted, card_hits = _BANK_CARD_RE.subn("[REDACTED_CARD]", redacted)
+    redacted, mobile_hits = _CN_MOBILE_RE.subn("[REDACTED_PHONE]", redacted)
+    redacted, phone_hits = _redact_generic_phones(redacted)
+    return redacted, id_hits + card_hits + mobile_hits + phone_hits
+
+
+def _redact_pii_with_count(value: str) -> tuple[str, int]:
+    after_email, email_hits = _EMAIL_RE.subn("[REDACTED_EMAIL]", value)
+    parts: list[str] = []
+    hits = email_hits
+    cursor = 0
+    for match in _DATE_OR_TIME_RE.finditer(after_email):
+        if match.start() > cursor:
+            seg, seg_hits = _redact_numeric_pii_chunk(after_email[cursor : match.start()])
+            parts.append(seg)
+            hits += seg_hits
+        parts.append(match.group(0))
+        cursor = match.end()
+    if cursor < len(after_email):
+        seg, seg_hits = _redact_numeric_pii_chunk(after_email[cursor:])
+        parts.append(seg)
+        hits += seg_hits
+    return "".join(parts), hits
 
 
 def _count_secret_hits(value: str) -> int:
-    return sum(len(pattern.findall(value)) for pattern in _SECRET_RES)
+    return _redact_secrets_with_count(value)[1]
 
 
 def _count_pii_hits(value: str) -> int:
-    hits = len(_EMAIL_RE.findall(value))
-    hits += len(_CN_ID_RE.findall(value))
-    hits += len(_CN_MOBILE_RE.findall(value))
-    hits += len(_BANK_CARD_RE.findall(value))
-    for match in _GENERIC_PHONE_RE.finditer(value):
-        if _is_generic_phone_match(match, value):
-            hits += 1
-    return hits
+    return _redact_pii_with_count(value)[1]
 
 
 def _count_hits(value: str) -> int:
-    return _count_secret_hits(value) + _count_pii_hits(_redact_secrets(value))
+    redacted, secret_hits = _redact_secrets_with_count(value)
+    return secret_hits + _redact_pii_with_count(redacted)[1]
 
 
 def _redact_pii(value: str) -> str:
-    redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", value)
-    redacted = _CN_ID_RE.sub("[REDACTED_ID]", redacted)
-    redacted = _CN_MOBILE_RE.sub("[REDACTED_PHONE]", redacted)
-    redacted = _GENERIC_PHONE_RE.sub(lambda m: _redact_phone(m, redacted), redacted)
-    return _BANK_CARD_RE.sub("[REDACTED_CARD]", redacted)
-
-
-def _redact_phone(match: re.Match[str], value: str) -> str:
-    if not _is_generic_phone_match(match, value):
-        return match.group(0)
-    return "[REDACTED_PHONE]"
+    return _redact_pii_with_count(value)[0]
 
 
 def _redact_secrets(value: str) -> str:
-    redacted = value
-    for pattern in _SECRET_RES:
-        redacted = pattern.sub("[REDACTED_SECRET]", redacted)
-    return redacted
+    return _redact_secrets_with_count(value)[0]
 
 
 def _image_tokens(image, accounting: dict) -> int:
