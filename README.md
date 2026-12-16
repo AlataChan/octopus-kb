@@ -210,9 +210,10 @@ export OCTOPUS_KB_MODEL_POLICY='{
 ```
 
 Policy format:
-- `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode (secrets are always masked; PII defaults to `"observe"` on loopback endpoints and `"enforce"` on remote endpoints).
+- `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode (secrets are always masked; PII defaults to `"observe"` on loopback endpoints and `"enforce"` on remote endpoints). Explicit `null` or non-string `text_f4` values fail closed, and setting `text_f4` inside `config.toml` is rejected (set `text_f4` in `OCTOPUS_KB_MODEL_POLICY` instead).
+- **Credential-free endpoint URLs:** `base_url` values in `config.toml` and `OCTOPUS_KB_MODEL_POLICY` must not contain URL userinfo (`user:pass@`) or credential query parameters (`key`, `token`, `secret`, `sig`, `auth`, `pass`, `cred`, case-insensitive). Credential-bearing URLs are rejected at load so credentials never reach HTTP client logs or diagnostics; pass API keys via `api_key_env` instead.
 - `budget` (optional): per-request `RunBudget` limits for `kb.propose` (`calls`, `input_tokens`, `output_tokens`, `images`, `gpu_seconds`). A fresh `RunBudget` is instantiated on each `propose` invocation, bounding prompt/output size and in-call retries rather than cumulative spend across separate runs. Omit to use the built-in default budget.
-- **Served-model equality:** `propose` requires a provider-reported response `model` to match the requested model exactly (if a provider omits `model` in the response, it defaults to the requested model). When a provider serves a different name (e.g., a dated snapshot like `gpt-4o-mini-2024-07-18`), the error reports both names and prints a sanitized `OCTOPUS_KB_MODEL_POLICY` snippet to allowlist the served model.
+- **Served-model equality:** `propose` requires a provider-reported response `model` to match the requested model exactly (if a provider omits `model` in the response, it defaults to the requested model). When a provider serves a different name (e.g., a dated snapshot like `gpt-4o-mini-2024-07-18`), the error reports both names and prints a sanitized `OCTOPUS_KB_MODEL_POLICY` snippet to allowlist the served model (malformed provider-reported model names are replaced with `<invalid served model name>`).
 
 Prompts are packaged resources — at runtime `propose` loads `src/octopus_kb_compound/_prompts/propose.md` via `importlib.resources` (the repo-root `prompts/propose.md` is a reference mirror, not read directly at runtime).
 
@@ -344,7 +345,7 @@ These settings come from the deployment, not from a request:
 
 An identical replayed `propose` returns the stored proposal with `replayed: true` and does not call the transport. A different body under the same id is still a collision.
 
-Write paths (`validate --apply` and `inbox --accept`) require lineage and a valid approval when a proposal's source is parser-managed (from an activated revision under `.octopus-kb/revisions/`); unledgered local sources, `migrate`, and the other legacy mutation commands stay ungated and are reported `unledgered`.
+Write paths (`validate --apply` and `inbox --accept`) require valid lineage and may require approval, depending on the activation authority (for example, reviewer-approved vs verifier-attested activation), when a proposal's source is parser-managed (from an activated revision under `.octopus-kb/revisions/`); unledgered local sources, `migrate`, and the other legacy mutation commands stay ungated and are reported `unledgered`.
 
 > **Known limitation (Gov-auth, frozen per D1):** A signed `publish` approval that activates a revision also authorizes applying proposals derived from that revision, and approval verification checks `expires_at` without checking `issued_at`. Hardening this scope is deferred until after v0.8.
 
