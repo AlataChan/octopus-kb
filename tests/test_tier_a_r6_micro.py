@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +14,7 @@ from unittest.mock import patch
 import pytest
 
 import octopus_kb_compound.apply as a
-from octopus_kb_compound import audit, inbox
+from octopus_kb_compound import audit, cli, inbox, txn
 from tests.test_a2_create_and_write_containment import _create_op
 from tests.test_apply import _append_log_proposal, _seed, _write_proposal
 
@@ -214,3 +218,61 @@ def test_m2_legacy_cleanup_validates_both_subtrees_before_deleting(tmp_path, has
     assert done.status == "already_rolled_back" and done.cleanup_pending is False
     assert not (tree / "backup").exists() and not (tree / "new").exists()
     assert audit.find_open_transaction(v) is None
+
+
+# --- M3: shell-safe recover command ---
+
+
+@pytest.mark.parametrize("state", ["pending", "cleanup"])
+def test_m3_printed_recover_cmd_shell_safe_for_spaces_cjk_and_leading_hyphen(tmp_path, capsys, state):
+    """M3: printed recover command with space+CJK vault and `-draft` ID executes cleanly via bash -c."""
+    v, k, p = _start(tmp_path / "Team docs 中文")
+    p["id"] = "-draft"
+    p2 = dict(p, id="p2")
+    f2 = _write_proposal(v, p2)
+
+    if state == "pending":
+        _fail(v, p)
+    else:
+        with patch.object(txn, "record_apply", side_effect=OSError("pause cleanup")):
+            assert a.apply_proposal(v, p).cleanup_pending is True
+
+    rc = cli.main(["validate", str(f2), "--vault", str(v), "--apply"])
+    err = capsys.readouterr().err
+    assert rc == 2
+
+    match = re.search(r"run (octopus-kb recover .*) first", err)
+    assert match is not None, err
+    printed_cmd = match.group(1)
+    expected_cmd = f"octopus-kb recover --vault {shlex.quote(str(v.resolve()))} -- {shlex.quote('-draft')}"
+    assert printed_cmd == expected_cmd
+
+    # audit.write_pending uses the exact same shell-safe recover command
+    with pytest.raises(a.ValidateInputError) as exc_info:
+        audit.write_pending(v, "p3", {"created": [], "modified": [], "staging_path": ".octopus-kb/txn/p3"}, p["source"])
+    assert expected_cmd in str(exc_info.value)
+
+    # Execute the exact printed string through bash -c against the live CLI module
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir(exist_ok=True)
+    shim = shim_dir / "octopus-kb"
+    shim.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m octopus_kb_compound.cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+    src_dir = str(Path(cli.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = f"{src_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+
+    proc = subprocess.run(["bash", "-c", printed_cmd], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, (printed_cmd, proc.stdout, proc.stderr)
+    assert audit.find_open_transaction(v) is None
+    if state == "pending":
+        assert (v / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    else:
+        assert b"hello" in (v / "wiki" / "LOG.md").read_bytes()
+
+    recover_help = cli.build_parser()._subparsers._group_actions[0].choices["recover"].format_help()
+    assert "--vault VAULT" in recover_help and "-- proposal_id" in recover_help

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import tempfile
 from datetime import UTC, datetime
@@ -40,6 +41,11 @@ _HARDLINK_FALLBACK_ERRNOS = frozenset(
         errno.EXDEV,
     )
 )
+
+
+def format_recover_cmd(vault: Path | str, proposal_id: str) -> str:
+    """Return a shell-safe ``octopus-kb recover`` command for ``vault`` and ``proposal_id``."""
+    return f"octopus-kb recover --vault {shlex.quote(str(vault))} -- {shlex.quote(proposal_id)}"
 
 
 def is_legacy_filename(audit_path: Path | str) -> bool:
@@ -363,7 +369,7 @@ def write_pending(
             raise ValidateInputError(f"orphan_transaction:{oid}")
         raise ValidateInputError(
             f"vault_has_open_transaction:{oid} "
-            f"(status={open_txn['status']}; run octopus-kb recover {oid} --vault {root} first)"
+            f"(status={open_txn['status']}; run {format_recover_cmd(root, oid)} first)"
         )
     existing = find_entry(root, proposal_id)
     if existing is not None:

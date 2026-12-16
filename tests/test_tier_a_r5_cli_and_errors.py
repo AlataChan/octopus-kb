@@ -6,6 +6,7 @@ import errno
 import inspect
 import json
 import os
+import shlex
 from pathlib import Path
 from unittest.mock import patch
 
@@ -62,7 +63,7 @@ def test_public_gate_actionable_command_and_consistent_exit_codes(tmp_path, caps
     assert rc_dry == 2
     assert rc_apply == 2
     assert rc_accept == 2
-    expected_cmd = f"octopus-kb recover p1 --vault {v.resolve()}"
+    expected_cmd = f"octopus-kb recover --vault {shlex.quote(str(v.resolve()))} -- p1"
     assert expected_cmd in capsys_mid.err
     assert "run kb recover" not in capsys_mid.err
 

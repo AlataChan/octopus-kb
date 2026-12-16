@@ -146,7 +146,7 @@ def require_no_open_transaction(root: Path) -> None:
             raise _orphan_txn_error(root, oid)
         raise ValidateInputError(
             f"vault_has_open_transaction:{oid} "
-            f"(status={open_txn['status']}; run octopus-kb recover {oid} --vault {root} first)"
+            f"(status={open_txn['status']}; run {audit.format_recover_cmd(root, oid)} first)"
         )
 
 

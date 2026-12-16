@@ -143,8 +143,15 @@ def build_parser() -> argparse.ArgumentParser:
     validate_parser.add_argument("--approval", type=Path)
     validate_parser.add_argument("--json", action="store_true")
 
-    recover_parser = subparsers.add_parser("recover", help="Recover a proposal apply interrupted mid-commit.")
-    recover_parser.add_argument("proposal_id")
+    recover_parser = subparsers.add_parser(
+        "recover",
+        help="Recover a proposal apply interrupted mid-commit.",
+        usage="octopus-kb recover [-h] --vault VAULT [--force-legacy] -- proposal_id",
+    )
+    recover_parser.add_argument(
+        "proposal_id",
+        help="Proposal ID to recover (pass after `--` if it starts with `-`).",
+    )
     recover_parser.add_argument("--vault", required=True, type=Path)
     recover_parser.add_argument(
         "--force-legacy",
