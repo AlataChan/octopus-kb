@@ -298,6 +298,11 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
    - Add a `created_at` format check.
    - Add a propose input-size limit that defers with a clear reason.
 6. **Remaining fixes.** R10.3-4 (qualified part titles, combined-path provenance), R14.2-4, migrate defaults and `exclude_globs`, Gov-perf `st_nlink` short-circuit.
+**Execution note (Cla, Architect · 2026-12-16).** v0.7 ships in two batches.
+- **Batch 1 (text correctness):** items 1, 3 and 4, plus two v0.6.2 carry-overs from the final review: refuse an older `pending` legacy audit when a later closed attempt is visible, and refuse matching `applied` log rows whose `attempt` is not a positive integer.
+- **Batch 2:** items 2, 5 and 6, plus R2.4b.
+- **Correction to item 1:** PyYAML drops comments, so frontmatter that contains comments keeps refusing rewrites (the A5 guard stays for that case). The guard is retired only for the shapes the codec round-trips.
+
 7. **Optional, not committed:** a deterministic heading-based `split-raw` for long documents (proposed in B). It ships only if a real large-document sample shows that A5's input limit makes the daily workflow unusable. This matches the 2026-11-09 guidance on long-document splitting (4–6 days, its own phase).
 
 ## 5. v0.8: Retrieval and eval honesty (estimate 2 days)
@@ -372,6 +377,7 @@ Total: about 11.5–13.5 engineer-days across all three releases (including the 
    - `controls.py`: phone regex, secret patterns and default policy (B3)
    - `approvals.py`: strict `_b64decode` (Gov-b64)
    - `envelope.py`: link and hard-link refusal on its write paths only, namely `revisions/`, `activations/`, `staging/` and the `active/` pointer's temporary file (D10, v0.6.2)
+   - `lineage.py`: the Gov-perf `st_nlink < 2` short-circuit in `_managed_by_inode` (§2.6, v0.7)
    
    Pinned contract digests (`tests/fixtures/phase1c/DIGESTS.json`, phase2a verification vectors) must not change.
 
