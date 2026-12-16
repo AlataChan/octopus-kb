@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from octopus_kb_compound import cli, envelope as envelope_mod, ingest
+from octopus_kb_compound import cli, envelope as envelope_mod, ingest, txn
 from octopus_kb_compound.proposals import ValidateInputError
 from tests.test_apply import _seed
 from tests.test_phase2a_lineage import NOW, VAULT_ID, _bundle, ingest_envelope, world  # noqa: F401
@@ -152,21 +153,22 @@ def test_v4_inverted_envelope_writes_refuse_preexisting_links(world, target_kind
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_w3_inverted_nested_raw_ancestor(tmp_path, explicit):
-    """Inverted test_nested_raw_ancestor: nested raw/ ancestor symlink is refused even without vault=."""
+    """Inverted test_nested_raw_ancestor: nested raw/ without vault= requires vault; explicit vault refuses symlink."""
     v = _seed(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
     (v / "raw" / "link").symlink_to(outside)
     dest = v / "raw" / "link" / "child" / "grandchild"
     kwargs = {"vault": v} if explicit else {}
+    expected = r"control_tree_unsafe" if explicit else r"ingest_vault_required"
 
-    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+    with pytest.raises(ValidateInputError, match=expected):
         ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, dest, **kwargs)
     assert list(outside.iterdir()) == []
 
 
 def test_w3_nested_ingest_derives_octopus_kb_root_and_defeats_decoy_marker(tmp_path):
-    """Without vault=, derive nearest .octopus-kb/ ancestor and reject symlinks even if target has .octopus-kb/."""
+    """Nested destination without vault= raises ingest_vault_required; explicit vault= defeats decoy .octopus-kb/."""
     v = _seed(tmp_path)
     (v / ".octopus-kb").mkdir(parents=True, exist_ok=True)
     outside = tmp_path / "outside"
@@ -175,39 +177,176 @@ def test_w3_nested_ingest_derives_octopus_kb_root_and_defeats_decoy_marker(tmp_p
     (v / "custom" / "link").symlink_to(outside)
     dest = v / "custom" / "link" / "child" / "grandchild"
 
-    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
         ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, dest)
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, dest, vault=v)
     assert not (outside / "child" / "grandchild").exists()
 
 
 def test_w3_nested_without_trusted_root_fails_closed_while_single_level_and_valid_nested_work(tmp_path):
-    """Nested destinations without any trusted vault root fail closed; single-level and real in-vault nested work."""
-    # Nested destination with no .octopus-kb/ and no raw/ fails closed before creating anything
+    """L5: without vault=, only single-level <parent>/raw is accepted; nested requires explicit vault=."""
     orphan_nested = tmp_path / "plain" / "child" / "grandchild"
-    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
         ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, orphan_nested)
     assert not (tmp_path / "plain").exists()
 
-    # Nested through symlink with no vault marker also fails closed
     outside = tmp_path / "outside"
     outside.mkdir()
     (tmp_path / "link").symlink_to(outside)
-    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
         ingest.generate_raw_page("test", {"title": "demo", "ingest_method": "test"}, tmp_path / "link" / "a" / "b")
     assert list(outside.iterdir()) == []
 
-    # Existing single-level call keeps working (both non-raw existing parent and raw/)
-    single = ingest.generate_raw_page("hello", {"title": "single", "ingest_method": "test"}, tmp_path / "notes")
-    assert single == tmp_path / "notes" / "single.md"
+    # Non-raw single-level destination without vault= is also rejected
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
+        ingest.generate_raw_page("hello", {"title": "single", "ingest_method": "test"}, tmp_path / "notes")
+    assert not (tmp_path / "notes").exists()
+
+    # Single-level call directly inside raw/ without vault= keeps working
+    v = _seed(tmp_path / "vault")
+    single = ingest.generate_raw_page("hello", {"title": "single", "ingest_method": "test"}, v / "raw")
+    assert single == v / "raw" / "single.md"
     assert single.is_file()
 
-    # Valid real nested destination under vault/raw/ without vault= works cleanly
-    v = _seed(tmp_path / "vault")
+    # Nested destination under vault/raw/ without vault= raises ingest_vault_required, while explicit vault= succeeds
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
+        ingest.generate_raw_page(
+            "nested body", {"title": "nested", "ingest_method": "test"}, v / "raw" / "sub" / "deep"
+        )
+    assert not (v / "raw" / "sub").exists()
+
     nested_ok = ingest.generate_raw_page(
-        "nested body", {"title": "nested", "ingest_method": "test"}, v / "raw" / "sub" / "deep"
+        "nested body", {"title": "nested", "ingest_method": "test"}, v / "raw" / "sub" / "deep", vault=v
     )
     assert nested_ok == v / "raw" / "sub" / "deep" / "nested.md"
     assert nested_ok.is_file()
+
+
+@pytest.mark.parametrize("kind", ["nomarker", "decoy", "raw_alias", "raw", "outer_marker", "explicit", "lstat_eio"])
+def test_l5_inverted_root_inference_all_variants(tmp_path, kind, monkeypatch):
+    """Inverted test_root_inference (all variants): nested without vault= raises ingest_vault_required."""
+    v = _seed(tmp_path)
+    outside = tmp_path / "outside"
+    child = outside / "existing"
+    child.mkdir(parents=True)
+    if kind in ("decoy", "outer_marker", "lstat_eio", "raw", "raw_alias"):
+        (child / ".octopus-kb").mkdir()
+    if kind in ("outer_marker", "lstat_eio"):
+        (v / ".octopus-kb").mkdir()
+    parent = v / ("raw" if kind in ("raw", "raw_alias") else "custom")
+    parent.mkdir(exist_ok=True)
+    link = parent / "jump"
+    link.symlink_to(outside)
+    if kind == "raw_alias":
+        if not (v / "RAW").exists():
+            pytest.skip("case-sensitive disk")
+        link = v / "RAW" / "jump"
+    dest = link / "existing" / "nested"
+
+    if kind == "lstat_eio":
+        orig = os.lstat
+
+        def error(path, *args, **kw):
+            if Path(path) == link:
+                raise OSError(errno.EIO, "read failed")
+            return orig(path, *args, **kw)
+
+        monkeypatch.setattr(os, "lstat", error)
+
+    expected = r"control_tree_unsafe" if kind == "explicit" else r"ingest_vault_required"
+    kwargs = {"vault": v} if kind == "explicit" else {}
+    with pytest.raises(ValidateInputError, match=expected):
+        ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, dest, **kwargs)
+    assert not (child / "nested").exists()
+
+
+def test_l5_nested_trailing_raw_and_symlinked_raw_without_vault_refused(tmp_path):
+    """L5: nested destinations ending in /raw under a vault or raw/, and symlinked raw/, refuse without vault=."""
+    v = _seed(tmp_path)
+    (v / ".octopus-kb").mkdir(exist_ok=True)
+    outside = tmp_path / "outside"
+    (outside / "existing").mkdir(parents=True)
+    (v / "custom").mkdir()
+    (v / "custom" / "jump").symlink_to(outside)
+    (v / "raw" / "jump").symlink_to(outside)
+
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
+        ingest.generate_raw_page(
+            "note", {"title": "demo", "ingest_method": "test"}, v / "custom" / "jump" / "existing" / "raw"
+        )
+    with pytest.raises(ValidateInputError, match=r"ingest_vault_required"):
+        ingest.generate_raw_page(
+            "note", {"title": "demo", "ingest_method": "test"}, v / "raw" / "jump" / "existing" / "raw"
+        )
+    assert not (outside / "existing" / "raw").exists()
+
+    # Symlinked single-level raw/ without vault= refuses with control_tree_unsafe
+    v2 = _seed(tmp_path / "symraw")
+    (v2 / "raw").rename(v2 / "raw_orig")
+    (v2 / "raw").symlink_to(outside)
+    with pytest.raises(ValidateInputError, match=r"control_tree_unsafe"):
+        ingest.generate_raw_page("note", {"title": "demo", "ingest_method": "test"}, v2 / "raw")
+    assert not (outside / "demo.md").exists()
+
+
+def test_l7_inverted_no_umask_call_and_kernel_masked_temp_create(tmp_path, monkeypatch):
+    """Inverted test_process_umask_change: ingest never calls os.umask and opens temp with O_EXCL|O_NOFOLLOW 0666."""
+    assert not hasattr(txn, "default_create_mode")
+    v = _seed(tmp_path)
+    prior = os.umask(0o022)
+    ordinary = tmp_path / "other"
+    seen_opens: list[tuple[int, int]] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        p = Path(path)
+        if p.parent == (v / "raw").resolve() and p.name.endswith(".tmp"):
+            mode_arg = args[0] if args else kwargs.get("mode", 0o777)
+            seen_opens.append((flags, mode_arg))
+            ordinary.write_bytes(b"test")
+        return real_open(path, flags, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(os, "umask", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("os.umask called")))
+        monkeypatch.setattr(os, "open", spy_open)
+        out = ingest.generate_raw_page("body", {"title": "demo", "ingest_method": "test"}, v / "raw", vault=v)
+        assert stat.S_IMODE(out.stat().st_mode) == 0o644
+        assert stat.S_IMODE(ordinary.stat().st_mode) == 0o644
+    finally:
+        monkeypatch.undo()
+        os.umask(prior)
+
+    assert len(seen_opens) == 1
+    flags, mode_arg = seen_opens[0]
+    assert flags & os.O_CREAT
+    assert flags & os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        assert flags & os.O_NOFOLLOW
+    assert mode_arg == 0o666
+
+
+@pytest.mark.parametrize("mask", [0, 0o002, 0o022, 0o027, 0o077, 0o177])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_l7_mode_and_limit_all_masks_and_fallback(tmp_path, mask, fallback, monkeypatch):
+    """Keep test_mode_and_limit passing across all 6 masks and both hardlink and O_EXCL fallback paths."""
+    v = _seed(tmp_path)
+    raw = v / "raw"
+    if fallback:
+        monkeypatch.setattr(
+            os,
+            "link",
+            lambda *a, **kw: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "no link")),
+        )
+    oldmask = os.umask(mask)
+    try:
+        for n in (248, 252):
+            p = ingest.generate_raw_page("test", {"title": "a" * n, "ingest_method": "test"}, raw, vault=v)
+            assert len(p.name) == n + 3
+            assert stat.S_IMODE(p.stat().st_mode) == (0o666 & ~mask)
+        assert not list(raw.glob("*.tmp"))
+    finally:
+        os.umask(oldmask)
 
 
 @pytest.mark.parametrize("mask", [0o022, 0o077, 0o002])

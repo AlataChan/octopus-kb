@@ -535,25 +535,19 @@ def _read_regular_nofollow(path: Path) -> tuple[os.stat_result, bytes] | None | 
     return fst_before, data
 
 
-_UMASK_LOCK = threading.Lock()
-
-
-def default_create_mode() -> int:
-    """Return the POSIX mode an ordinary file create would produce (``0o666 & ~umask``)."""
-    with _UMASK_LOCK:
-        mask = os.umask(0o077)
-        os.umask(mask)
-    return 0o666 & ~mask
-
-
-def _create_short_temp_file(directory: Path, prefix: str) -> tuple[int, Path]:
+def _create_short_temp_file(
+    directory: Path,
+    prefix: str,
+    *,
+    create_mode: int = 0o600,
+) -> tuple[int, Path]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     for _ in range(128):
         candidate = directory / f"{prefix}{secrets.token_hex(4)}.tmp"
         try:
-            fd = os.open(candidate, flags, 0o600)
+            fd = os.open(candidate, flags, create_mode)
         except FileExistsError:
             continue
         return fd, candidate
@@ -566,7 +560,7 @@ def guarded_replace(
     data: bytes,
     *,
     temp_prefix: str | None = None,
-    mode: int | None = None,
+    create_mode: int | None = None,
 ) -> MutationOutcome:
     """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
 
@@ -574,12 +568,15 @@ def guarded_replace(
     before ``os.replace`` / ``os.link``, then fsync ``path.parent``.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    if temp_prefix is not None:
-        fd, tmp_path = _create_short_temp_file(path.parent, temp_prefix)
+    open_mode = 0o600 if create_mode is None else create_mode
+    if temp_prefix is not None or create_mode is not None:
+        fd, tmp_path = _create_short_temp_file(
+            path.parent, temp_prefix or ".okb-", create_mode=open_mode
+        )
     else:
         stem_prefix = f".{path.stem}."
         if len(stem_prefix.encode("utf-8")) > 200:
-            fd, tmp_path = _create_short_temp_file(path.parent, ".okb-")
+            fd, tmp_path = _create_short_temp_file(path.parent, ".okb-", create_mode=open_mode)
         else:
             fd, tmp_name = tempfile.mkstemp(prefix=stem_prefix, suffix=".tmp", dir=path.parent)
             tmp_path = Path(tmp_name)
@@ -588,8 +585,6 @@ def guarded_replace(
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            if mode is not None:
-                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
         tmp_stat = os.lstat(tmp_path)
 
