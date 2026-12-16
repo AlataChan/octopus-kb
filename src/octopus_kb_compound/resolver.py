@@ -41,6 +41,7 @@ _CONTROL_WRITE_NAMESPACES = (
     "proposals",
     "interpretations",
     "part-propose",
+    "legacy-quarantine",
 )
 _CONTROL_INPLACE_NAMESPACES = frozenset({"locks", "lineage"})
 
@@ -611,10 +612,11 @@ def check_control_tree(root: str | Path) -> None:
     """Verify integrity of every writable ``.octopus-kb`` namespace using ``lstat``.
 
     Walks txn, audit, inbox, rejections, deferred, locks, lineage, proposals,
-    interpretations, part-propose, and the leaf ``apply-log.jsonl`` without
-    following links. Leaves ``revisions/``, ``staging/``, and ``activations/``
-    untouched because they hold frozen envelope evidence. Restarts once if a
-    cooperating process removes a directory during an unlocked walk.
+    interpretations, part-propose, legacy-quarantine, and the leaf
+    ``apply-log.jsonl`` without following links. Leaves ``revisions/``,
+    ``staging/``, and ``activations/`` untouched because they hold frozen
+    envelope evidence. Restarts once if a cooperating process removes a
+    directory during an unlocked walk.
     """
     vault_real = Path(root).resolve()
     meta = vault_real / MANAGED_DIR

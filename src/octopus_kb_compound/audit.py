@@ -570,9 +570,9 @@ def write_pending(
     if open_txn is not None:
         oid = open_txn["proposal_id"]
         if open_txn.get("status") == "orphan":
-            raise ValidateInputError(f"orphan_transaction:{oid}")
+            raise ValidateInputError(f"orphan_transaction:{oid} (see docs/recovery.md)")
         if open_txn.get("status") == "legacy_txn_ambiguous":
-            raise ValidateInputError(f"legacy_txn_ambiguous:{oid}")
+            raise ValidateInputError(f"legacy_txn_ambiguous:{oid} (see docs/recovery.md)")
         raise ValidateInputError(
             f"vault_has_open_transaction:{oid} "
             f"(status={open_txn['status']}; run {format_recover_cmd(root, oid)} first)"

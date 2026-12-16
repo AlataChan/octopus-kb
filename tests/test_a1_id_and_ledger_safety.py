@@ -415,7 +415,10 @@ def test_f1_hash_guarded_recovery_refuses_user_edit_to_modified_file(tmp_path):
     assert res.status == "rolled_back_with_conflicts"
     assert any(c["path"] == rel for c in res.conflicts)
     assert target.read_bytes() == user_edited_bytes
-    assert (txn / "backup" / rel).read_bytes() == before_bytes
+    assert not txn.exists()
+    quarantined = vault / ".octopus-kb" / "legacy-quarantine" / f"{pid}.1"
+    assert (quarantined / "backup" / rel).read_bytes() == before_bytes
+    assert (quarantined / "new" / rel).read_bytes() == after_bytes
     assert json.loads(audit_file.read_text(encoding="utf-8"))["status"] == "rolled_back_with_conflicts"
 
     # Control: when target has after_bytes, recovery restores before_bytes

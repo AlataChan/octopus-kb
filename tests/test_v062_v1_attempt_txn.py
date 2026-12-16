@@ -685,3 +685,459 @@ def test_w2_independent_numbered_orphan_stays_preserved_separately(tmp_path):
     assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     open_after = audit.find_open_transaction(v)
     assert open_after is not None and open_after["status"] == "orphan" and open_after["proposal_id"] == "p1.a1"
+
+
+@pytest.mark.parametrize("case", ["same", "different"])
+@pytest.mark.parametrize("driver", ["library", "cli"])
+def test_l1_l2_inverted_stale_with_and_without_user_edit(tmp_path, case, driver, capsys):
+    """Inverted test_stale_with_and_without_user_edit: identical retry never deletes retry backup."""
+    v = _seed(tmp_path / f"{case}-{driver}")
+    k = v / ".octopus-kb"
+    p = _append_log_proposal()
+    page = v / "wiki" / "LOG.md"
+    a1_before = b"# Log\n"
+    a1_after = b"# Log\n2026-04-18: hello\n"
+    if case == "same":
+        a2_before = a1_before
+        a2_after = a1_after
+    else:
+        a2_before = b"# Log\nUser edit\n"
+        a2_after = b"# Log\nUser edit\n2026-04-18: hello\n"
+
+    txn_dir = k / "txn" / "p1"
+    (txn_dir / "backup" / "wiki").mkdir(parents=True)
+    (txn_dir / "backup" / "wiki" / "LOG.md").write_bytes(a2_before)
+    (txn_dir / "new" / "wiki").mkdir(parents=True)
+    (txn_dir / "new" / "wiki" / "LOG.md").write_bytes(a2_after)
+    page.write_bytes(a2_after)
+
+    a1_path = k / "audit" / "p1.a1.json"
+    a2_path = k / "audit" / "p1.a2.json"
+    _write_v061_audit(
+        a1_path,
+        proposal_id="p1",
+        attempt=1,
+        status="rolled_back",
+        source=p["source"],
+        before=a1_before,
+        after=a1_after,
+        cleanup_pending=False,
+    )
+    a1_current = a1_path.read_bytes()
+    _write_v061_audit(
+        a2_path,
+        proposal_id="p1",
+        attempt=2,
+        status="pending",
+        source=p["source"],
+        before=a2_before,
+        after=a2_after,
+    )
+    a2_held = a2_path.read_bytes()
+    a2_path.unlink()
+    _write_v061_audit(
+        a1_path,
+        proposal_id="p1",
+        attempt=1,
+        status="rolled_back",
+        source=p["source"],
+        before=a1_before,
+        after=a1_after,
+        cleanup_pending=True,
+    )
+
+    if driver == "library":
+        with pytest.raises(a.ValidateInputError) as exc_info:
+            a.recover_proposal("p1", v)
+        msg = str(exc_info.value)
+        assert "legacy_txn_ownership_unproven:p1" in msg
+        assert "docs/recovery.md" in msg
+    else:
+        rc = cli.main(["recover", "p1", "--vault", str(v)])
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "legacy_txn_ownership_unproven:p1" in err
+        assert "docs/recovery.md" in err
+
+    # Retry evidence, cleanup marker, and live page all survive intact
+    assert (txn_dir / "backup" / "wiki" / "LOG.md").read_bytes() == a2_before
+    assert (txn_dir / "new" / "wiki" / "LOG.md").read_bytes() == a2_after
+    assert _load(a1_path).get("cleanup_pending") is True
+    assert page.read_bytes() == a2_after
+
+    # Once current audits arrive, recovery rolls back attempt 2 and quarantines txn/p1 intact
+    a1_path.write_bytes(a1_current)
+    a2_path.write_bytes(a2_held)
+    if driver == "library":
+        res = a.recover_proposal("p1", v)
+        assert res.status == "rolled_back" and res.cleanup_pending is False
+    else:
+        assert cli.main(["recover", "p1", "--vault", str(v)]) == 0
+    assert page.read_bytes() == a2_before
+    assert not txn_dir.exists()
+    quarantined = k / "legacy-quarantine" / "p1.1"
+    assert (quarantined / "backup" / "wiki" / "LOG.md").read_bytes() == a2_before
+    assert (quarantined / "new" / "wiki" / "LOG.md").read_bytes() == a2_after
+    assert audit.find_open_transaction(v) is None
+
+
+def test_l1_quarantine_preserves_evidence_increments_n_fsyncs_and_checked_as_namespace(tmp_path):
+    """L1: legacy bare terminal cleanup quarantines intact, increments n, fsyncs both parents, and is not open."""
+    from octopus_kb_compound import resolver
+
+    v, k, p = _start(tmp_path)
+    before = b"# Log\n"
+    after = b"# Log\n2026-04-18: hello\n"
+    txn_dir = k / "txn" / "p1"
+    a1_path = k / "audit" / "p1.a1.json"
+
+    def _plant_bare(status: str, *, conflicts: list[dict[str, str]] | None = None) -> None:
+        (txn_dir / "backup" / "wiki").mkdir(parents=True)
+        (txn_dir / "backup" / "wiki" / "LOG.md").write_bytes(before)
+        (txn_dir / "new" / "wiki").mkdir(parents=True)
+        (txn_dir / "new" / "wiki" / "LOG.md").write_bytes(after)
+        _write_v061_audit(
+            a1_path,
+            proposal_id="p1",
+            attempt=1,
+            status=status,
+            source=p["source"],
+            before=before,
+            after=after,
+            cleanup_pending=True,
+            conflicts=conflicts,
+        )
+
+    # 1. Applied terminal cleanup -> legacy-quarantine/p1.1 (fsyncs both parents)
+    (v / "wiki" / "LOG.md").write_bytes(after)
+    _plant_bare("applied")
+    fsynced: list[Path] = []
+    real_fsync = txn.fsync_dir
+
+    def spy_fsync(directory: Path) -> None:
+        fsynced.append(Path(directory).resolve())
+        real_fsync(directory)
+
+    with patch.object(txn, "fsync_dir", spy_fsync):
+        res1 = a.recover_proposal("p1", v)
+    assert res1.status == "already_applied" and res1.cleanup_pending is False
+    assert not txn_dir.exists()
+    q1 = k / "legacy-quarantine" / "p1.1"
+    assert (q1 / "backup" / "wiki" / "LOG.md").read_bytes() == before
+    assert (q1 / "new" / "wiki" / "LOG.md").read_bytes() == after
+    assert (k / "legacy-quarantine").resolve() in fsynced
+    assert (k / "txn").resolve() in fsynced
+
+    # 2. Rolled-back terminal cleanup -> increments to legacy-quarantine/p1.2
+    (v / "wiki" / "LOG.md").write_bytes(before)
+    _plant_bare("rolled_back")
+    res2 = a.recover_proposal("p1", v)
+    assert res2.status == "already_rolled_back" and res2.cleanup_pending is False
+    q2 = k / "legacy-quarantine" / "p1.2"
+    assert (q2 / "backup" / "wiki" / "LOG.md").read_bytes() == before
+    assert (q2 / "new" / "wiki" / "LOG.md").read_bytes() == after
+
+    # 3. Conflict terminal cleanup -> quarantines WHOLE folder to p1.3 (neither new/ nor backup/ deleted)
+    (v / "wiki" / "LOG.md").write_bytes(b"# Log\nUser conflict\n")
+    _plant_bare("rolled_back_with_conflicts", conflicts=[{"path": "wiki/LOG.md", "reason": "changed_since_txn"}])
+    res3 = a.recover_proposal("p1", v)
+    assert res3.status == "rolled_back_with_conflicts" and res3.cleanup_pending is False
+    q3 = k / "legacy-quarantine" / "p1.3"
+    assert (q3 / "backup" / "wiki" / "LOG.md").read_bytes() == before
+    assert (q3 / "new" / "wiki" / "LOG.md").read_bytes() == after
+
+    # 4. legacy-quarantine/ is ignored by open-txn scan and allows normal scoped applies (which still delete)
+    assert audit.find_open_transaction(v) is None
+    p2 = dict(p, id="p2")
+    _fail(v, p2)
+    assert a.recover_proposal("p2", v).status == "rolled_back"
+    assert not (k / "txn" / "p2.a1").exists()
+    assert not (k / "legacy-quarantine" / "p2.1").exists()
+
+    # 5. check_control_tree treats legacy-quarantine/ like other writable namespaces
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (q1 / "evil_link").symlink_to(outside)
+    with pytest.raises(a.ValidateInputError, match=r"control_tree_unsafe"):
+        resolver.check_control_tree(v)
+
+
+@pytest.mark.parametrize("mode", ["same_hash_new_inode", "same_inode_edited_bytes", "unrelated_new_file"])
+def test_l2_stale_rollback_created_page_check_inode_and_hash(tmp_path, mode):
+    """L2: legacy rolled-back cleanup refuses if created page exists with recorded inode or after-hash."""
+    v = _seed(tmp_path / mode)
+    k = v / ".octopus-kb"
+    p = _append_log_proposal()
+    rel = "wiki/New.md"
+    staged_bytes = b"---\ntitle: New\n---\nbody\n"
+    after_sha = _sha256(staged_bytes)
+
+    target = v / rel
+    target.write_bytes(staged_bytes)
+    orig_st = target.stat()
+
+    txn_dir = k / "txn" / "p1"
+    (txn_dir / "backup").mkdir(parents=True)
+    (txn_dir / "new" / "wiki").mkdir(parents=True)
+    (txn_dir / "new" / rel).write_bytes(staged_bytes)
+
+    a1_path = k / "audit" / "p1.a1.json"
+    a1_path.parent.mkdir(parents=True, exist_ok=True)
+    a1_path.write_text(
+        json.dumps(
+            {
+                "proposal_id": "p1",
+                "attempt": 1,
+                "status": "rolled_back",
+                "cleanup_pending": True,
+                "created_at": "2026-12-16T20:16:01Z",
+                "source": p["source"],
+                "applied_pages": [rel],
+                "created": [rel],
+                "modified": [],
+                "staging_path": ".octopus-kb/txn/p1",
+                "file_hashes": {rel: {"before_sha256": None, "after_sha256": after_sha}},
+                "created_inodes": {rel: {"st_dev": orig_st.st_dev, "st_ino": orig_st.st_ino}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    if mode == "same_hash_new_inode":
+        # Replace with a fresh file (new inode, same after-hash) -> simulates identical retry
+        other = tmp_path / "fresh.md"
+        other.write_bytes(staged_bytes)
+        other.replace(target)
+        assert target.stat().st_ino != orig_st.st_ino
+    elif mode == "same_inode_edited_bytes":
+        # Overwrite in place so inode stays identical while bytes differ
+        with open(target, "wb") as handle:
+            handle.write(b"---\ntitle: New\n---\nuser edit\n")
+        assert target.stat().st_ino == orig_st.st_ino
+    else:
+        other = tmp_path / "user_new.md"
+        other.write_bytes(b"---\ntitle: User\n---\ndifferent\n")
+        other.replace(target)
+        assert target.stat().st_ino != orig_st.st_ino
+
+    if mode in ("same_hash_new_inode", "same_inode_edited_bytes"):
+        with pytest.raises(a.ValidateInputError) as exc_info:
+            a.recover_proposal("p1", v)
+        msg = str(exc_info.value)
+        assert "legacy_txn_ownership_unproven:p1" in msg
+        assert "docs/recovery.md" in msg
+        assert (txn_dir / "new" / rel).read_bytes() == staged_bytes
+        assert _load(a1_path).get("cleanup_pending") is True
+    else:
+        res = a.recover_proposal("p1", v)
+        assert res.status == "already_rolled_back" and res.cleanup_pending is False
+        assert not txn_dir.exists()
+        assert (k / "legacy-quarantine" / "p1.1" / "new" / rel).read_bytes() == staged_bytes
+        assert target.read_bytes() == b"---\ntitle: User\n---\ndifferent\n"
+
+
+def test_l3_missing_backup_with_quarantine_names_quarantine_path_and_guide(tmp_path, capsys):
+    """L3: missing backup while legacy-quarantine/<id>.* exists refuses naming the quarantine path and guide."""
+    # Case A: legacy identical retry where user edited page -> L1 quarantines txn/p1 -> a2 arrives -> L3/L4 refuses naming quarantine
+    v, k, p = _start(tmp_path / "legacy_quarantined")
+    before = b"# Log\n"
+    after = b"# Log\n2026-04-18: hello\n"
+    txn_dir = k / "txn" / "p1"
+    (txn_dir / "backup" / "wiki").mkdir(parents=True)
+    (txn_dir / "backup" / "wiki" / "LOG.md").write_bytes(before)
+    (txn_dir / "new" / "wiki").mkdir(parents=True)
+    (txn_dir / "new" / "wiki" / "LOG.md").write_bytes(after)
+
+    a1_path = k / "audit" / "p1.a1.json"
+    _write_v061_audit(
+        a1_path,
+        proposal_id="p1",
+        attempt=1,
+        status="rolled_back",
+        source=p["source"],
+        before=before,
+        after=after,
+        cleanup_pending=True,
+    )
+    # Live page has a user edit (not after_sha), so stale cleanup quarantines instead of deleting
+    (v / "wiki" / "LOG.md").write_bytes(b"# Log\nUser edited after crash\n")
+    res1 = a.recover_proposal("p1", v)
+    assert res1.status == "already_rolled_back" and res1.cleanup_pending is False
+    q1 = k / "legacy-quarantine" / "p1.1"
+    assert (q1 / "backup" / "wiki" / "LOG.md").read_bytes() == before
+
+    # Now attempt 2's pending audit arrives (pointing at bare txn/p1 which was quarantined)
+    _write_v061_audit(
+        k / "audit" / "p1.a2.json",
+        proposal_id="p1",
+        attempt=2,
+        status="pending",
+        source=p["source"],
+        before=before,
+        after=after,
+    )
+    (v / "wiki" / "LOG.md").write_bytes(after)
+    with pytest.raises(a.ValidateInputError) as exc_info:
+        a.recover_proposal("p1", v)
+    msg = str(exc_info.value)
+    assert "legacy_txn_evidence_missing:p1" in msg
+    assert ".octopus-kb/legacy-quarantine/p1.1" in msg
+    assert "docs/recovery.md" in msg
+    assert (v / "wiki" / "LOG.md").read_bytes() == after
+    assert (q1 / "backup" / "wiki" / "LOG.md").read_bytes() == before
+
+    # Case B: scoped pending attempt missing its backup while legacy-quarantine/p1.1 exists
+    v2, k2, p2 = _start(tmp_path / "scoped_with_quarantine")
+    _fail(v2, p2)
+    (k2 / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").unlink()
+    q_scoped = k2 / "legacy-quarantine" / "p1.1" / "backup" / "wiki"
+    q_scoped.mkdir(parents=True)
+    (q_scoped / "LOG.md").write_bytes(b"# Log\n")
+
+    rec = a.recover_proposal("p1", v2)
+    assert rec.status == "recovery_refused"
+    assert rec.message is not None
+    assert "backup_missing_or_corrupt" in rec.message
+    assert ".octopus-kb/legacy-quarantine/p1.1" in rec.message
+    assert "docs/recovery.md" in rec.message
+
+    rc = cli.main(["recover", "p1", "--vault", str(v2)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert ".octopus-kb/legacy-quarantine/p1.1" in out
+    assert "docs/recovery.md" in out
+
+
+@pytest.mark.parametrize("kind", ["create", "modified"])
+@pytest.mark.parametrize("driver", ["library", "cli"])
+def test_l4_inverted_entire_pending_tree_missing_refuses_without_mutating_pages(tmp_path, kind, driver, capsys):
+    """Inverted test_entire_pending_tree_missing_create (+ modified): missing pending bare folder refuses."""
+    v = _seed(tmp_path / f"{kind}-{driver}")
+    k = v / ".octopus-kb"
+    p = _append_log_proposal()
+    a1_path = k / "audit" / "p1.a1.json"
+    a1_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if kind == "create":
+        rel = "wiki/New.md"
+        page = v / rel
+        staged = b"---\ntitle: New\n---\nbody\n"
+        page.write_bytes(staged)
+        st = page.stat()
+        a1_path.write_text(
+            json.dumps(
+                {
+                    "proposal_id": "p1",
+                    "attempt": 1,
+                    "status": "pending",
+                    "created_at": "2026-12-16T20:16:01Z",
+                    "source": p["source"],
+                    "applied_pages": [rel],
+                    "created": [rel],
+                    "modified": [],
+                    "staging_path": ".octopus-kb/txn/p1",
+                    "file_hashes": {rel: {"before_sha256": None, "after_sha256": _sha256(staged)}},
+                    "created_inodes": {rel: {"st_dev": st.st_dev, "st_ino": st.st_ino}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        expected_bytes = staged
+    else:
+        page = v / "wiki" / "LOG.md"
+        before = b"# Log\n"
+        after = b"# Log\n2026-04-18: hello\n"
+        page.write_bytes(after)
+        _write_v061_audit(
+            a1_path,
+            proposal_id="p1",
+            attempt=1,
+            status="pending",
+            source=p["source"],
+            before=before,
+            after=after,
+        )
+        expected_bytes = after
+
+    # Whole .octopus-kb/txn/p1 folder is missing
+    assert not (k / "txn" / "p1").exists()
+    if driver == "library":
+        with pytest.raises(a.ValidateInputError) as exc_info:
+            a.recover_proposal("p1", v)
+        msg = str(exc_info.value)
+        assert "legacy_txn_evidence_missing:p1" in msg
+        assert "docs/recovery.md" in msg
+    else:
+        rc = cli.main(["recover", "p1", "--vault", str(v)])
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "legacy_txn_evidence_missing:p1" in err
+        assert "docs/recovery.md" in err
+
+    assert page.read_bytes() == expected_bytes
+    assert _load(a1_path)["status"] == "pending"
+
+
+@pytest.mark.parametrize("term_status", ["applied", "rolled_back"])
+def test_l4_terminal_legacy_audit_with_missing_folder_still_clears_marker(tmp_path, term_status):
+    """L4 control: terminal legacy bare audit whose folder was already removed still clears cleanup_pending."""
+    v, k, p = _start(tmp_path / term_status)
+    before = b"# Log\n"
+    after = b"# Log\n2026-04-18: hello\n"
+    (v / "wiki" / "LOG.md").write_bytes(after if term_status == "applied" else before)
+    a1_path = k / "audit" / "p1.a1.json"
+    _write_v061_audit(
+        a1_path,
+        proposal_id="p1",
+        attempt=1,
+        status=term_status,
+        source=p["source"],
+        before=before,
+        after=after,
+        cleanup_pending=True,
+    )
+    assert not (k / "txn" / "p1").exists()
+
+    res = a.recover_proposal("p1", v)
+    assert res.cleanup_pending is False
+    assert _load(a1_path).get("cleanup_pending") is None
+    assert audit.find_open_transaction(v) is None
+
+
+def test_l6_all_legacy_orphan_refusals_point_to_recovery_guide(tmp_path):
+    """Every refusal message for legacy, orphan, or quarantine cases points to docs/recovery.md."""
+    from octopus_kb_compound import inbox
+
+    # 1. Orphan via require_no_open_transaction, recover, write_pending, inbox.review_inbox
+    v1, k1, p1 = _start(tmp_path / "orphan")
+    (k1 / "txn" / "p1.a1" / "backup").mkdir(parents=True)
+    for fn in (
+        lambda: a.apply_proposal(v1, p1),
+        lambda: a.recover_proposal("p1", v1),
+        lambda: audit.write_pending(v1, "p2", {"created": [], "modified": [], "staging_path": ".octopus-kb/txn/p2.a1"}, p1["source"]),
+    ):
+        with pytest.raises(a.ValidateInputError) as exc_info:
+            fn()
+        assert "orphan_transaction:p1.a1" in str(exc_info.value)
+        assert "docs/recovery.md" in str(exc_info.value)
+    rev1 = inbox.review_inbox(v1, "p2")
+    assert "orphan_transaction:p1.a1" in rev1["message"]
+    assert "docs/recovery.md" in rev1["message"]
+
+    # 2. Legacy ambiguous via apply, recover, write_pending, inbox.review_inbox
+    v2, k2, p2 = _start(tmp_path / "ambig")
+    _fail(v2, p2)
+    assert a.recover_proposal("p1", v2).status == "rolled_back"
+    (k2 / "txn" / "p1" / "backup").mkdir(parents=True)
+    for fn in (
+        lambda: a.apply_proposal(v2, dict(p2, id="p2")),
+        lambda: a.recover_proposal("p1", v2),
+        lambda: audit.write_pending(v2, "p2", {"created": [], "modified": [], "staging_path": ".octopus-kb/txn/p2.a1"}, p2["source"]),
+    ):
+        with pytest.raises(a.ValidateInputError) as exc_info:
+            fn()
+        assert "legacy_txn_ambiguous:p1" in str(exc_info.value)
+        assert "docs/recovery.md" in str(exc_info.value)
+    rev2 = inbox.review_inbox(v2, "p2")
+    assert "legacy_txn_ambiguous:p1" in rev2["message"]
+    assert "docs/recovery.md" in rev2["message"]

@@ -127,28 +127,196 @@ def audit_status_result(
     )
 
 
+_RECOVERY_GUIDE = "docs/recovery.md"
+
+
+def _find_legacy_quarantine_paths(root: Path, proposal_id: str) -> list[str]:
+    """Return sorted relative paths of ``.octopus-kb/legacy-quarantine/<id>.*`` entries."""
+    quarantine_root = require_control_dir(root, "legacy-quarantine", create=False)
+    try:
+        scanner = os.scandir(quarantine_root)
+    except FileNotFoundError:
+        return []
+    prefix_cf = f"{proposal_id}.".casefold()
+    matches: list[tuple[int, int, str]] = []
+    with scanner as it:
+        for entry in it:
+            name = entry.name
+            if not name.casefold().startswith(prefix_cf):
+                continue
+            suffix = name[len(proposal_id) + 1 :]
+            if suffix.isascii() and suffix.isdigit():
+                matches.append((0, int(suffix), name))
+            else:
+                matches.append((1, 0, name))
+    matches.sort()
+    return [f".octopus-kb/legacy-quarantine/{name}" for _, _, name in matches]
+
+
+def _quarantine_hint(root: Path, proposal_id: str | None) -> str:
+    if not proposal_id:
+        return ""
+    quarantined = _find_legacy_quarantine_paths(root, proposal_id)
+    if not quarantined:
+        return ""
+    return f"; quarantined legacy evidence exists at {', '.join(quarantined)}"
+
+
+def _annotate_missing_backup_quarantine(
+    root: Path,
+    backup: Path,
+    proposal_id: str,
+    refusal: str,
+) -> str:
+    prefix = "recovery_refused:"
+    suffix = ":backup_missing_or_corrupt"
+    if not (refusal.startswith(prefix) and refusal.endswith(suffix)):
+        return refusal
+    rel_path = refusal[len(prefix) : -len(suffix)]
+    try:
+        os.lstat(backup / rel_path)
+    except FileNotFoundError:
+        pass
+    else:
+        return refusal
+    quarantined = _find_legacy_quarantine_paths(root, proposal_id)
+    if not quarantined:
+        return refusal
+    return (
+        f"{refusal} (quarantined legacy evidence exists at {', '.join(quarantined)}; "
+        f"see {_RECOVERY_GUIDE})"
+    )
+
+
 def _orphan_txn_error(root: Path, txn_name: str) -> ValidateInputError:
     return ValidateInputError(
         f"orphan_transaction:{txn_name} "
         f"(unexplained .octopus-kb/txn/{txn_name} without matching audit record in {root}; "
-        f"inspect backup/new evidence before restoring its audit record or archiving it manually)"
+        f"inspect backup/new evidence before restoring its audit record or archiving it manually; "
+        f"see {_RECOVERY_GUIDE})"
     )
 
 
 def _legacy_txn_ambiguous_error(root: Path, proposal_id: str) -> ValidateInputError:
+    q_hint = _quarantine_hint(root, proposal_id)
     return ValidateInputError(
         f"legacy_txn_ambiguous:{proposal_id} "
         f"(legacy .octopus-kb/txn/{proposal_id} cannot be uniquely matched to a single "
-        f"non-terminal audit record in {root}; inspect backup/new evidence and archive it manually)"
+        f"non-terminal audit record in {root}{q_hint}; see {_RECOVERY_GUIDE})"
     )
 
 
 def _legacy_txn_ownership_unproven_error(root: Path, proposal_id: str, detail: str) -> ValidateInputError:
+    q_hint = _quarantine_hint(root, proposal_id)
     return ValidateInputError(
         f"legacy_txn_ownership_unproven:{proposal_id} "
-        f"({detail}; legacy .octopus-kb/txn/{proposal_id} bytes do not match audit record in {root}; "
-        f"inspect backup/new evidence before retrying)"
+        f"({detail}; legacy .octopus-kb/txn/{proposal_id} ownership is unproven in {root}"
+        f"{q_hint}; see {_RECOVERY_GUIDE})"
     )
+
+
+def _legacy_txn_evidence_missing_error(root: Path, proposal_id: str) -> ValidateInputError:
+    q_hint = _quarantine_hint(root, proposal_id)
+    return ValidateInputError(
+        f"legacy_txn_evidence_missing:{proposal_id} "
+        f"(missing .octopus-kb/txn/{proposal_id} for pending legacy audit in {root}"
+        f"{q_hint}; see {_RECOVERY_GUIDE})"
+    )
+
+
+def _quarantine_legacy_txn_dir(root: Path, txn_dir: Path, proposal_id: str) -> Path | None:
+    """Atomically rename legacy bare ``txn/<id>/`` into ``.octopus-kb/legacy-quarantine/<id>.<n>/``."""
+    try:
+        st = os.lstat(txn_dir)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValidateInputError(
+            f"control_tree_unsafe:.octopus-kb/txn/{proposal_id} "
+            f"(control_dir_symlink:.octopus-kb/txn/{proposal_id})"
+        )
+    quarantine_root = require_control_dir(root, "legacy-quarantine", create=True, sync_parent=True)
+    with os.scandir(quarantine_root) as it:
+        existing_cf = {entry.name.casefold() for entry in it}
+    n = 1
+    while True:
+        candidate_name = f"{proposal_id}.{n}"
+        if candidate_name.casefold() not in existing_cf:
+            dest = quarantine_root / candidate_name
+            try:
+                os.lstat(dest)
+            except FileNotFoundError:
+                break
+        n += 1
+    os.rename(txn_dir, dest)
+    fsync_dir(quarantine_root)
+    if txn_dir.parent.is_dir():
+        fsync_dir(txn_dir.parent)
+    return dest
+
+
+def _verify_legacy_rollback_reflected_on_disk(
+    root: Path,
+    proposal_id: str,
+    entry: dict[str, Any],
+    norm_modified: list[str],
+    norm_created: list[str],
+    raw_by_canonical: dict[str, str],
+) -> None:
+    """Refuse legacy rolled-back cleanup if live pages still reflect an active attempt."""
+    raw_hashes = entry.get("file_hashes")
+    created_inodes = entry.get("created_inodes")
+    for rel_path in norm_modified:
+        raw_key = raw_by_canonical.get(rel_path, rel_path)
+        info = raw_hashes.get(raw_key) if isinstance(raw_hashes, dict) else None
+        after_sha = info.get("after_sha256") if isinstance(info, dict) else None
+        if not audit._is_sha256(after_sha):
+            continue
+        dest = root / rel_path
+        read_res = _read_regular_nofollow(dest)
+        if read_res is _UNSTABLE_READ:
+            raise _legacy_txn_ownership_unproven_error(
+                root, proposal_id, f"unstable_live_page:{rel_path}"
+            )
+        if read_res is None or read_res is _NON_REGULAR:
+            continue
+        _, cur_bytes = read_res
+        if hashlib.sha256(cur_bytes).hexdigest() == after_sha:
+            raise _legacy_txn_ownership_unproven_error(
+                root, proposal_id, f"live_page_matches_after_hash:{rel_path}"
+            )
+    for rel_path in norm_created:
+        raw_key = raw_by_canonical.get(rel_path, rel_path)
+        info = raw_hashes.get(raw_key) if isinstance(raw_hashes, dict) else None
+        after_sha = info.get("after_sha256") if isinstance(info, dict) else None
+        rec_ident = _recorded_created_ident(rel_path, created_inodes, raw_key=raw_key)
+        dest = root / rel_path
+        read_res = _read_regular_nofollow(dest)
+        if read_res is None:
+            continue
+        if read_res is _UNSTABLE_READ:
+            raise _legacy_txn_ownership_unproven_error(
+                root, proposal_id, f"unstable_live_page:{rel_path}"
+            )
+        if read_res is _NON_REGULAR:
+            try:
+                lst = os.lstat(dest)
+            except FileNotFoundError:
+                continue
+            if rec_ident is not None and (lst.st_dev, lst.st_ino) == rec_ident:
+                raise _legacy_txn_ownership_unproven_error(
+                    root, proposal_id, f"created_page_still_live:{rel_path}"
+                )
+            continue
+        fst, cur_bytes = read_res
+        if rec_ident is not None and (fst.st_dev, fst.st_ino) == rec_ident:
+            raise _legacy_txn_ownership_unproven_error(
+                root, proposal_id, f"created_page_still_live:{rel_path}"
+            )
+        if audit._is_sha256(after_sha) and hashlib.sha256(cur_bytes).hexdigest() == after_sha:
+            raise _legacy_txn_ownership_unproven_error(
+                root, proposal_id, f"created_page_matches_after_hash:{rel_path}"
+            )
 
 
 def _verify_legacy_txn_ownership(
@@ -163,10 +331,12 @@ def _verify_legacy_txn_ownership(
     status: str,
     conflicting_paths: set[str] | None = None,
 ) -> None:
-    """Prove by bytes that legacy bare ``txn/<id>/`` belongs to ``entry`` before any restore or deletion."""
+    """Prove by bytes that legacy bare ``txn/<id>/`` belongs to ``entry`` before any restore or quarantine."""
     try:
         st = os.lstat(txn_dir)
     except FileNotFoundError:
+        if status == "pending":
+            raise _legacy_txn_evidence_missing_error(root, proposal_id) from None
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ValidateInputError(
@@ -1110,6 +1280,15 @@ def _run_terminal_cleanup(
 
     try:
         if is_legacy_bare_txn:
+            if status == "rolled_back":
+                _verify_legacy_rollback_reflected_on_disk(
+                    root,
+                    proposal_id,
+                    entry,
+                    norm_modified,
+                    norm_created,
+                    raw_by_canonical,
+                )
             _verify_legacy_txn_ownership(
                 root,
                 txn_dir,
@@ -1144,9 +1323,14 @@ def _run_terminal_cleanup(
                 )
             else:
                 fsync_regular_file(require_safe_inplace_leaf(root, "apply-log.jsonl"))
-            _delete_txn_storage(
-                root, txn_dir, is_legacy_dir=is_legacy_dir, modified=norm_modified, created=norm_created
-            )
+            if is_legacy_bare_txn:
+                _quarantine_legacy_txn_dir(root, txn_dir, proposal_id)
+            else:
+                _delete_txn_storage(
+                    root, txn_dir, is_legacy_dir=is_legacy_dir, modified=norm_modified, created=norm_created
+                )
+        elif is_legacy_bare_txn:
+            _quarantine_legacy_txn_dir(root, txn_dir, proposal_id)
         else:
             _cleanup_rollback_txn_dir(
                 root,
@@ -1564,16 +1748,22 @@ def recover_locked(
                 return ApplyResult(
                     status="recovery_refused",
                     audit_path=_rel(audit_path, root),
-                    message="recovery_refused:legacy_ledger_requires_force_legacy",
+                    message=f"recovery_refused:legacy_ledger_requires_force_legacy (see {_RECOVERY_GUIDE})",
                 )
             for rel_path in norm_modified:
                 source = backup / rel_path
                 backup_res = _read_regular_nofollow(source)
                 if backup_res is None or backup_res is _NON_REGULAR or backup_res is _UNSTABLE_READ:
+                    refusal_msg = _annotate_missing_backup_quarantine(
+                        root,
+                        backup,
+                        proposal_id,
+                        f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                    )
                     return ApplyResult(
                         status="recovery_refused",
                         audit_path=_rel(audit_path, root),
-                        message=f"recovery_refused:{rel_path}:backup_missing_or_corrupt",
+                        message=refusal_msg,
                     )
                 verified_backups[rel_path] = backup_res[1]
             has_hashes = False
@@ -1588,7 +1778,7 @@ def recover_locked(
                 return ApplyResult(
                     status="recovery_refused",
                     audit_path=_rel(audit_path, root),
-                    message=refusal,
+                    message=_annotate_missing_backup_quarantine(root, backup, proposal_id, refusal),
                 )
             assert checked_backups is not None
             verified_backups = checked_backups
