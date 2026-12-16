@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -16,7 +17,11 @@ from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.envelope import ingest_envelope
 from octopus_kb_compound.export import export_graph_artifacts
-from octopus_kb_compound.frontmatter import FrontmatterError, parse_document
+from octopus_kb_compound.frontmatter import (
+    FrontmatterError,
+    has_frontmatter_delimiter,
+    parse_document,
+)
 from octopus_kb_compound.impact import find_impacted_pages
 from octopus_kb_compound.ingest import OptionalDependencyMissing
 from octopus_kb_compound.inbox import (
@@ -31,7 +36,7 @@ from octopus_kb_compound.lookup import lookup_term
 from octopus_kb_compound.migrate import inspect_vault_for_migration, normalize_vault, render_migration_report
 from octopus_kb_compound.neighbors import compute_neighbors
 from octopus_kb_compound.planner import plan_maintenance, render_plan
-from octopus_kb_compound.profile import load_vault_profile
+from octopus_kb_compound.profile import ProfileError, load_vault_profile
 from octopus_kb_compound.propose import (
     ProposeInputError,
     ProposeRuntimeError,
@@ -203,6 +208,19 @@ def main(argv: list[str] | None = None) -> int:
     except VaultRootError as exc:
         print(exc.reason, file=sys.stderr)
         return 2
+    except ProfileError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def _convert_file_with_limit(file_path: str, *, max_file_bytes: int) -> tuple[str, dict[str, object]]:
+    fn = ingest.convert_file_to_markdown
+    params = inspect.signature(fn).parameters
+    if "max_file_bytes" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return fn(file_path, max_file_bytes=max_file_bytes)
+    return fn(file_path)
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -286,7 +304,10 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             config = load_config(args.vault)
             ingest.check_ingest_file_size(args.path, max_file_bytes=config.ingest.max_file_bytes)
-            body, metadata = ingest.convert_file_to_markdown(str(args.path))
+            body, metadata = _convert_file_with_limit(
+                str(args.path),
+                max_file_bytes=config.ingest.max_file_bytes,
+            )
             output_path = ingest.generate_raw_page(
                 body,
                 metadata,
@@ -871,7 +892,7 @@ def _collect_frontmatter_findings(path: Path) -> list[dict[str, str]]:
 
 def _validate_frontmatter_file(path: Path, display_path: str) -> list[dict[str, str]]:
     raw = path.read_text(encoding="utf-8", errors="replace")
-    if not raw.replace("\r\n", "\n").replace("\r", "\n").startswith("---\n"):
+    if not has_frontmatter_delimiter(raw):
         return []
     try:
         frontmatter, _ = parse_document(raw, strict=True)

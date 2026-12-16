@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from octopus_kb_compound.models import LinkSuggestion, PageRecord
 
 _WIKILINK_RE = re.compile(r"(!)?\[\[([^\[\]\r\n]+)\]\]")
+_MD_HASH_RE = re.compile(r"\.md#", re.ASCII | re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,12 +111,11 @@ def _split_target_fragment(raw_target: str) -> tuple[str, str | None, str | None
         target = ""
         frag = raw[1:]
     else:
-        lower = raw.casefold()
-        md_hash = lower.find(".md#")
-        if md_hash != -1:
-            target = raw[: md_hash + 3]
-            frag = raw[md_hash + 4 :]
-        elif lower.endswith(".md"):
+        md_hash_match = _MD_HASH_RE.search(raw)
+        if md_hash_match is not None:
+            target = raw[: md_hash_match.start() + 3]
+            frag = raw[md_hash_match.end() :]
+        elif raw.casefold().endswith(".md"):
             target = raw
             frag = ""
         elif "##" in raw:
@@ -207,6 +207,12 @@ def _normalize_rel_path(value: str) -> str:
     return cleaned
 
 
+def is_explicit_path_target(raw_target: str) -> bool:
+    """Return True if ``raw_target`` names an explicit vault-relative path (contains ``/`` or ends with ``.md``)."""
+    cleaned = _normalize_rel_path(raw_target)
+    return "/" in cleaned or cleaned.casefold().endswith(".md")
+
+
 class PageLinkIndex:
     """Path-first wikilink and alias resolver backed by vault-relative PageRecord paths."""
 
@@ -220,49 +226,43 @@ class PageLinkIndex:
         for page in pages:
             rel = PurePosixPath(page.path).as_posix()
             self.by_path[page.path] = page
-            rel_no_ext = PurePosixPath(rel).with_suffix("").as_posix() if rel.casefold().endswith(".md") else rel
-            for candidate in (rel, rel_no_ext):
-                self._exact_rel[candidate] = page
-                bucket = self._ci_rel.setdefault(candidate.casefold(), [])
-                if all(existing.path != page.path for existing in bucket):
-                    bucket.append(page)
+            self._exact_rel[rel] = page
+            bucket = self._ci_rel.setdefault(rel.casefold(), [])
+            if all(existing.path != page.path for existing in bucket):
+                bucket.append(page)
+
+    def _lookup_rel(self, candidate: str) -> PageRecord | None:
+        exact = self._exact_rel.get(candidate)
+        if exact is not None:
+            return exact
+        ci_matches = self._ci_rel.get(candidate.casefold(), [])
+        if len(ci_matches) == 1:
+            return ci_matches[0]
+        return None
 
     def resolve_explicit_path(self, raw_target: str) -> PageRecord | None:
         cleaned = _normalize_rel_path(raw_target)
         if not cleaned:
             return None
-        exact = self._exact_rel.get(cleaned)
-        if exact is not None:
-            return exact
-        ci_matches = self._ci_rel.get(cleaned.casefold(), [])
-        if len(ci_matches) == 1:
-            return ci_matches[0]
-        return None
+        direct = self._lookup_rel(cleaned)
+        if direct is not None:
+            return direct
+        return self._lookup_rel(f"{cleaned}.md")
 
     def resolve_target(self, raw_target: str) -> PageRecord | None:
         cleaned = _normalize_rel_path(raw_target)
         if not cleaned:
             return None
 
-        # 1. Explicit vault-relative path resolves first.
-        by_rel = self.resolve_explicit_path(cleaned)
-        if by_rel is not None:
-            return by_rel
+        # 1. Explicit vault-relative paths (containing '/' or ending in '.md') resolve
+        #    ONLY by exact vault-relative path (as given, then with '.md' appended).
+        if is_explicit_path_target(cleaned):
+            return self.resolve_explicit_path(cleaned)
 
-        # If target looks like an explicit directory path, only accept an unambiguous
-        # normalized path match (never fall back to an unrelated bare title).
+        # 2. Bare title or alias applies only when unambiguous across vault paths.
         key = normalize_page_name(raw_target)
         if not key:
             return None
-        if "/" in cleaned:
-            matched = [
-                page
-                for page in self.alias_pages.get(key, [])
-                if "/" in page.path
-            ]
-            return matched[0] if len(matched) == 1 else None
-
-        # 2. Title or alias applies only when unambiguous across vault paths.
         matched = self.alias_pages.get(key, [])
         if len(matched) == 1:
             return matched[0]

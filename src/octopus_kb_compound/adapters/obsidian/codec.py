@@ -99,6 +99,5 @@ def _fallback_ref_id(page: PageRecord) -> str:
 
 
 def _render_frontmatter(frontmatter: dict[str, Any]) -> str:
-    filtered = {key: value for key, value in frontmatter.items() if value is not None}
-    return dump_frontmatter_styled(filtered, quote_strings=True)
+    return dump_frontmatter_styled(frontmatter, quote_strings=True)
 

@@ -928,3 +928,75 @@ def test_k2_surgical_alias_edit_preserves_unmodified_bytes_and_refuses_in_span_c
     ]:
         with pytest.raises(FrontmatterNotRoundTrippableError):
             safe_add_alias_render(bad_doc, "New")
+
+
+def test_s7_bom_validate_frontmatter_and_profile_leading_wildcard_refusal(tmp_path: Path, capsys):
+    from octopus_kb_compound.cli import main
+    from octopus_kb_compound.profile import ProfileError
+
+    # 1. BOM-prefixed duplicate title produces PARSE_FAILURE just like non-BOM
+    for bom in (True, False):
+        page = tmp_path / f"page-{bom}.md"
+        page.write_text(
+            ("\ufeff" if bom else "") + "---\ntitle: A\ntitle: B\n---\nBody\n",
+            encoding="utf-8",
+        )
+        rc = main(["validate-frontmatter", str(page), "--json"])
+        out = capsys.readouterr().out
+        assert rc == 1, (bom, out)
+        assert "PARSE_FAILURE" in out
+
+    # BOM-prefixed markdown without frontmatter stays clean
+    no_fm = tmp_path / "plain-bom.md"
+    no_fm.write_text("\ufeff# Heading\n\nBody.\n", encoding="utf-8")
+    assert main(["validate-frontmatter", str(no_fm), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+
+    # 2. Unquoted leading wildcard in .octopus-kb.yml gives clean refusal (exit 2, no traceback)
+    vault = tmp_path / "wild-vault"
+    vault.mkdir()
+    (vault / ".octopus-kb.yml").write_text("exclude_globs:\n  - *.md\n", encoding="utf-8")
+    (vault / "one.md").write_text("hello\n", encoding="utf-8")
+
+    with pytest.raises(ProfileError) as exc_info:
+        load_vault_profile(vault)
+    msg = str(exc_info.value)
+    assert ".octopus-kb.yml" in msg
+    assert "*" in msg and "quote" in msg.lower()
+
+    rc = main(["lint", str(vault), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "Traceback" not in captured.err
+    assert ".octopus-kb.yml" in captured.err
+    assert "*" in captured.err and "quote" in captured.err.lower()
+
+
+def test_s10_unknown_metadata_keys_survive_canonical_rendering_whatever_value():
+    page = PageRecord(
+        path="wiki/Page.md",
+        title="Page",
+        body="Body\n",
+        frontmatter={
+            "title": "Page",
+            "role": "entity",
+            "summary": "summary",
+            "type": "entity",
+            "layer": "wiki",
+            "lang": "en",
+            "optional_field": None,
+            "zero_val": 0,
+            "false_val": False,
+            "empty_str": "",
+            "empty_list": [],
+        },
+    )
+    rendered = canonical_page_to_markdown(page_record_to_canonical(page))
+    parsed, _ = parse_document(rendered)
+    for key in ("optional_field", "zero_val", "false_val", "empty_str", "empty_list"):
+        assert key in parsed, f"{key} dropped during canonical rendering"
+    assert parsed["optional_field"] == "null"
+    assert parsed["zero_val"] == "0"
+    assert parsed["false_val"] == "false"
+    assert parsed["empty_str"] == ""
+    assert parsed["empty_list"] == []

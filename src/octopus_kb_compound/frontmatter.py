@@ -88,9 +88,18 @@ def render_frontmatter(meta: PageMeta) -> str:
     return f"---\n{payload}---"
 
 
-def parse_document(raw: str, *, strict: bool = False) -> tuple[dict, str]:
+def _strip_bom_and_normalize(raw: str) -> str:
     text = raw[1:] if raw.startswith("\ufeff") else raw
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def has_frontmatter_delimiter(raw: str) -> bool:
+    """Return True if ``raw`` starts with a YAML frontmatter opening delimiter (after optional UTF-8 BOM)."""
+    return _strip_bom_and_normalize(raw).startswith("---\n")
+
+
+def parse_document(raw: str, *, strict: bool = False) -> tuple[dict, str]:
+    normalized = _strip_bom_and_normalize(raw)
     if not normalized.startswith("---\n"):
         return {}, raw
 

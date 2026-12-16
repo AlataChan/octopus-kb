@@ -2,11 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import yaml
+
 from octopus_kb_compound.models import VaultProfile
 from octopus_kb_compound.yamlcodec import load_frontmatter
 
 
 PROFILE_FILENAMES = (".octopus-kb.yml", ".octopus-kb.yaml")
+
+
+class ProfileError(ValueError):
+    """Raised when a vault profile (.octopus-kb.yml/.yaml) cannot be parsed."""
 
 
 def load_vault_profile(root: str | Path) -> VaultProfile:
@@ -15,7 +21,14 @@ def load_vault_profile(root: str | Path) -> VaultProfile:
         path = root_path / filename
         if not path.exists():
             continue
-        data = _parse_profile_text(path.read_text(encoding="utf-8", errors="replace"))
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            data = _parse_profile_text(raw)
+        except (yaml.YAMLError, ValueError) as exc:
+            raise ProfileError(
+                f"Invalid vault profile {path.name}: {exc}. "
+                "Quote glob patterns that start with '*' (for example, '\"*.md\"')."
+            ) from exc
         return VaultProfile(
             schema=_as_optional_str(data.get("schema")),
             index=_as_optional_str(data.get("index")),

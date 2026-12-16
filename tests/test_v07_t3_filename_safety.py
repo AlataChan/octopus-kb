@@ -238,10 +238,12 @@ def test_ingest_file_size_limit_from_config_and_default_64_mib(tmp_path: Path, m
     ok_file.write_bytes(b"y" * 128)
 
     convert_calls = 0
+    seen_limits: list[int | None] = []
 
-    def spy_convert(file_path: str):
+    def spy_convert(file_path: str, *, max_file_bytes: int | None = None):
         nonlocal convert_calls
         convert_calls += 1
+        seen_limits.append(max_file_bytes)
         return "# Converted\n\nBody.\n", {
             "title": "Converted",
             "source_file": Path(file_path).name,
@@ -260,11 +262,12 @@ def test_ingest_file_size_limit_from_config_and_default_64_mib(tmp_path: Path, m
     assert convert_calls == 0
     assert not (vault / "raw").exists()
 
-    # Exact-limit file is allowed
+    # Exact-limit file is allowed and configured limit is forwarded to conversion
     rc_ok = main(["ingest-file", str(ok_file), "--vault", str(vault)])
     captured_ok = capsys.readouterr()
     assert rc_ok == 0, captured_ok.err
     assert convert_calls == 1
+    assert seen_limits == [128]
 
     # Invalid config values raise ConfigError
     for bad in ("0", "-10", '"128"', "true"):
@@ -291,3 +294,58 @@ def test_readme_and_changelog_document_filename_cap_and_size_limit():
     assert "120" in readme and "max_file_bytes" in readme and "ingest_file_too_large" in readme
     assert "64 MiB" in readme or "67108864" in readme
     assert "120" in changelog and "max_file_bytes" in changelog and "ingest_file_too_large" in changelog
+
+
+def test_s5_ingest_file_forwards_raised_max_file_bytes_above_64_mib(tmp_path: Path, monkeypatch, capsys):
+    import sys
+    import types
+
+    vault = _seed(tmp_path / "vault")
+    (vault / ".octopus-kb").mkdir(exist_ok=True)
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        "version = 1\n[ingest]\nmax_file_bytes = 70000000\n",
+        encoding="utf-8",
+    )
+    large_file = tmp_path / "large.txt"
+    with large_file.open("wb") as stream:
+        stream.truncate(67_108_865)
+
+    class _FakeResult:
+        text_content = "# Large Doc\n\nBody.\n"
+
+    class _FakeMarkItDown:
+        def convert(self, _path: str):
+            return _FakeResult()
+
+    fake_mod = types.ModuleType("markitdown")
+    fake_mod.MarkItDown = _FakeMarkItDown
+    monkeypatch.setitem(sys.modules, "markitdown", fake_mod)
+
+    rc = main(["ingest-file", str(large_file), "--vault", str(vault)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "ingest_file_too_large" not in captured.err
+
+
+def test_s9_headingless_long_url_hashes_full_source_slug_once(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    url = "https://example.org/" + "a" * 200
+    full_slug = ingest._raw_slugify("example.org-" + "a" * 200)
+    expected_digest = hashlib.sha256(full_slug.encode("utf-8")).hexdigest()[:8]
+
+    p1 = ingest.generate_raw_page(
+        "body without heading",
+        {"source_url": url, "ingest_method": "test"},
+        vault / "raw",
+        vault=vault,
+    )
+    p2 = ingest.generate_raw_page(
+        "second body without heading",
+        {"source_url": url, "ingest_method": "test"},
+        vault / "raw",
+        vault=vault,
+    )
+    assert len(p1.name.encode("utf-8")) <= 120
+    assert len(p2.name.encode("utf-8")) <= 120
+    assert p1.stem.endswith(f"-{expected_digest}"), p1.name
+    assert p2.stem.endswith(f"-{expected_digest}-2"), p2.name

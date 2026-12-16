@@ -341,3 +341,115 @@ def test_cjk_suggest_links_and_ascii_word_boundaries():
     # Already-linked page (even via #heading) is not re-suggested
     already = "参考[[大模型#训练]]，本文继续讨论大模型。"
     assert suggest_links(already, pages) == []
+
+
+def test_s6_explicit_path_resolves_by_exact_path_only_and_beats_extensionless(tmp_path: Path):
+    from octopus_kb_compound.links import build_page_link_index
+
+    def _pg(path: str, title: str, body: str = "") -> PageRecord:
+        return PageRecord(
+            path=path,
+            title=title,
+            body=body,
+            frontmatter={
+                "title": title,
+                "role": "entity",
+                "summary": "summary",
+                "type": "entity",
+                "layer": "wiki",
+                "lang": "en",
+            },
+        )
+
+    # Explicit path with '/' never falls back to title or separator-stripped path aliases
+    for path, title in [("wiki/other.md", "Wiki A B"), ("wiki/ab.md", "Unrelated")]:
+        page = _pg(path, title)
+        source = _pg("wiki/Source.md", "Source", "[[wiki/a/b]]")
+        assert build_page_link_index([page, source]).resolve_target("wiki/a/b") is None
+        broken = [f for f in lint_pages([page, source]) if f.code == "BROKEN_LINK"]
+        assert len(broken) == 1
+
+    # Explicit path ending in '.md' resolves by exact vault-relative path only
+    sub = _pg("wiki/sub/Note.md", "Note")
+    assert build_page_link_index([sub]).resolve_target("Note.md") is None
+    assert build_page_link_index([sub]).resolve_target("wiki/sub/Note.md") == sub
+    assert build_page_link_index([sub]).resolve_target("wiki/sub/Note") == sub
+
+    # Exact filename always beats extensionless form regardless of page order
+    a, b = _pg("wiki/a.md", "Alpha"), _pg("wiki/a.md.md", "Beta")
+    assert build_page_link_index([a, b]).resolve_target("wiki/a.md") == a
+    assert build_page_link_index([b, a]).resolve_target("wiki/a.md") == a
+    assert build_page_link_index([a, b]).resolve_target("wiki/a") == a
+    assert build_page_link_index([a, b]).resolve_target("wiki/a.md.md") == b
+
+    # lookup_term on missing explicit path never falls through to alias/title normalization
+    vault = tmp_path / "explicit-lookup"
+    _put(vault / "wiki" / "other.md", _page_text("Wiki A B", role="entity"))
+    _put(vault / "wiki" / "ab.md", _page_text("Unrelated", role="entity"))
+    res = lookup_term("wiki/a/b", vault)
+    assert res.canonical is None and res.ambiguous is False
+
+
+def test_s8_embeds_checked_with_any_characters_and_fragments_use_original_offsets(tmp_path: Path):
+    from octopus_kb_compound.links import parse_wikilinks
+
+    # Embeds with apostrophes or quotes are still checked (never silently ignored)
+    for embed_name in ("O'Brien.png", '5" screen.png', "ordinary.png"):
+        page = PageRecord(
+            path="wiki/Source.md",
+            title="Source",
+            body=f"![[{embed_name}]]",
+            frontmatter={
+                "title": "Source",
+                "role": "entity",
+                "summary": "summary",
+                "type": "entity",
+                "layer": "wiki",
+                "lang": "en",
+            },
+        )
+        broken = [f for f in lint_pages([page], vault_root=tmp_path) if f.code == "BROKEN_LINK"]
+        assert len(broken) == 1, embed_name
+
+    # Existing apostrophe asset resolves cleanly
+    (tmp_path / "O'Brien.png").write_bytes(b"png")
+    page_ok = PageRecord(
+        path="wiki/Source.md",
+        title="Source",
+        body="![[O'Brien.png]]",
+        frontmatter={
+            "title": "Source",
+            "role": "entity",
+            "summary": "summary",
+            "type": "entity",
+            "layer": "wiki",
+            "lang": "en",
+        },
+    )
+    assert [f for f in lint_pages([page_ok], vault_root=tmp_path) if f.code == "BROKEN_LINK"] == []
+
+    # Missing page embed with apostrophe also reports BROKEN_LINK
+    page_embed = PageRecord(
+        path="wiki/Source.md",
+        title="Source",
+        body="![[O'Brien]]",
+        frontmatter={
+            "title": "Source",
+            "role": "entity",
+            "summary": "summary",
+            "type": "entity",
+            "layer": "wiki",
+            "lang": "en",
+        },
+    )
+    assert len([f for f in lint_pages([page_embed], vault_root=tmp_path) if f.code == "BROKEN_LINK"]) == 1
+
+    # Fragment offsets computed on the original string (ß and İ expand under casefold)
+    link_sz = parse_wikilinks("[[Straße.md#Intro]]")[0]
+    assert link_sz.target == "Straße.md" and link_sz.heading == "Intro" and link_sz.block is None
+
+    link_blk = parse_wikilinks("[[Straße.MD#^blk-1]]")[0]
+    assert link_blk.target == "Straße.MD" and link_blk.heading is None and link_blk.block == "blk-1"
+
+    link_tr = parse_wikilinks("[[İstanbul.md#Overview]]")[0]
+    assert link_tr.target == "İstanbul.md" and link_tr.heading == "Overview" and link_tr.block is None

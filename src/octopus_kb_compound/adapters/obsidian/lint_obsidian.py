@@ -32,8 +32,6 @@ def lint_obsidian_pages(
                 continue
 
             if is_asset_embed(link):
-                if _should_ignore_embed_target(link.target):
-                    continue
                 status = _check_asset_embed(link.target, asset_rel_paths, asset_basenames)
                 if status == "ok":
                     continue
@@ -55,7 +53,7 @@ def lint_obsidian_pages(
                     )
                 continue
 
-            if _should_ignore_link_target(link.target):
+            if not link.is_embed and _should_ignore_link_target(link.target):
                 continue
 
             target = page_index.resolve_link(link, source_page=page)
@@ -141,14 +139,6 @@ def _check_asset_embed(
         if count > 1:
             return "ambiguous"
     return "missing"
-
-
-def _should_ignore_embed_target(target: str) -> bool:
-    if "[" in target or "]" in target or "\n" in target:
-        return True
-    if '"' in target or "'" in target:
-        return True
-    return False
 
 
 def _should_ignore_link_target(target: str) -> bool:

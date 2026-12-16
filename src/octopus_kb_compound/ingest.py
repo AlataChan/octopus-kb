@@ -144,7 +144,13 @@ def generate_raw_page(
         vault_root.mkdir(parents=True, exist_ok=True)
     require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
-    title = metadata.get("title") or _extract_title(body) or _slug_from_url(metadata.get("source_url", "source"))
+    explicit_title = metadata.get("title") or _extract_title(body)
+    if explicit_title:
+        title = explicit_title
+        full_slug = _raw_slugify(explicit_title)
+    else:
+        full_slug = _raw_slug_from_url(metadata.get("source_url", "source"))
+        title = cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
     meta = PageMeta(
         title=title,
         page_type="raw_source",
@@ -164,7 +170,7 @@ def generate_raw_page(
     )
 
     path = _resolve_unique_path(
-        vault_root.joinpath(*rel_parts), _raw_slugify(title), vault=vault_root
+        vault_root.joinpath(*rel_parts), full_slug, vault=vault_root
     )
     rendered_body = body.rstrip()
     content = f"{render_frontmatter(meta)}\n{rendered_body}\n" if rendered_body else f"{render_frontmatter(meta)}\n"
@@ -206,14 +212,18 @@ def _extract_title(body: str) -> str | None:
     return None
 
 
-def _slug_from_url(url: str) -> str:
+def _raw_slug_from_url(url: str) -> str:
     parsed = urlparse(url)
     segments = []
     if parsed.hostname:
         segments.append(parsed.hostname)
     segments.extend(part for part in parsed.path.split("/") if part)
     raw = "-".join(segments) or "source"
-    return _slugify(raw)
+    return _raw_slugify(raw)
+
+
+def _slug_from_url(url: str) -> str:
+    return cap_utf8_slug(_raw_slug_from_url(url), max_bytes=MAX_FILENAME_BYTES)
 
 
 def _raw_slugify(title: str) -> str:
