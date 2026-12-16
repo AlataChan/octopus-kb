@@ -423,57 +423,67 @@ def check_control_tree(root: str | Path) -> None:
     Walks txn, audit, inbox, rejections, deferred, locks, lineage, proposals,
     interpretations, part-propose, and the leaf ``apply-log.jsonl`` without
     following links. Leaves ``revisions/``, ``staging/``, and ``activations/``
-    untouched because they hold frozen envelope evidence.
+    untouched because they hold frozen envelope evidence. Restarts once if a
+    cooperating process removes a directory during an unlocked walk.
     """
     vault_real = Path(root).resolve()
     meta = vault_real / MANAGED_DIR
-    try:
-        meta_st = os.lstat(meta)
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(meta_st.st_mode) or not stat.S_ISDIR(meta_st.st_mode):
-        raise _control_symlink_error(MANAGED_DIR)
-    try:
-        meta_real = meta.resolve(strict=True)
-    except OSError as exc:
-        raise _control_symlink_error(MANAGED_DIR) from exc
-    if not meta_real.is_relative_to(vault_real) or meta_real == vault_real:
-        raise _control_symlink_error(MANAGED_DIR)
-
-    require_safe_inplace_leaf(vault_real, "apply-log.jsonl")
-
-    for ns in _CONTROL_WRITE_NAMESPACES:
-        ns_path = meta / ns
-        rel_ns = f"{MANAGED_DIR}/{ns}"
+    for attempt in range(2):
         try:
-            ns_st = os.lstat(ns_path)
+            try:
+                meta_st = os.lstat(meta)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(meta_st.st_mode) or not stat.S_ISDIR(meta_st.st_mode):
+                raise _control_symlink_error(MANAGED_DIR)
+            try:
+                meta_real = meta.resolve(strict=True)
+            except OSError as exc:
+                raise _control_symlink_error(MANAGED_DIR) from exc
+            if not meta_real.is_relative_to(vault_real) or meta_real == vault_real:
+                raise _control_symlink_error(MANAGED_DIR)
+
+            require_safe_inplace_leaf(vault_real, "apply-log.jsonl")
+
+            for ns in _CONTROL_WRITE_NAMESPACES:
+                ns_path = meta / ns
+                rel_ns = f"{MANAGED_DIR}/{ns}"
+                try:
+                    ns_st = os.lstat(ns_path)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(ns_st.st_mode) or not stat.S_ISDIR(ns_st.st_mode):
+                    raise _control_symlink_error(rel_ns)
+                stack = [ns_path]
+                while stack:
+                    current = stack.pop()
+                    with os.scandir(current) as entries:
+                        for entry in entries:
+                            entry_path = Path(entry.path)
+                            try:
+                                rel = entry_path.relative_to(vault_real).as_posix()
+                            except ValueError:
+                                rel = entry_path.as_posix()
+                            est = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(est.st_mode):
+                                raise _control_symlink_error(rel)
+                            if stat.S_ISDIR(est.st_mode):
+                                stack.append(entry_path)
+                            elif stat.S_ISREG(est.st_mode):
+                                if ns in _CONTROL_INPLACE_NAMESPACES or (
+                                    ns == "interpretations" and entry.name == ".lock"
+                                ):
+                                    if est.st_nlink > 1:
+                                        raise ValidateInputError(
+                                            f"control_tree_unsafe:{rel}:hardlink"
+                                        )
+                            else:
+                                raise ValidateInputError(f"control_tree_unsafe:{rel}")
+            return
         except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(ns_st.st_mode) or not stat.S_ISDIR(ns_st.st_mode):
-            raise _control_symlink_error(rel_ns)
-        stack = [ns_path]
-        while stack:
-            current = stack.pop()
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    entry_path = Path(entry.path)
-                    try:
-                        rel = entry_path.relative_to(vault_real).as_posix()
-                    except ValueError:
-                        rel = entry_path.as_posix()
-                    est = entry.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(est.st_mode):
-                        raise _control_symlink_error(rel)
-                    if stat.S_ISDIR(est.st_mode):
-                        stack.append(entry_path)
-                    elif stat.S_ISREG(est.st_mode):
-                        if ns in _CONTROL_INPLACE_NAMESPACES or (
-                            ns == "interpretations" and entry.name == ".lock"
-                        ):
-                            if est.st_nlink > 1:
-                                raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
-                    else:
-                        raise ValidateInputError(f"control_tree_unsafe:{rel}")
+            if attempt == 0:
+                continue
+            raise
 
 
 def check_casefold_dir_collision(

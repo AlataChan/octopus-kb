@@ -68,7 +68,15 @@ def list_inbox(vault: Path | str) -> dict[str, Any]:
     inbox_dir = _inbox_dir(root, create=False)
     deferred = []
     if inbox_dir.is_dir():
-        for path in sorted(inbox_dir.glob("*.json")):
+        try:
+            with os.scandir(inbox_dir) as it:
+                entries = sorted(it, key=lambda item: item.name)
+        except FileNotFoundError:
+            entries = []
+        for entry in entries:
+            if not entry.name.casefold().endswith(".json"):
+                continue
+            path = Path(entry.path)
             st = os.lstat(path)
             if stat.S_ISLNK(st.st_mode):
                 raise ValidateInputError(f"control_dir_symlink:.octopus-kb/inbox/{path.name}")
@@ -141,7 +149,7 @@ def accept_inbox(
             from_inbox=True,
         )
         if result.status in ("applied", "already_applied") or result.verdict == "reject":
-            inbox_path.unlink(missing_ok=True)
+            _unlink_validated_inbox_item(root, inbox_path)
             fsync_dir(inbox_path.parent)
         else:
             updated = dict(raw_record)
@@ -163,7 +171,7 @@ def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, 
         raw_record, inbox_path = _read_inbox_record(root, proposal_id)
         proposal = _strip_annotations(raw_record)
         _write_rejection(root, proposal, source="human_rejected", reason=reason)
-        inbox_path.unlink(missing_ok=True)
+        _unlink_validated_inbox_item(root, inbox_path)
         fsync_dir(inbox_path.parent)
     return {"status": "rejected", "proposal_id": proposal_id, "reason": reason}
 
@@ -245,6 +253,29 @@ def _write_rejection(
     _atomic_write_json(target, entry)
     fsync_dir(rejection_dir)
     return target
+
+
+def _unlink_validated_inbox_item(root: Path, inbox_path: Path) -> None:
+    """Validate containment, no symlinks, and no hard links via lstat before unlinking an inbox item."""
+    inbox_dir = require_control_dir(root, "inbox", create=False)
+    vault_real = root.resolve()
+    rel = f".octopus-kb/inbox/{inbox_path.name}"
+    if inbox_path.parent.resolve() != inbox_dir.resolve() or "/" in inbox_path.name or "\\" in inbox_path.name:
+        raise ValidateInputError(f"control_tree_unsafe:{rel}")
+    try:
+        st = os.lstat(inbox_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValidateInputError(f"control_tree_unsafe:{rel}")
+    if st.st_nlink > 1:
+        raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
+    resolved = inbox_path.resolve(strict=True)
+    if not resolved.is_relative_to(vault_real):
+        raise ValidateInputError(f"control_tree_unsafe:{rel}")
+    inbox_path.unlink(missing_ok=True)
 
 
 def _inbox_dir(root: Path, *, create: bool = True) -> Path:

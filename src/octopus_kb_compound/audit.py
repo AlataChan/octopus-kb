@@ -83,6 +83,27 @@ def _validate_path_list(value: object) -> list[str] | None:
     return value
 
 
+def has_valid_conflicts(
+    raw_conflicts: object,
+    modified: list[str],
+    created: list[str],
+) -> bool:
+    """Return True iff ``raw_conflicts`` is a non-empty list of valid conflict entries."""
+    if not isinstance(raw_conflicts, list) or not raw_conflicts:
+        return False
+    allowed_paths = set(modified) | set(created)
+    for item in raw_conflicts:
+        if not isinstance(item, dict):
+            return False
+        path = item.get("path")
+        reason = item.get("reason")
+        if not isinstance(path, str) or not path or not isinstance(reason, str) or not reason:
+            return False
+        if path not in allowed_paths:
+            return False
+    return True
+
+
 def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, bool, str]:
     """Validate audit filename and required structure; return ``(proposal_id, attempt, is_legacy, status)``."""
     filename = path.name
@@ -106,6 +127,10 @@ def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, 
     if created is None or modified is None:
         raise ValidateRuntimeError(f"audit_malformed:{filename}")
     if "cleanup_pending" in data and not isinstance(data["cleanup_pending"], bool):
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
+    if status == "rolled_back_with_conflicts" and not has_valid_conflicts(
+        data.get("conflicts"), modified, created
+    ):
         raise ValidateRuntimeError(f"audit_malformed:{filename}")
 
     if numbered is not None:

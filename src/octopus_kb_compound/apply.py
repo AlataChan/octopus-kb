@@ -84,6 +84,53 @@ SEVERE_LINT_CODES = {
 }
 
 
+def _write_decision_if_closed(
+    root: Path,
+    directory: str,
+    proposal: dict[str, Any],
+    rule_results: list[dict[str, str]],
+    *,
+    locked: bool,
+    status: str,
+    reason: str | None = None,
+    raw_bytes: bytes | None = None,
+) -> None:
+    """Write a decision under the vault lock (so check_control_tree runs first) if no txn is open."""
+
+    def _do() -> None:
+        if audit.find_open_transaction(root) is None:
+            _write_decision(
+                root, directory, proposal, rule_results,
+                status=status, reason=reason, raw_bytes=raw_bytes,
+            )
+
+    if locked:
+        _do()
+    else:
+        with _vault_apply_lock(root):
+            _do()
+
+
+def _require_proposal_id_or_reject(
+    root: Path,
+    proposal: object,
+    raw_bytes: bytes,
+    *,
+    locked: bool,
+) -> tuple[dict[str, Any], str]:
+    try:
+        if not isinstance(proposal, dict):
+            raise ValidateInputError("invalid_proposal_id")
+        return proposal, safe_proposal_id(proposal.get("id"))
+    except ValidateInputError:
+        payload = proposal if isinstance(proposal, dict) else {"raw": None}
+        _write_decision_if_closed(
+            root, "rejections", payload, [],
+            locked=locked, status="rejected", reason="invalid_proposal_id", raw_bytes=raw_bytes,
+        )
+        raise
+
+
 def validate_proposal_file(
     proposal_path: Path | str,
     vault: Path | str,
@@ -102,76 +149,18 @@ def validate_proposal_file(
 
     raw_bytes = path.read_bytes()
     try:
-        proposal = json.loads(raw_bytes.decode("utf-8"))
+        raw_proposal = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValidateInputError(f"Invalid proposal JSON: {exc}") from exc
-    if not isinstance(proposal, dict):
-        _write_decision(
-            root,
-            "rejections",
-            {"raw": None},
-            [],
-            status="rejected",
-            reason="invalid_proposal_id",
-            raw_bytes=raw_bytes,
-        )
-        raise ValidateInputError("invalid_proposal_id")
-    try:
-        proposal_id = safe_proposal_id(proposal.get("id"))
-    except ValidateInputError:
-        _write_decision(
-            root,
-            "rejections",
-            proposal,
-            [],
-            status="rejected",
-            reason="invalid_proposal_id",
-            raw_bytes=raw_bytes,
-        )
-        raise
 
     if apply:
         with _vault_apply_lock(root):
-            return _validate_proposal_unlocked(
-                root,
-                proposal,
-                proposal_id,
-                apply=True,
-                override=override,
-                approval=approval,
-                now=now,
+            proposal, _ = _require_proposal_id_or_reject(root, raw_proposal, raw_bytes, locked=True)
+            return _apply_locked(
+                root, proposal, override=override, approval=approval, now=now, from_validate=True
             )
-    return _validate_proposal_unlocked(
-        root,
-        proposal,
-        proposal_id,
-        apply=False,
-        override=override,
-        approval=approval,
-        now=now,
-    )
 
-
-def _validate_proposal_unlocked(
-    root: Path,
-    proposal: dict[str, Any],
-    proposal_id: str,
-    *,
-    apply: bool,
-    override: dict[str, list[str]] | None,
-    approval: dict[str, Any] | None,
-    now: datetime | None,
-) -> ApplyResult:
-    if apply:
-        return _apply_locked(
-            root,
-            proposal,
-            override=override,
-            approval=approval,
-            now=now,
-            from_validate=True,
-        )
-
+    proposal, proposal_id = _require_proposal_id_or_reject(root, raw_proposal, raw_bytes, locked=False)
     try:
         open_txn = audit.find_open_transaction(root)
         existing_audit = audit.find_entry(root, proposal_id)
@@ -181,57 +170,34 @@ def _validate_proposal_unlocked(
         raise ValidateRuntimeError(str(exc)) from exc
     if existing_audit is not None:
         entry = _read_json(existing_audit)
-        status = entry.get("status")
-        if status != "rolled_back" or entry.get("cleanup_pending"):
-            return audit_status_result(
-                root,
-                existing_audit,
-                entry,
-                open_transaction=open_txn,
-            )
+        if entry.get("status") != "rolled_back" or entry.get("cleanup_pending"):
+            return audit_status_result(root, existing_audit, entry, open_transaction=open_txn)
 
     rules = load_rules(_builtins_rules_path())
     verdict = evaluate_chain(proposal, _build_vault_state(root), rules)
     rule_results = _rule_results_to_dicts(verdict)
-    if verdict.final == "reject":
+    if verdict.final in ("reject", "defer"):
+        status = "rejected" if verdict.final == "reject" else "deferred"
+        directory = "rejections" if verdict.final == "reject" else "inbox"
         if open_txn is None:
-            _write_decision(root, "rejections", proposal, rule_results, status="rejected")
+            _write_decision_if_closed(
+                root, directory, proposal, rule_results, locked=False, status=status
+            )
         return ApplyResult(
-            status="rejected",
-            verdict=verdict.final,
-            rule_results=rule_results,
-            open_transaction=open_txn,
-        )
-    if verdict.final == "defer":
-        if open_txn is None:
-            _write_decision(root, "inbox", proposal, rule_results, status="deferred")
-        return ApplyResult(
-            status="deferred",
-            verdict=verdict.final,
-            rule_results=rule_results,
-            open_transaction=open_txn,
+            status=status, verdict=verdict.final, rule_results=rule_results, open_transaction=open_txn
         )
     if not _add_alias_ops_round_trippable(root, proposal):
         if open_txn is None:
-            _write_decision(
-                root,
-                "inbox",
-                proposal,
-                [],
-                status="deferred",
-                reason="frontmatter_not_round_trippable",
+            _write_decision_if_closed(
+                root, "inbox", proposal, [],
+                locked=False, status="deferred", reason="frontmatter_not_round_trippable",
             )
         return ApplyResult(
-            status="deferred",
-            verdict="defer",
-            message="frontmatter_not_round_trippable",
-            open_transaction=open_txn,
+            status="deferred", verdict="defer",
+            message="frontmatter_not_round_trippable", open_transaction=open_txn,
         )
     return ApplyResult(
-        status=verdict.final,
-        verdict=verdict.final,
-        rule_results=rule_results,
-        open_transaction=open_txn,
+        status=verdict.final, verdict=verdict.final, rule_results=rule_results, open_transaction=open_txn
     )
 
 

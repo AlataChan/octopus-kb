@@ -112,11 +112,10 @@ def test_decision_leaf(tmp_path):
     leaf.symlink_to(outside)
     p["operations"] = []
 
-    res = a.validate_proposal_file(_write_proposal(v, p), v)
-    assert res.status == "rejected"
+    with pytest.raises(a.ValidateInputError, match=r"control_tree_unsafe:\.octopus-kb/rejections/p1\.json"):
+        a.validate_proposal_file(_write_proposal(v, p), v)
     assert outside.read_bytes() == b"user"
-    assert not leaf.is_symlink()
-    assert leaf.is_file()
+    assert leaf.is_symlink()
 
 
 # --- B2: restore correctness ---
