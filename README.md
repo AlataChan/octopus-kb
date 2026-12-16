@@ -151,7 +151,7 @@ LLM provider is config-driven. `.octopus-kb/config.toml` in the vault root:
 version = 1
 
 [llm]
-default_profile = "local-large"
+default_profile = "local-small"
 
 [llm.profiles.local-small]
 base_url = "http://localhost:11434/v1"
@@ -175,6 +175,42 @@ api_key_env = "ANTHROPIC_API_KEY"
 ```
 
 Override per-call: `octopus-kb propose raw/foo.md --vault . --profile cloud-cheap`.
+
+### Model Policy (`OCTOPUS_KB_MODEL_POLICY`)
+
+`propose` enforces a fail-closed endpoint allowlist so vault content is never sent to an unapproved model or URL. When `OCTOPUS_KB_MODEL_POLICY` is unset, only the built-in local pair (`http://localhost:11434/v1` + `qwen2.5:7b-instruct`, matching `local-small` above) is allowed. To run `local-large` or any cloud profile, set `OCTOPUS_KB_MODEL_POLICY` to a JSON policy document:
+
+```bash
+export OCTOPUS_KB_MODEL_POLICY='{
+  "endpoints": [
+    {
+      "name": "local-large",
+      "base_url": "http://localhost:11434/v1",
+      "model": "qwen2.5:32b-instruct",
+      "accounting": {
+        "byte_bounded": true,
+        "per_message_overhead": 8,
+        "per_request_overhead": 16,
+        "image_cost": 1105,
+        "max_image_dimension": 2048
+      }
+    }
+  ],
+  "budget": {
+    "family": "kb.propose",
+    "calls": 32,
+    "input_tokens": 50000000,
+    "output_tokens": 200000,
+    "images": 8,
+    "gpu_seconds": 0
+  }
+}'
+```
+
+Policy format:
+- `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode.
+- `budget` (optional): per-request `kb.propose` limits (`calls`, `input_tokens`, `output_tokens`, `images`, `gpu_seconds`). Omit to use the built-in default budget.
+- **Served-model equality:** `propose` requires the response `model` to match the requested model exactly. When a provider serves a dated snapshot name (e.g., `gpt-4o-mini-2024-07-18`), the error reports both names and prints the `OCTOPUS_KB_MODEL_POLICY` snippet to allowlist the served model.
 
 Prompts are files — edit `prompts/propose.md` to change the proposer's instructions.
 

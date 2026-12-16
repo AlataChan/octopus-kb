@@ -68,11 +68,11 @@ class ProposeRuntimeError(RuntimeError):
 class ProposeDeferred(ProposeRuntimeError):
     """The prompt was not sent. The part is in the inbox."""
 
-    def __init__(self, reason: str, measured_size: int, path: str):
+    def __init__(self, reason: str, measured_size: int, path: str, message: str | None = None):
         self.reason = reason
         self.measured_size = measured_size
         self.path = path
-        super().__init__(reason)
+        super().__init__(message or reason)
 
 
 @dataclass(frozen=True)
@@ -167,6 +167,7 @@ def propose_from_raw(
             prompt_digest=prompt_sha,
             endpoint=profile.base_url,
             model=profile.model,
+            profile_name=profile_key,
         )
     except LLMError as exc:
         raise ProposeRuntimeError(str(exc)) from exc
@@ -312,6 +313,7 @@ def _request_proposal_json(
     prompt_digest: str,
     endpoint: str,
     model: str,
+    profile_name: str = "default",
 ) -> tuple[Any, str, str, bool, int, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
@@ -332,6 +334,7 @@ def _request_proposal_json(
             prompt_digest=prompt_digest,
             endpoint=endpoint,
             model=model,
+            profile_name=profile_name,
             response_format=response_format,
             source_path=provenance,
         )
@@ -386,6 +389,7 @@ def _controlled_send(
     prompt_digest: str,
     endpoint: str,
     model: str,
+    profile_name: str = "default",
     response_format: dict,
     source_path: str,
 ) -> _Send:
@@ -399,7 +403,13 @@ def _controlled_send(
         response_format=response_format,
     )
     if not base.decision.allowed:
-        _defer(vault, base.decision.disposition, 0, source_path)
+        denial_msg = _policy_denial_message(
+            base.decision.disposition,
+            profile_name=profile_name,
+            endpoint=endpoint,
+            model=model,
+        )
+        _defer(vault, base.decision.disposition, 0, source_path, diagnostic=denial_msg, message=denial_msg)
     store = InterpretationStore(vault)
     cached = store.lookup(base.key)
     if isinstance(cached, str):
@@ -425,7 +435,13 @@ def _controlled_send(
             response_format=response_format,
         )
         if not bound.decision.allowed:
-            _defer(vault, bound.decision.disposition, 0, source_path)
+            denial_msg = _policy_denial_message(
+                bound.decision.disposition,
+                profile_name=profile_name,
+                endpoint=endpoint,
+                model=model,
+            )
+            _defer(vault, bound.decision.disposition, 0, source_path, diagnostic=denial_msg, message=denial_msg)
     redacted = bound.redacted
     decision = bound.decision
     measured = accounted_input(
@@ -474,7 +490,13 @@ def _controlled_send(
             raise
         budget.settle(reservation, _observed_usage(response, reservation))
         if response.model != model:
-            raise LLMError("served_model_mismatch")
+            snippet = _allowlist_snippet(profile_name, endpoint, response.model)
+            raise LLMError(
+                f"served_model_mismatch: profile '{profile_name}' ({endpoint}) requested model "
+                f"'{model}', but the provider served '{response.model}'. "
+                f"To allow the served model, update the profile's model to '{response.model}' "
+                f"and allowlist it via OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+            )
         return _Send(response.content, base.key, False, base.digest, bound.digest, response.model)
     if last_error is not None:
         raise last_error
@@ -538,12 +560,54 @@ def _observed_usage(response, reserved: Reservation) -> Reservation | None:
     )
 
 
+def _allowlist_snippet(profile_name: str, endpoint: str, model: str) -> str:
+    doc = {
+        "endpoints": [
+            {
+                "name": profile_name,
+                "base_url": endpoint.rstrip("/"),
+                "model": model,
+                "accounting": {
+                    "byte_bounded": True,
+                    "per_message_overhead": 8,
+                    "per_request_overhead": 16,
+                    "image_cost": 1105,
+                    "max_image_dimension": 2048,
+                },
+            }
+        ]
+    }
+    return json.dumps(doc, ensure_ascii=False)
+
+
+def _policy_denial_message(
+    disposition: str,
+    *,
+    profile_name: str,
+    endpoint: str,
+    model: str,
+) -> str:
+    snippet = _allowlist_snippet(profile_name, endpoint, model)
+    if disposition == "accounting_unavailable":
+        return (
+            f"accounting_unavailable: profile '{profile_name}' ({endpoint} / {model}) "
+            f"is missing byte-bounded accounting in OCTOPUS_KB_MODEL_POLICY. "
+            f"To allow this pair, set OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+        )
+    return (
+        f"policy_denied: profile '{profile_name}' ({endpoint} / {model}) "
+        f"is not allowlisted in OCTOPUS_KB_MODEL_POLICY. "
+        f"To allow this pair, set OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+    )
+
+
 def _defer(
     vault: Path,
     reason: str,
     measured_size: int,
     source_path: str,
     diagnostic: str | None = None,
+    message: str | None = None,
 ) -> None:
     directory = require_control_dir(vault, "deferred", create=True)
     proposal_id = "deferred-" + uuid.uuid4().hex[:16]
@@ -562,7 +626,12 @@ def _defer(
     target = directory / f"{proposal_id}.json"
     atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     fsync_dir(directory)
-    raise ProposeDeferred(reason, measured_size, target.relative_to(vault.resolve()).as_posix())
+    raise ProposeDeferred(
+        reason,
+        measured_size,
+        target.relative_to(vault.resolve()).as_posix(),
+        message=message,
+    )
 
 
 def _retry_schema_reminder() -> str:
