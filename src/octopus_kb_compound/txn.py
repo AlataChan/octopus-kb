@@ -52,6 +52,14 @@ class MutationOutcome:
     actual_sha: str | None = None
 
 
+_AUDIT_STATUS_MAP: dict[str, str] = {
+    "pending": "pending",
+    "applied": "already_applied",
+    "rolled_back": "already_rolled_back",
+    "rolled_back_with_conflicts": "rolled_back_with_conflicts",
+}
+
+
 @dataclass
 class ApplyResult:
     status: str
@@ -61,6 +69,7 @@ class ApplyResult:
     message: str | None = None
     conflicts: list[dict[str, str]] = field(default_factory=list)
     cleanup_pending: bool = False
+    open_transaction: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"status": self.status}
@@ -76,7 +85,49 @@ class ApplyResult:
             data["conflicts"] = self.conflicts
         if self.cleanup_pending:
             data["cleanup_pending"] = True
+        if self.open_transaction is not None:
+            data["open_transaction"] = self.open_transaction
         return data
+
+
+def audit_status_result(
+    root: Path,
+    audit_path: Path,
+    entry: dict[str, Any],
+    *,
+    cleanup_pending: bool | None = None,
+    open_transaction: dict[str, Any] | None = None,
+) -> ApplyResult:
+    """Single status mapping from an audit record across CLI, library, inbox, and MCP."""
+    raw_status = str(entry.get("status"))
+    mapped = _AUDIT_STATUS_MAP.get(raw_status)
+    if mapped is None:
+        raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
+    conflicts = [c for c in (entry.get("conflicts") or []) if isinstance(c, dict)]
+    pending_flag = bool(entry.get("cleanup_pending")) if cleanup_pending is None else cleanup_pending
+    return ApplyResult(
+        status=mapped,
+        audit_path=_rel(audit_path, root),
+        conflicts=conflicts,
+        cleanup_pending=pending_flag,
+        open_transaction=open_transaction,
+    )
+
+
+def require_no_open_transaction(root: Path) -> None:
+    """Refuse mutating operations if ANY proposal in ``root`` has an open transaction."""
+    try:
+        open_txn = audit.find_open_transaction(root)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    if open_txn is not None:
+        oid = open_txn["proposal_id"]
+        raise ValidateInputError(
+            f"vault_has_open_transaction:{oid} "
+            f"(status={open_txn['status']}; run kb recover {oid} first)"
+        )
 
 
 def _read_fd_all(fd: int) -> bytes:
@@ -483,37 +534,15 @@ def _cleanup_rollback_txn_dir(
             fsync_dir(txn_root)
 
 
-def reconcile_terminal_cleanup(
+def _run_terminal_cleanup(
     root: Path,
     audit_path: Path,
     entry: dict[str, Any],
     proposal_id: str,
-    *,
-    for_recover: bool,
-) -> ApplyResult:
-    """Finish any pending terminal audit sync or post-transition cleanup on retry."""
+) -> bool:
+    """Execute post-transition cleanup for a terminal audit; return ``cleanup_pending``."""
     status = str(entry.get("status"))
     conflicts = [c for c in (entry.get("conflicts") or []) if isinstance(c, dict)]
-    if not entry.get("cleanup_pending"):
-        return ApplyResult(
-            status=f"already_{status}",
-            audit_path=_rel(audit_path, root),
-            conflicts=conflicts,
-        )
-
-    # First ensure the terminal audit directory itself is durably synced (never lie about terminal state).
-    try:
-        audit.fsync_dir(audit_path.parent)
-    except OSError as exc:
-        raise ValidateRuntimeError(str(exc)) from exc
-
-    transition_was_unsynced = entry.get("transition_synced") is False
-    final_status = (
-        status
-        if (for_recover and status in ("rolled_back", "rolled_back_with_conflicts") and transition_was_unsynced)
-        else f"already_{status}"
-    )
-
     try:
         staging_path = entry.get("staging_path")
         is_legacy_dir = staging_path == f".octopus-kb/staging/{proposal_id}"
@@ -546,19 +575,31 @@ def reconcile_terminal_cleanup(
                 conflicting_paths=conflicting_paths,
             )
         audit.mark_cleanup_done(audit_path)
+    except ValidateInputError:
+        raise
     except OSError:
-        return ApplyResult(
-            status=final_status,
-            audit_path=_rel(audit_path, root),
-            conflicts=conflicts,
-            cleanup_pending=True,
-        )
+        return True
+    return False
 
-    return ApplyResult(
-        status=final_status,
-        audit_path=_rel(audit_path, root),
-        conflicts=conflicts,
-    )
+
+def reconcile_terminal_cleanup(
+    root: Path,
+    audit_path: Path,
+    entry: dict[str, Any],
+    proposal_id: str,
+) -> ApplyResult:
+    """Finish any pending terminal audit sync or post-transition cleanup on recovery."""
+    if not entry.get("cleanup_pending"):
+        return audit_status_result(root, audit_path, entry, cleanup_pending=False)
+
+    # First ensure the terminal audit directory itself is durably synced (never lie about terminal state).
+    try:
+        audit.fsync_dir(audit_path.parent)
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, entry, proposal_id)
+    return audit_status_result(root, audit_path, entry, cleanup_pending=cleanup_pending)
 
 
 def execute_apply_txn(
@@ -684,25 +725,12 @@ def execute_apply_txn(
         raise ValidateRuntimeError(str(exc)) from exc
 
     # Post-commit cleanup: transition already succeeded; I/O failure reports applied + cleanup_pending=True.
-    try:
-        record_apply(root, proposal_id, authority, "applied", attempt=attempt_num)
-        _safe_rmtree_control_dir(root, "txn", proposal_id)
-        fsync_dir(txn_root)
-        audit.mark_cleanup_done(audit_path)
-    except ValidateInputError:
-        raise
-    except OSError:
-        return ApplyResult(
-            status="applied",
-            verdict=verdict_final,
-            audit_path=_rel(audit_path, root),
-            cleanup_pending=True,
-        )
-
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_json(audit_path), proposal_id)
     return ApplyResult(
         status="applied",
         verdict=verdict_final,
         audit_path=_rel(audit_path, root),
+        cleanup_pending=cleanup_pending,
     )
 
 
@@ -754,7 +782,7 @@ def recover_locked(
     entry = _read_json(audit_path)
     status = entry.get("status")
     if status in ("applied", "rolled_back", "rolled_back_with_conflicts"):
-        return reconcile_terminal_cleanup(root, audit_path, entry, proposal_id, for_recover=True)
+        return reconcile_terminal_cleanup(root, audit_path, entry, proposal_id)
     if status != "pending":
         return ApplyResult(status="nothing_to_recover", audit_path=_rel(audit_path, root))
 
@@ -918,29 +946,12 @@ def recover_locked(
 
     # Post-rollback cleanup: transition already succeeded; I/O failure reports cleanup_pending=True.
     final_status = "rolled_back_with_conflicts" if conflicts else "rolled_back"
-    try:
-        _cleanup_rollback_txn_dir(
-            root,
-            proposal_id,
-            is_legacy_dir=is_legacy_dir,
-            modified=modified,
-            conflicting_paths=conflicting_paths if conflicts else set(),
-        )
-        audit.mark_cleanup_done(audit_path)
-    except ValidateInputError:
-        raise
-    except OSError:
-        return ApplyResult(
-            status=final_status,
-            audit_path=_rel(audit_path, root),
-            conflicts=conflicts,
-            cleanup_pending=True,
-        )
-
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_json(audit_path), proposal_id)
     return ApplyResult(
         status=final_status,
         audit_path=_rel(audit_path, root),
         conflicts=conflicts,
+        cleanup_pending=cleanup_pending,
     )
 
 

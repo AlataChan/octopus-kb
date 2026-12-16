@@ -278,11 +278,15 @@ def test_casefold_id_collision(tmp_path):
     before = backup.read_bytes()
 
     p["id"] = "P1"
-    with pytest.raises(a.ValidateInputError, match="proposal_id_casefold_collision"):
+    with pytest.raises(a.ValidateInputError, match="vault_has_open_transaction:p1"):
         a.apply_proposal(v, p)
 
     assert backup.read_bytes() == before
     assert a.recover_proposal("p1", v).status == "rolled_back"
+
+    # Once p1 is closed, case-folded ID collision is still rejected before staging
+    with pytest.raises(a.ValidateInputError, match="proposal_id_casefold_collision"):
+        a.apply_proposal(v, p)
 
 
 def test_malformed_structured_audit(tmp_path):

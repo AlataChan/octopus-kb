@@ -47,11 +47,11 @@ from octopus_kb_compound.txn import (
     ApplyResult,
     _path_write_boundary_error,
     _read_json,
-    _rel,
     _vault_apply_lock,
+    audit_status_result,
     execute_apply_txn,
-    reconcile_terminal_cleanup,
     recover_locked,
+    require_no_open_transaction,
 )
 from octopus_kb_compound.validators.declarative import (
     VaultState,
@@ -173,6 +173,7 @@ def _validate_proposal_unlocked(
         )
 
     try:
+        open_txn = audit.find_open_transaction(root)
         existing_audit = audit.find_entry(root, proposal_id)
     except (ValidateInputError, ValidateRuntimeError):
         raise
@@ -181,35 +182,57 @@ def _validate_proposal_unlocked(
     if existing_audit is not None:
         entry = _read_json(existing_audit)
         status = entry.get("status")
-        if status == "applied":
-            return ApplyResult(status="already_applied", audit_path=_rel(existing_audit, root))
-        if status == "pending":
-            raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
+        if status != "rolled_back" or entry.get("cleanup_pending"):
+            return audit_status_result(
+                root,
+                existing_audit,
+                entry,
+                open_transaction=open_txn,
+            )
 
     rules = load_rules(_builtins_rules_path())
     verdict = evaluate_chain(proposal, _build_vault_state(root), rules)
     rule_results = _rule_results_to_dicts(verdict)
     if verdict.final == "reject":
-        _write_decision(root, "rejections", proposal, rule_results, status="rejected")
-        return ApplyResult(status="rejected", verdict=verdict.final, rule_results=rule_results)
-    if verdict.final == "defer":
-        _write_decision(root, "inbox", proposal, rule_results, status="deferred")
-        return ApplyResult(status="deferred", verdict=verdict.final, rule_results=rule_results)
-    if not _add_alias_ops_round_trippable(root, proposal):
-        _write_decision(
-            root,
-            "inbox",
-            proposal,
-            [],
-            status="deferred",
-            reason="frontmatter_not_round_trippable",
+        if open_txn is None:
+            _write_decision(root, "rejections", proposal, rule_results, status="rejected")
+        return ApplyResult(
+            status="rejected",
+            verdict=verdict.final,
+            rule_results=rule_results,
+            open_transaction=open_txn,
         )
+    if verdict.final == "defer":
+        if open_txn is None:
+            _write_decision(root, "inbox", proposal, rule_results, status="deferred")
+        return ApplyResult(
+            status="deferred",
+            verdict=verdict.final,
+            rule_results=rule_results,
+            open_transaction=open_txn,
+        )
+    if not _add_alias_ops_round_trippable(root, proposal):
+        if open_txn is None:
+            _write_decision(
+                root,
+                "inbox",
+                proposal,
+                [],
+                status="deferred",
+                reason="frontmatter_not_round_trippable",
+            )
         return ApplyResult(
             status="deferred",
             verdict="defer",
             message="frontmatter_not_round_trippable",
+            open_transaction=open_txn,
         )
-    return ApplyResult(status=verdict.final, verdict=verdict.final, rule_results=rule_results)
+    return ApplyResult(
+        status=verdict.final,
+        verdict=verdict.final,
+        rule_results=rule_results,
+        open_transaction=open_txn,
+    )
 
 
 def apply_proposal(
@@ -250,6 +273,8 @@ def _apply_locked(
 ) -> ApplyResult:
     proposal_id = safe_proposal_id(proposal.get("id"))
 
+    require_no_open_transaction(root)
+
     try:
         existing_audit = audit.find_entry(root, proposal_id)
     except (ValidateInputError, ValidateRuntimeError):
@@ -259,21 +284,10 @@ def _apply_locked(
     attempt_num = 1
     if existing_audit is not None:
         entry = _read_json(existing_audit)
-        status = entry.get("status")
-        if status == "applied":
-            return reconcile_terminal_cleanup(
-                root, existing_audit, entry, proposal_id, for_recover=False
-            )
-        if status == "pending":
-            raise ValidateInputError(f"pending audit exists; run kb recover {proposal_id} first")
-        if status == "rolled_back":
-            if entry.get("cleanup_pending"):
-                reconcile_terminal_cleanup(
-                    root, existing_audit, entry, proposal_id, for_recover=False
-                )
+        if entry.get("status") == "rolled_back":
             attempt_num = audit.entry_attempt(existing_audit) + 1
         else:
-            raise ValidateInputError(f"unexpected audit status {status!r} for proposal {proposal_id}")
+            return audit_status_result(root, existing_audit, entry)
 
     allow_override = human_override
     allowed_override_ids: set[str] | None = None

@@ -188,7 +188,7 @@ def test_final_audit_sync_error(tmp_path, rollback):
     # Once audit dir fsync works again, retry reconciles cleanup and clears cleanup_pending
     res = a.recover_proposal("p1", v)
     if rollback:
-        assert res.status == "rolled_back"
+        assert res.status == "already_rolled_back"
         assert a.recover_proposal("p1", v).status == "already_rolled_back"
     else:
         assert res.status == "already_applied"
@@ -271,7 +271,7 @@ def test_uppercase_suffix(tmp_path):
     assert found is not None
     assert found.name.casefold() == "p1.a1.json"
 
-    with pytest.raises(a.ValidateInputError, match="pending audit exists"):
+    with pytest.raises(a.ValidateInputError, match="vault_has_open_transaction:p1"):
         a.apply_proposal(v, p)
     assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == before_backup
 
@@ -297,7 +297,7 @@ def test_pending_skipped_by_newer_record(tmp_path):
 
     # Older pending attempt must NOT be hidden by newer rolled_back record
     assert audit.find_entry(v, "p1") == f
-    with pytest.raises(a.ValidateInputError, match="pending audit exists"):
+    with pytest.raises(a.ValidateInputError, match="vault_has_open_transaction:p1"):
         a.apply_proposal(v, p)
     assert _state(f) == "pending"
     assert (v / "wiki" / "LOG.md").read_bytes().count(b"hello") == 1

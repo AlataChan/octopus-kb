@@ -105,6 +105,8 @@ def _validate_audit_record(path: Path, data: dict[str, Any]) -> tuple[str, int, 
     modified = _validate_path_list(data.get("modified"))
     if created is None or modified is None:
         raise ValidateRuntimeError(f"audit_malformed:{filename}")
+    if "cleanup_pending" in data and not isinstance(data["cleanup_pending"], bool):
+        raise ValidateRuntimeError(f"audit_malformed:{filename}")
 
     if numbered is not None:
         filename_id = numbered.group(1)
@@ -143,27 +145,19 @@ def entry_attempt(audit_path: Path | str) -> int:
     return attempt_num
 
 
-def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
-    """Return the active/latest audit entry for ``proposal_id``, failing closed on errors.
-
-    Uses ``os.scandir`` (never ``glob``) so directory enumeration ``OSError`` propagates.
-    Matches ``.json`` suffixes case-insensitively and refuses case-folded filename
-    collisions. If ANY attempt for ``proposal_id`` is ``pending``, that pending attempt is
-    returned regardless of newer records; inconsistent histories (two pending, two applied,
-    pending + applied, or records newer than applied) refuse with ``audit_history_conflict``.
-    """
-    proposal_id = safe_proposal_id(proposal_id)
+def _scan_audit_dir(
+    vault: Path | str,
+) -> list[tuple[Path, str, int, bool, dict[str, Any]]]:
+    """Scan and validate every audit JSON file in ``.octopus-kb/audit`` via ``os.scandir``."""
     audit_dir = require_control_dir(Path(vault), "audit", create=False)
     try:
         with os.scandir(audit_dir) as it:
             dir_entries = sorted(it, key=lambda item: item.name)
     except FileNotFoundError:
-        return None
+        return []
 
-    want_cf = proposal_id.casefold()
     seen_names_cf: dict[str, str] = {}
-    matches: dict[int, tuple[Path, str]] = {}
-
+    records: list[tuple[Path, str, int, bool, dict[str, Any]]] = []
     for entry in dir_entries:
         name = entry.name
         if not name.casefold().endswith(".json"):
@@ -189,29 +183,87 @@ def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
             raise ValidateRuntimeError(f"audit_unreadable:{name}") from exc
         if not isinstance(data, dict):
             raise ValidateRuntimeError(f"audit_unreadable:{name}")
-        record_id, attempt_num, _, status = _validate_audit_record(path, data)
+        record_id, attempt_num, is_legacy, _ = _validate_audit_record(path, data)
+        records.append((path, record_id, attempt_num, is_legacy, data))
+    return records
+
+
+def _validate_proposal_history(
+    proposal_id: str,
+    attempts: dict[int, tuple[Path, str]],
+) -> Path:
+    pending_attempts = [att for att, (_, st) in attempts.items() if st == "pending"]
+    applied_attempts = [att for att, (_, st) in attempts.items() if st == "applied"]
+    if len(pending_attempts) > 1 or len(applied_attempts) > 1:
+        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+    if pending_attempts and applied_attempts:
+        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+    if applied_attempts and max(attempts) > applied_attempts[0]:
+        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+    if pending_attempts:
+        return attempts[pending_attempts[0]][0]
+    return attempts[max(attempts)][0]
+
+
+def find_open_transaction(vault: Path | str) -> dict[str, Any] | None:
+    """Return the vault's open transaction (any ``pending`` or ``cleanup_pending`` attempt), if any."""
+    records = _scan_audit_dir(vault)
+    seen_ids_cf: dict[str, str] = {}
+    by_proposal: dict[str, dict[int, tuple[Path, str]]] = {}
+    open_records: list[tuple[int, str, int, Path, dict[str, Any]]] = []
+
+    for path, record_id, attempt_num, _, data in records:
+        rid_cf = record_id.casefold()
+        prev_id = seen_ids_cf.get(rid_cf)
+        if prev_id is not None and prev_id != record_id:
+            raise ValidateInputError("proposal_id_casefold_collision")
+        seen_ids_cf[rid_cf] = record_id
+
+        attempts = by_proposal.setdefault(record_id, {})
+        if attempt_num in attempts:
+            raise ValidateRuntimeError(f"audit_history_conflict:{record_id}")
+        status = str(data["status"])
+        attempts[attempt_num] = (path, status)
+
+        cleanup_pending = bool(data.get("cleanup_pending", False))
+        if status == "pending" or cleanup_pending:
+            priority = 0 if status == "pending" else 1
+            open_records.append((priority, record_id, attempt_num, path, data))
+
+    for pid, attempts in by_proposal.items():
+        _validate_proposal_history(pid, attempts)
+
+    if not open_records:
+        return None
+    open_records.sort(key=lambda item: (item[0], item[1], item[2]))
+    _, record_id, attempt_num, path, data = open_records[0]
+    return {
+        "proposal_id": record_id,
+        "attempt": attempt_num,
+        "status": str(data["status"]),
+        "cleanup_pending": bool(data.get("cleanup_pending", False)),
+        "audit_path": f".octopus-kb/audit/{path.name}",
+    }
+
+
+def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
+    """Return the active/latest audit entry for ``proposal_id``, failing closed on errors."""
+    proposal_id = safe_proposal_id(proposal_id)
+    records = _scan_audit_dir(vault)
+    want_cf = proposal_id.casefold()
+    matches: dict[int, tuple[Path, str]] = {}
+
+    for path, record_id, attempt_num, _, data in records:
         if record_id.casefold() == want_cf:
             if record_id != proposal_id:
                 raise ValidateInputError("proposal_id_casefold_collision")
             if attempt_num in matches:
                 raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
-            matches[attempt_num] = (path, status)
+            matches[attempt_num] = (path, str(data["status"]))
 
     if not matches:
         return None
-
-    pending_attempts = [att for att, (_, st) in matches.items() if st == "pending"]
-    applied_attempts = [att for att, (_, st) in matches.items() if st == "applied"]
-    if len(pending_attempts) > 1 or len(applied_attempts) > 1:
-        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
-    if pending_attempts and applied_attempts:
-        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
-    if applied_attempts and max(matches) > applied_attempts[0]:
-        raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
-
-    if pending_attempts:
-        return matches[pending_attempts[0]][0]
-    return matches[max(matches)][0]
+    return _validate_proposal_history(proposal_id, matches)
 
 
 def write_pending(
@@ -228,10 +280,13 @@ def write_pending(
     proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
     audit_dir = require_control_dir(root, "audit", create=True, sync_parent=True)
+    open_txn = find_open_transaction(root)
+    if open_txn is not None:
+        raise ValidateInputError(f"vault_has_open_transaction:{open_txn['proposal_id']}")
     existing = find_entry(root, proposal_id)
     if existing is not None:
         existing_data = _read_entry(existing)
-        if existing_data.get("status") != "rolled_back":
+        if existing_data.get("status") != "rolled_back" or existing_data.get("cleanup_pending"):
             raise ValueError(f"audit entry already exists for proposal {proposal_id}")
         expected_attempt = entry_attempt(existing) + 1
     else:
@@ -299,10 +354,8 @@ def mark_applied(
     entry["vault_sha_after"] = vault_sha_after
     if cleanup_pending:
         entry["cleanup_pending"] = True
-        entry["transition_synced"] = False
     else:
         entry.pop("cleanup_pending", None)
-        entry.pop("transition_synced", None)
     _atomic_write_json(Path(audit_path), entry)
 
 
@@ -315,10 +368,8 @@ def mark_rolled_back(
     entry["status"] = "rolled_back"
     if cleanup_pending:
         entry["cleanup_pending"] = True
-        entry["transition_synced"] = False
     else:
         entry.pop("cleanup_pending", None)
-        entry.pop("transition_synced", None)
     _atomic_write_json(Path(audit_path), entry)
 
 
@@ -333,17 +384,14 @@ def mark_rolled_back_with_conflicts(
     entry["conflicts"] = [dict(item) for item in conflicts]
     if cleanup_pending:
         entry["cleanup_pending"] = True
-        entry["transition_synced"] = False
     else:
         entry.pop("cleanup_pending", None)
-        entry.pop("transition_synced", None)
     _atomic_write_json(Path(audit_path), entry)
 
 
 def mark_cleanup_done(audit_path: Path | str) -> None:
     entry = _read_entry(audit_path)
     entry.pop("cleanup_pending", None)
-    entry.pop("transition_synced", None)
     _atomic_write_json(Path(audit_path), entry)
 
 

@@ -10,9 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from octopus_kb_compound import audit
 from octopus_kb_compound.apply import (
     ApplyResult,
     ValidateInputError,
+    ValidateRuntimeError,
     _apply_locked,
     _build_vault_state,
     _builtins_rules_path,
@@ -27,6 +29,7 @@ from octopus_kb_compound.resolver import (
     require_control_dir,
     resolve_vault,
 )
+from octopus_kb_compound.txn import require_no_open_transaction
 from octopus_kb_compound.validators.declarative import evaluate_chain, load_rules
 
 
@@ -81,7 +84,16 @@ def list_inbox(vault: Path | str) -> dict[str, Any]:
                     "source": proposal.get("source"),
                 }
             )
-    return {"deferred": deferred, "count": len(deferred)}
+    try:
+        open_txn = audit.find_open_transaction(root)
+    except (ValidateInputError, ValidateRuntimeError):
+        raise
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    result: dict[str, Any] = {"deferred": deferred, "count": len(deferred)}
+    if open_txn is not None:
+        result["open_transaction"] = open_txn
+    return result
 
 
 def review_inbox(vault: Path | str, proposal_id: str) -> dict[str, Any]:
@@ -114,6 +126,7 @@ def accept_inbox(
     proposal_id = safe_proposal_id(proposal_id)
     root = _require_vault(vault)
     with _vault_apply_lock(root):
+        require_no_open_transaction(root)
         raw_record, inbox_path = _read_inbox_record(root, proposal_id)
         if _is_deferred_request(raw_record, inbox_path.stem):
             raise ValidateInputError(f"deferred_request cannot be applied: {proposal_id}")
@@ -146,6 +159,7 @@ def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, 
     proposal_id = safe_proposal_id(proposal_id)
     root = _require_vault(vault)
     with _vault_apply_lock(root):
+        require_no_open_transaction(root)
         raw_record, inbox_path = _read_inbox_record(root, proposal_id)
         proposal = _strip_annotations(raw_record)
         _write_rejection(root, proposal, source="human_rejected", reason=reason)

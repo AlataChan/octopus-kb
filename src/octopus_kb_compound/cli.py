@@ -495,7 +495,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
         else:
             _print_apply_result(result)
-        return 0
+        return _apply_result_exit_code(result)
 
     if args.command == "recover":
         try:
@@ -511,9 +511,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         _print_apply_result(result)
-        if result["status"] in ("recovery_refused", "rolled_back_with_conflicts"):
-            return 1
-        return 0
+        return _apply_result_exit_code(result)
 
     if args.command == "inbox":
         try:
@@ -542,6 +540,8 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
         else:
             _print_inbox_result(result)
+        if args.review and args.accept:
+            return _apply_result_exit_code(result)
         return 0
 
     if args.command == "eval":
@@ -691,6 +691,29 @@ def _load_approval(path: Path | None) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_UNRESOLVED_RESULT_STATUSES = frozenset(
+    {"pending", "recovery_refused", "rolled_back_with_conflicts"}
+)
+
+
+def _apply_result_exit_code(result: dict) -> int:
+    if (
+        result.get("cleanup_pending")
+        or result.get("open_transaction") is not None
+        or result.get("status") in _UNRESOLVED_RESULT_STATUSES
+    ):
+        return 1
+    return 0
+
+
+def _print_open_transaction(open_txn: dict) -> None:
+    pending = str(bool(open_txn.get("cleanup_pending"))).lower()
+    print(
+        f"open_transaction\t{open_txn['proposal_id']}\t{open_txn['status']}\t"
+        f"cleanup_pending={pending}"
+    )
+
+
 def _print_apply_result(result: dict) -> None:
     print(f"status\t{result['status']}")
     if "verdict" in result:
@@ -701,6 +724,8 @@ def _print_apply_result(result: dict) -> None:
         print(f"message\t{result['message']}")
     if result.get("cleanup_pending"):
         print("cleanup_pending\ttrue")
+    if result.get("open_transaction") is not None:
+        _print_open_transaction(result["open_transaction"])
     for conflict in result.get("conflicts", []):
         print(f"conflict\t{conflict['path']}\t{conflict['reason']}")
     for rule in result.get("rule_results", []):
@@ -714,6 +739,8 @@ def _print_inbox_result(result: dict) -> None:
                 f"deferred\t{item['id']}\t{item.get('created_at') or ''}\t"
                 f"{item.get('reason') or ''}\t{item.get('operations') or 0}"
             )
+        if result.get("open_transaction") is not None:
+            _print_open_transaction(result["open_transaction"])
         print(f"count\t{result['count']}")
         return
     if "current_verdict" in result:
