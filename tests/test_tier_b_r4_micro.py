@@ -455,3 +455,38 @@ def test_m5_approval_json_digit_limit_exits_2_without_vault_change(tmp_path, cap
     assert rc == 2
     assert "Invalid approval JSON" in capsys.readouterr().err
     assert _snap(vault) == before
+
+
+# --- Docs: v0.7 known limitations, C5 decoded-byte wording, and accurate query-name list ---
+
+
+def test_docs_query_name_rules_and_v07_known_limitations():
+    repo_root = Path(__file__).resolve().parents[1]
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    # Neither document triggers enforce-mode redaction
+    assert controls.scan_text(readme, "enforce") == (readme, 0)
+    assert controls.scan_text(changelog, "enforce") == (changelog, 0)
+
+    # Both README and CHANGELOG list every sensitive query token and compact suffix from code
+    for text in (readme, changelog):
+        for tok in controls._SENSITIVE_QUERY_TOKENS:
+            assert f"`{tok}`" in text
+        for suf in controls._SENSITIVE_QUERY_SUFFIXES:
+            assert f"`{suf}`" in text
+        assert "camelCase" in text
+        assert "compacted" in text
+        assert "arbitrary query-credential detection" in text
+
+    # CHANGELOG documents C5 decoded response bytes and all four v0.7 known limitations
+    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    assert "decoded response bytes" in sec_061
+    assert "from raw wire bytes before parsing" not in sec_061
+    v07_block = sec_061.split("**Documented limitations planned for v0.7:**", 1)[1].split(
+        "**Scope and CLI contract notes", 1
+    )[0]
+    assert "trailing" in v07_block and "query" in v07_block
+    assert "`sessionid`" in v07_block
+    assert "terminal period" in v07_block
+    assert "decoded response bytes" in v07_block
