@@ -199,7 +199,7 @@ def propose_from_raw(
                     "content_type": "application/json",
                     "byte_length": len(raw_out_bytes),
                     "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
-                    "error_paths": ["/"],
+                    "error_paths": [""],
                 },
             )
             raise ProposeRuntimeError("proposal schema invalid")

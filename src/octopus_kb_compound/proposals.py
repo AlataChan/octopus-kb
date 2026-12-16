@@ -66,7 +66,7 @@ def validate_proposal_dict(data: dict[str, Any]) -> list[str]:
 def _json_pointer(parts) -> str:
     items = list(parts)
     if not items:
-        return "/"
+        return ""
     from octopus_kb_compound.controls import safe_diag
 
     escaped = [
@@ -79,7 +79,7 @@ def _json_pointer(parts) -> str:
 def validate_proposal_error_paths(data: Any) -> list[str]:
     """Return deduplicated RFC 6901 JSON pointers for schema errors (paths only, never values)."""
     if not isinstance(data, dict):
-        return ["/"]
+        return [""]
     validator = jsonschema.Draft202012Validator(_load_schema())
     pointers: list[str] = []
     seen: set[str] = set()
