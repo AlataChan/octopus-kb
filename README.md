@@ -8,7 +8,10 @@
 
 Instead of letting agents grep your vault, octopus-kb returns **decisions**: canonical identity, ordered evidence bundles, graph context, impact plans, and rule-gated LLM-assisted maintenance.
 
-**Version:** 0.6.0 · **Tests:** 200 · **Python:** 3.11+ · **License:** see repo
+**Version:** 0.6.0 · **Python:** 3.11+ · **License:** see repo
+
+中文入门：[资料怎样变成知识百科](docs/user-workflow.md) · [新手流程图](docs/diagrams/beginner/README.md)。
+包含文档分类处理方法、实际流程和现有能力边界；复杂图文与长文的外部处理建议不代表已实现自动处理。
 
 ---
 
@@ -31,7 +34,7 @@ cd octopus-kb
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
-pytest -q                                          # 200 passed
+pytest -q                                          # Run the current test suite
 octopus-kb --help
 ```
 

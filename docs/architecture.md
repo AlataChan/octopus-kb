@@ -1,5 +1,17 @@
 # Architecture
 
+## Current user workflow and boundaries
+
+For the source-checked Chinese explanation (2026-11-17), see
+[资料怎样变成知识百科](user-workflow.md) and its beginner diagrams.
+The project is an LLM-Wiki preprocessing and governed maintenance entry point:
+ordinary conversion creates raw evidence; models propose knowledge changes;
+rules, provenance checks, optional human review, and apply control publication.
+Automatic document classification, long-document splitting, and a complete
+local image-understanding pipeline are not implemented. Structured delivery
+accepts externally prepared parts and asset relations; it does not establish
+that the original document or its images were fully understood.
+
 `octopus-kb` is designed around three layers:
 
 - raw sources

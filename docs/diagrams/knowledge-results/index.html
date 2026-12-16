@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一套知识，人和智能体都能用</title>
+<style>
+:root{--blue:#002fa7;--ink:#151923;--muted:#5c626d;--paper:#f5f4f0;--line:#d9dde4}
+*{box-sizing:border-box}html,body{margin:0;background:#e5e5e3}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",sans-serif;color:var(--ink)}
+.page{width:2400px;height:1350px;display:flex;flex-direction:column;margin:0 auto;background:var(--paper);padding:54px 72px 36px}
+header{flex:none;padding:0 0 21px;border-bottom:3px solid var(--line)}h1{font-size:68px;line-height:1.2;letter-spacing:-1px;font-weight:750;margin:0 0 17px}header p{font-size:31px;line-height:1.5;margin:0;color:var(--muted)}
+.material{margin:14px 0 24px;width:100%;flex:1;min-height:0;display:flex;align-items:center;justify-content:center}.material img{display:block;max-width:100%;max-height:100%;object-fit:contain;mix-blend-mode:multiply}
+.grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:22px;flex:none}.result,.result.wide{grid-column:span 1;background:#fff;border:2px solid var(--line);border-radius:18px;padding:22px 18px;min-width:0;height:400px;display:flex;flex-direction:column}
+.heading{display:flex;align-items:baseline;gap:12px;margin-bottom:10px}.number{color:var(--blue);font-size:21px;font-weight:750;letter-spacing:1px}h2{font-size:34px;line-height:1.3;margin:0;color:var(--blue)}.result p{font-size:24px;line-height:1.35;margin:0 0 18px;color:var(--muted)}
+.screenshot{display:flex;align-items:flex-start;justify-content:center;flex:1;min-height:0;overflow:hidden;background:white}.screenshot img,.wide .screenshot img{display:block;width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain;object-position:center top}
+footer{flex:none;margin-top:24px;border-top:3px solid var(--line);padding-top:20px;display:flex;justify-content:space-between;align-items:center;gap:28px;font-size:23px;color:var(--muted)}footer strong{color:var(--ink);font-weight:550}
+@media screen and (max-width:2399px){body:not(.export){background:var(--paper);overflow-x:hidden}body:not(.export) .page{transform-origin:top left}}
+@media print{@page{size:2400px 1350px;margin:0}html,body{background:var(--paper)}.page{margin:0}}
+</style>
+<main class="page">
+<header><h1>一套知识，人和智能体都能用</h1><p>有使用手册，有知识导航，有主题内容，有专题索引，也有更新记录。</p></header>
+<figure class="material"><img src="assets/00-五类知识成果-材质插图.png" alt="使用手册、知识导航、主题知识、专题索引、更新记录五类知识成果"></figure>
+<section class="grid" aria-label="五类知识成果与真实页面样例">
+<article class="result"><div class="heading"><span class="number">01</span><h2>使用手册</h2></div><p>智能体的使用约定</p><div class="screenshot"><img src="assets/01-使用手册.png" alt="用户提供的 AGENTS 操作入口与阅读顺序截图"></div></article>
+<article class="result"><div class="heading"><span class="number">02</span><h2>知识导航</h2></div><p>快速定位知识主题</p><div class="screenshot"><img src="assets/02-知识导航.png" alt="用户提供的知识总览与分类导航截图"></div></article>
+<article class="result"><div class="heading"><span class="number">03</span><h2>主题知识</h2></div><p>复用整理后的知识</p><div class="screenshot"><img src="assets/03-主题知识.png" alt="用户提供的检索增强生成主题知识正文截图"></div></article>
+<article class="result wide"><div class="heading"><span class="number">04</span><h2>专题索引</h2></div><p>查找同类参考资料</p><div class="screenshot"><img src="assets/04-专题索引.png" alt="用户提供的智能体实践与产业专题资料索引截图"></div></article>
+<article class="result wide"><div class="heading"><span class="number">05</span><h2>更新记录</h2></div><p>了解新增与调整</p><div class="screenshot"><img src="assets/05-更新记录.png" alt="用户提供的知识库更新日志截图"></div></article>
+</section>
+<footer><strong>把资料沉淀成可阅读、可定位、可复用的知识。</strong><span>供能读取文件并遵循操作规范的智能体使用</span></footer>
+</main>
+<script>
+function fit(){if(document.body.classList.contains('export'))return;const page=document.querySelector('.page'),scale=Math.min(1,innerWidth/2400);page.style.transform=`scale(${scale})`;document.body.style.height=`${page.scrollHeight*scale}px`}
+addEventListener('resize',fit);addEventListener('load',fit);
+</script>
+</html>

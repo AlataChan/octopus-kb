@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>资料怎样变成知识百科 · 新手流程图</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f0e4;color:#292724;font:18px/1.8 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:1380px;margin:auto;padding:38px 24px}h1{font-size:38px;line-height:1.4}h2{font-size:28px;margin-top:42px}p{max-width:1050px}a{color:#126b41}nav{display:flex;gap:24px;flex-wrap:wrap}figure{margin:24px 0 60px}img{width:100%;height:auto;display:block;border-radius:18px}button{font:inherit;padding:6px 18px;margin:8px 12px 8px 0;border:1px solid #168a50;border-radius:7px;background:#e3f2e8;color:#126b41;cursor:pointer}figcaption{font-size:16px;color:#68645d}section{scroll-margin-top:20px}.links a{display:inline-block;margin-right:22px}.note{border-left:4px solid #ac651c;padding-left:18px}
+</style>
+<main>
+<h1>资料怎样变成知识百科</h1>
+<p>原始资料先准备好，大模型再提出整理建议；检查并符合写入条件后，才成为有出处、能复用的主题知识。</p>
+<nav><a href="#overview">总流程</a><a href="#routing">文档分类</a><a href="#concept">通俗插图</a><a href="../../user-workflow.md">详细说明</a></nav>
+<section id="overview"><h2>一、先看总流程</h2><p>从左到右读五个步骤，再看下面的人工复核与拒绝分支。动画只帮助看清顺序，不表示任务正在运行或每步自动执行。</p>
+<button onclick="document.getElementById('flow').src='01-资料变知识-总流程.gif'">播放动画</button><button onclick="document.getElementById('flow').src='01-资料变知识-总流程.png'">查看静态图</button>
+<figure><img id="flow" src="01-资料变知识-总流程.png" alt="资料接入、原文保存、模型建议、检查与知识写入流程"><figcaption class="links"><a href="01-资料变知识-总流程.png">打开原图</a><a href="01-资料变知识-总流程.excalidraw" download>下载可编辑文件</a></figcaption></figure></section>
+<section id="routing"><h2>二、不同文档，分别准备</h2><p class="note">这里是文档处理建议，不是已上线的自动分类器。同一文件可能同时包含文字、图表和扫描内容，也可能需要先分段。</p>
+<button onclick="document.getElementById('route').src='02-不同文档-分类处理.gif'">播放动画</button><button onclick="document.getElementById('route').src='02-不同文档-分类处理.png'">查看静态图</button>
+<figure><img id="route" src="02-不同文档-分类处理.png" alt="普通文字、图文表格、扫描照片和长文档的不同处理方法"><figcaption class="links"><a href="02-不同文档-分类处理.png">打开原图</a><a href="02-不同文档-分类处理.excalidraw" download>下载可编辑文件</a></figcaption></figure></section>
+<section id="concept"><h2>三、像编一本有出处的百科</h2><p>原始资料保留，经过前处理和知识提炼，形成长期可维护的主题知识页。模型仍可能遗漏或写错，关键内容需要对照原文核实。</p><figure><img src="assets/03-从资料到知识百科.png" alt="原始资料、前处理、知识提炼、知识百科四个步骤的材质感插图"><figcaption>概念示意；具体处理范围、人工复核与写入条件，以上面两张流程图为准。</figcaption></figure></section>
+<p><a href="README.md">文件说明与复现方法</a> · <a href="PROMPTS.md">插图提示词</a></p>
+</main>
+</html>

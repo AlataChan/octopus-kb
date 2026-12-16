@@ -1,0 +1,37 @@
+{
+  "screenshots": [
+    {
+      "asset": "01-使用手册.png",
+      "sha256": "3908724076eb9384f1fc768b85096d0bf43e6fe1582d94263ba2a04c66cf88aa",
+      "unchanged": true
+    },
+    {
+      "asset": "02-知识导航.png",
+      "sha256": "c367a8d656ca3b9c80d3d0289fbff532b9f9c9badc96da782820d48564855f14",
+      "unchanged": true
+    },
+    {
+      "asset": "03-主题知识.png",
+      "sha256": "08dcbd7cbdb7cdbd3143afa6f9d6a2b27055bcdb7c7daa5fafca67544a8644ff",
+      "unchanged": true
+    },
+    {
+      "asset": "04-专题索引.png",
+      "sha256": "03183998b0436b053e68d139ec350ad8493b127422bbe7227dc3ae2eaf72c9fb",
+      "unchanged": true
+    },
+    {
+      "asset": "05-更新记录.png",
+      "sha256": "1daddf249c741bb31a13dbe9610161f4c6d6c9b2a4d39926bd1cfb6894a47257",
+      "unchanged": true
+    }
+  ],
+  "visual_review": "Material labels correct; five result categories correspond to five unmodified screenshots; no process arrows or raw-material section. Full composed page inspected.",
+  "final_file": "一套知识-五类成果介绍页.png",
+  "final_sha256": "2fb55d21e6b1da50f85e230de700007e83fa5884cbb53f24d80d41f54193e449",
+  "dimensions": [
+    2400,
+    1350
+  ],
+  "layout": "Landscape 16:9; all five result cards in one row; screenshots intentionally reduced; full page visually checked."
+}

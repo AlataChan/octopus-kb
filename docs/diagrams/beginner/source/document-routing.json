@@ -1,0 +1,43 @@
+{
+  "canvas": {
+    "width": 1800,
+    "height": 860,
+    "fps": 10,
+    "frames": 40,
+    "theme": "paper",
+    "font_style": "professional"
+  },
+  "layout": "routing",
+  "basename": "02-不同文档-分类处理",
+  "title": "不同文档，应该怎样准备？",
+  "lanes": [
+    {
+      "title": "普通文字",
+      "example": "网页、文稿、文本",
+      "method": "提取正文",
+      "detail": "保留标题与顺序",
+      "check": "文字完整"
+    },
+    {
+      "title": "表格与图文",
+      "example": "表格、图片、幻灯片",
+      "method": "保留原表原图",
+      "detail": "外部解释，人工核对",
+      "check": "表头准确"
+    },
+    {
+      "title": "扫描与照片",
+      "example": "扫描件、拍照资料",
+      "method": "外部识别文字",
+      "detail": "识别后核对原图",
+      "check": "识别准确"
+    },
+    {
+      "title": "长文档",
+      "example": "长报告、大文件",
+      "method": "外部按章节分段",
+      "detail": "表头、图注、代码不拆散",
+      "check": "分段合理"
+    }
+  ]
+}

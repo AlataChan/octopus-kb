@@ -1,0 +1,54 @@
+{
+  "images": [
+    {
+      "src": "assets/00-五类知识成果-材质插图.png",
+      "loaded": true
+    },
+    {
+      "src": "assets/01-使用手册.png",
+      "loaded": true
+    },
+    {
+      "src": "assets/02-知识导航.png",
+      "loaded": true
+    },
+    {
+      "src": "assets/03-主题知识.png",
+      "loaded": true
+    },
+    {
+      "src": "assets/04-专题索引.png",
+      "loaded": true
+    },
+    {
+      "src": "assets/05-更新记录.png",
+      "loaded": true
+    }
+  ],
+  "size": {
+    "width": 2400,
+    "height": 1350
+  },
+  "overflow": [
+    {
+      "label": "使用手册",
+      "overflow": false
+    },
+    {
+      "label": "知识导航",
+      "overflow": false
+    },
+    {
+      "label": "主题知识",
+      "overflow": false
+    },
+    {
+      "label": "专题索引",
+      "overflow": false
+    },
+    {
+      "label": "更新记录",
+      "overflow": false
+    }
+  ]
+}

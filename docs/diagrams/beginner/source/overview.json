@@ -1,0 +1,35 @@
+{
+  "canvas": {
+    "width": 1800,
+    "height": 1320,
+    "fps": 10,
+    "frames": 40,
+    "theme": "paper",
+    "font_style": "professional"
+  },
+  "layout": "overview",
+  "basename": "01-资料变知识-总流程",
+  "title": "一图看懂：资料怎样变成知识百科",
+  "nodes": [
+    {
+      "title": "一、准备内容",
+      "body": "普通资料先转换\n复杂内容交外部"
+    },
+    {
+      "title": "二、留下原文",
+      "body": "正文、来源与时间\n以后能够回查"
+    },
+    {
+      "title": "三、模型提议",
+      "body": "提炼主题和关联\n先形成变更建议"
+    },
+    {
+      "title": "四、检查建议",
+      "body": "检查格式与冲突\n按需人工确认"
+    },
+    {
+      "title": "五、写入知识",
+      "body": "符合条件再执行\n保存知识页与记录"
+    }
+  ]
+}
