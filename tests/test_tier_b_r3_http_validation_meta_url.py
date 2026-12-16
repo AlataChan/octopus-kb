@@ -318,3 +318,85 @@ def test_c6_whole_token_query_accepts_innocent_names(param):
 )
 def test_c6_whole_token_query_rejects_credential_tokens(param):
     assert controls.endpoint_credential_error(f"{REMOTE}?{param}") is not None
+
+
+@pytest.mark.parametrize(
+    ("param_name", "should_reject"),
+    [
+        ("key", True),
+        ("apikey", True),
+        ("token", True),
+        ("secret", True),
+        ("sig", True),
+        ("signature", True),
+        ("auth", True),
+        ("authorization", True),
+        ("pass", True),
+        ("passwd", True),
+        ("password", True),
+        ("pwd", True),
+        ("cred", True),
+        ("creds", True),
+        ("credential", True),
+        ("credentials", True),
+        ("session", True),
+        ("cookie", True),
+        ("accessToken", True),
+        ("apiKey", True),
+        ("APIKey", True),
+        ("accesstoken", True),
+        ("clientsecret", True),
+        ("userpassword", True),
+        ("userpasswd", True),
+        ("myapikey", True),
+        ("a_p_i_k_e_y", True),
+        ("author", False),
+        ("design", False),
+        ("api-version", False),
+        ("region", False),
+        ("keyword", False),
+        ("monkey", False),
+        ("tokenizer", False),
+        ("passage", False),
+    ],
+)
+def test_c6_query_credential_matching_across_policy_profile_and_client(
+    tmp_path, monkeypatch, param_name, should_reject
+):
+    leak = "QueryCanary"
+    ep = f"{REMOTE}?{param_name}={leak}"
+    vault, _ = _vault(tmp_path)
+    _configure(tmp_path, monkeypatch, ep)
+
+    if should_reject:
+        assert controls.endpoint_credential_error(ep) is not None
+
+        with pytest.raises(controls.PolicyError) as pol_err:
+            controls.load_policy()
+        assert leak not in str(pol_err.value)
+
+        with pytest.raises(config.ConfigError) as cfg_err:
+            config.load_config(vault)
+        assert leak not in str(cfg_err.value)
+
+        with pytest.raises(config.ConfigError) as res_err:
+            config.Config(
+                "test",
+                {"test": config._ProfileConfig(base_url=ep, model=MODEL)},
+            ).resolve_profile()
+        assert leak not in str(res_err.value)
+
+        with pytest.raises(ValueError) as cli_err:
+            llm.ChatClient(ep)
+        assert leak not in str(cli_err.value)
+    else:
+        assert controls.endpoint_credential_error(ep) is None
+
+        policy = controls.load_policy()
+        assert policy.endpoints[0]["base_url"] == ep
+
+        profile = config.load_config(vault).resolve_profile()
+        assert profile.base_url == ep
+
+        client = llm.ChatClient(ep)
+        assert client.base_url == ep

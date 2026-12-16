@@ -94,8 +94,34 @@ _API_KEY_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _CRED_CHAR_RE = re.compile(r"[0-9._~+/=-]")
-_SENSITIVE_QUERY_TOKENS = frozenset({"key", "token", "secret", "sig", "auth", "pass", "cred"})
+_SENSITIVE_QUERY_TOKENS = frozenset(
+    {
+        "key",
+        "apikey",
+        "token",
+        "secret",
+        "sig",
+        "signature",
+        "auth",
+        "authorization",
+        "pass",
+        "passwd",
+        "password",
+        "pwd",
+        "cred",
+        "creds",
+        "credential",
+        "credentials",
+        "session",
+        "cookie",
+    }
+)
+# Suffix matching applies only to unambiguous credential suffixes (deliberately
+# excluding bare "key" so benign words like "monkey" and "keyword" stay accepted,
+# while unseparated names like "accesstoken" or "myapikey" are still rejected).
+_SENSITIVE_QUERY_SUFFIXES = ("token", "secret", "password", "passwd", "apikey")
 _QUERY_TOKEN_SPLIT_RE = re.compile(r"[_.\-]+")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _QUERY_PAIR_RE = re.compile(r"(?:^|[?&;])([^=&#;\s]+)=([^&#;\s]+)")
 _URL_RE = re.compile(r"https?://(?:\?<redacted>|[^\s\"'<>])+", re.IGNORECASE)
 _SERVED_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
@@ -105,7 +131,17 @@ _ACTIVE_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_ACTIVE_SECRETS", def
 
 
 def _is_sensitive_query_key(name: str) -> bool:
-    return any(tok in _SENSITIVE_QUERY_TOKENS for tok in _QUERY_TOKEN_SPLIT_RE.split(name.lower()) if tok)
+    """Return True if a query parameter name carries a credential token or suffix."""
+    segments = [seg for seg in _QUERY_TOKEN_SPLIT_RE.split(name) if seg]
+    if not segments:
+        return False
+    for seg in segments:
+        if seg.lower() in _SENSITIVE_QUERY_TOKENS:
+            return True
+        if any(tok.lower() in _SENSITIVE_QUERY_TOKENS for tok in _CAMEL_BOUNDARY_RE.split(seg) if tok):
+            return True
+    compacted = "".join(segments).lower()
+    return compacted in _SENSITIVE_QUERY_TOKENS or compacted.endswith(_SENSITIVE_QUERY_SUFFIXES)
 
 
 def _normalize_secrets(values: Iterable[str | None]) -> tuple[str, ...]:

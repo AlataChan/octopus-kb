@@ -306,7 +306,7 @@ def test_rc_exception_raised_with_from_none_drops_raw_cause_chain(tmp_path, monk
         ("https://host.invalid/v1?client_secret=QueryCanary", "QueryCanary"),
         ("https://host.invalid/v1?sig=QueryCanary", "QueryCanary"),
         ("https://host.invalid/v1?auth=QueryCanary", "QueryCanary"),
-        ("https://host.invalid/v1?user_pass=QueryCanary", "QueryCanary"),
+        ("https://host.invalid/v1?passwd=QueryCanary", "QueryCanary"),
         ("https://host.invalid/v1?cred=QueryCanary", "QueryCanary"),
     ],
 )
