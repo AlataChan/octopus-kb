@@ -47,15 +47,28 @@ class LLMInvalidOutputError(LLMError):
     """JSON mode was requested but the model response was not JSON."""
 
 
-Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, dict]]
+class _NonJsonBody:
+    """Marker returned by transport when an HTTP response body is not a JSON object."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, Any]]
 
 
 def _default_transport() -> Transport:
-    def _call(method: str, url: str, headers: dict[str, str], json_body: dict[str, Any], timeout: int) -> tuple[int, dict]:
+    def _call(method: str, url: str, headers: dict[str, str], json_body: dict[str, Any], timeout: int) -> tuple[int, Any]:
         if method.upper() != "POST":
             raise ValueError(f"Unsupported method: {method}")
         response = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
-        return response.status_code, response.json()
+        try:
+            payload = response.json()
+        except ValueError:
+            return response.status_code, _NonJsonBody(response.text)
+        if not isinstance(payload, dict):
+            return response.status_code, _NonJsonBody(response.text)
+        return response.status_code, payload
 
     return _call
 
@@ -125,6 +138,21 @@ class ChatClient:
                     raise LLMNetworkError(str(exc)) from exc
                 _sleep(_retry_delay(attempt))
                 continue
+            except json.JSONDecodeError as exc:
+                raise LLMError(f"LLM returned non-JSON response: {exc}") from exc
+
+            if isinstance(response_json, _NonJsonBody) or not isinstance(response_json, dict):
+                raw_text = response_json.text if isinstance(response_json, _NonJsonBody) else str(response_json)
+                snippet = " ".join(raw_text.split())[:200]
+                msg = f"LLM HTTP {status} returned non-JSON response"
+                if snippet:
+                    msg = f"{msg}: {snippet}"
+                if status >= 500:
+                    if attempt == attempts - 1:
+                        raise LLMNetworkError(msg)
+                    _sleep(_retry_delay(attempt))
+                    continue
+                raise LLMError(msg)
 
             if status in (401, 403):
                 raise LLMAuthError(_error_message(response_json, status))
@@ -146,12 +174,21 @@ class ChatClient:
 
 
 def _parse_response(data: dict, default_model: str) -> ChatResponse:
-    choices = data.get("choices") or []
-    choice = choices[0] if choices else {}
-    message = choice.get("message") or {}
-    usage = data.get("usage") or {}
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise LLMError("LLM returned empty response (missing choices)")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise LLMError("LLM returned empty response (missing message)")
+    raw_content = message.get("content")
+    if raw_content is None:
+        raise LLMError("LLM returned empty response (content is null)")
+    if not isinstance(raw_content, str):
+        raise LLMError(f"LLM returned non-string content ({type(raw_content).__name__})")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     return ChatResponse(
-        content=str(message.get("content", "")),
+        content=raw_content,
         model=str(data.get("model") or default_model),
         input_tokens=usage.get("prompt_tokens"),
         output_tokens=usage.get("completion_tokens"),
