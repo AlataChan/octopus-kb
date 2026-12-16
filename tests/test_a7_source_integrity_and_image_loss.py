@@ -188,7 +188,7 @@ def test_v_probe_m3_changed_unledgered_source_rejected_at_apply(tmp_path):
     # Inbox accept rejects with source_changed and retains item
     (vault / "raw" / "x.md").write_text("actual source\n", encoding="utf-8")
     p_inb = _write_prop(vault, "p-m3-inbox", confidence=0.5)
-    assert validate_proposal_file(p_inb, vault).status == "deferred"
+    assert validate_proposal_file(p_inb, vault, apply=True).status == "deferred"
     (vault / "raw" / "x.md").write_text("edited before accept\n", encoding="utf-8")
     inb_res = accept_inbox(vault, "p-m3-inbox")
     assert inb_res.status == "rejected"

@@ -82,7 +82,30 @@
         "ledger_status": {"type": "string"},
         "revision_id": {"type": ["string", "null"]},
         "logical_document_id": {"type": ["string", "null"]},
-        "access_label": {"type": ["string", "null"]}
+        "access_label": {"type": ["string", "null"]},
+        "authority": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "approval_id"],
+              "properties": {
+                "kind": {"const": "approval"},
+                "approval_id": {"type": ["string", "null"]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "attestation_id", "key_id"],
+              "properties": {
+                "kind": {"const": "attestation"},
+                "attestation_id": {"type": ["string", "null"]},
+                "key_id": {"type": ["string", "null"]}
+              }
+            }
+          ]
+        }
       }
     }
   }

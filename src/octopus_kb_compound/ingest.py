@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
+from octopus_kb_compound import __version__
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.models import PageMeta
 
@@ -17,6 +18,7 @@ _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _TRUNCATED_DATA_IMAGE_RE = re.compile(
     r"\]\(data:image/[^;)\s]+;base64\.\.\.\)"
 )
+_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 
 class OptionalDependencyMissing(RuntimeError):
@@ -48,7 +50,7 @@ def fetch_url_as_markdown(url: str, *, timeout: int = 30) -> tuple[str, dict[str
         f"https://r.jina.ai/{url}",
         headers={
             "Accept": "text/markdown",
-            "User-Agent": "octopus-kb/0.6",
+            "User-Agent": f"octopus-kb/{__version__}",
         },
     )
 
@@ -138,7 +140,23 @@ def generate_raw_page(
 
 
 def _extract_title(body: str) -> str | None:
+    fence_char: str | None = None
+    fence_len = 0
     for line in body.splitlines():
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            marker, rest = fence_match.group(1), fence_match.group(2)
+            if fence_char is None:
+                if marker[0] != "`" or "`" not in rest:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and not rest.strip():
+                fence_char = None
+                fence_len = 0
+                continue
+        if fence_char is not None:
+            continue
         stripped = line.strip()
         if stripped.startswith("# "):
             title = stripped[2:].strip()

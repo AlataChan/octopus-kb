@@ -8,7 +8,7 @@
 
 Instead of letting agents grep your vault, octopus-kb returns **decisions**: canonical identity, ordered evidence bundles, graph context, impact plans, and rule-gated LLM-assisted maintenance.
 
-**Version:** 0.6.0 · **Python:** 3.11+ · **License:** see repo
+**Version:** 0.6.1 · **Python:** 3.11+ · **License:** see repo
 
 中文入门：[资料怎样变成知识百科](docs/user-workflow.md) · [新手流程图](docs/diagrams/beginner/README.md)。
 包含文档分类处理方法、实际流程和现有能力边界；复杂图文与长文的外部处理建议不代表已实现自动处理。
@@ -122,6 +122,8 @@ Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`updat
 | `octopus-kb ingest-url <url> --vault <v> [--tags t1,t2] [--lang zh]` | Fetch a public URL via Jina Reader → `raw/*.md`. Rejects localhost and private IPs |
 | `octopus-kb ingest-file <path> --vault <v> [--tags t1,t2] [--lang zh]` | Convert a local file via `markitdown` → `raw/*.md` |
 
+> **Note:** The `[ingest]` extra (`markitdown[docx,pdf]>=0.1.5`) supports DOCX and PDF only; `.pptx` files are unsupported and fail with a missing-dependency error.
+
 ### Migration / Export
 
 | Command | Purpose |
@@ -151,7 +153,7 @@ LLM provider is config-driven. `.octopus-kb/config.toml` in the vault root:
 version = 1
 
 [llm]
-default_profile = "local-large"
+default_profile = "local-small"
 
 [llm.profiles.local-small]
 base_url = "http://localhost:11434/v1"
@@ -176,7 +178,50 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 Override per-call: `octopus-kb propose raw/foo.md --vault . --profile cloud-cheap`.
 
-Prompts are files — edit `prompts/propose.md` to change the proposer's instructions.
+### Model Policy (`OCTOPUS_KB_MODEL_POLICY`)
+
+`propose` enforces a fail-closed endpoint allowlist so vault content is never sent to an unapproved model or URL. When `OCTOPUS_KB_MODEL_POLICY` is unset, only the built-in local pair (`http://localhost:11434/v1` + `qwen2.5:7b-instruct`, matching `local-small` above) is allowed. To run `local-large` or any cloud profile, set `OCTOPUS_KB_MODEL_POLICY` to a JSON policy document:
+
+```bash
+export OCTOPUS_KB_MODEL_POLICY='{
+  "endpoints": [
+    {
+      "name": "local-large",
+      "base_url": "http://localhost:11434/v1",
+      "model": "qwen2.5:32b-instruct",
+      "accounting": {
+        "byte_bounded": true,
+        "per_message_overhead": 8,
+        "per_request_overhead": 16,
+        "image_cost": 1105,
+        "max_image_dimension": 2048
+      }
+    }
+  ],
+  "budget": {
+    "family": "kb.propose",
+    "calls": 32,
+    "input_tokens": 50000000,
+    "output_tokens": 200000,
+    "images": 8,
+    "gpu_seconds": 0
+  }
+}'
+```
+
+Policy format:
+- `endpoints[]`: allowlisted `(base_url, model)` pairs (trailing `/` on `base_url` is ignored). Each entry must include `accounting` with `byte_bounded: true`, `per_message_overhead`, `per_request_overhead`, `image_cost`, and `max_image_dimension`. Optional `text_f4` (`"observe"` or `"enforce"`) overrides the default PII redaction mode (secrets are always masked; PII defaults to `"observe"` on loopback endpoints and `"enforce"` on remote endpoints). Explicit `null` or non-string `text_f4` values fail closed, and setting `text_f4` inside `config.toml` is rejected (set `text_f4` in `OCTOPUS_KB_MODEL_POLICY` instead).
+- **Credential-free endpoint URLs:** `base_url` values in `config.toml`, `OCTOPUS_KB_MODEL_POLICY`, and `ChatClient` must not contain URL userinfo (`user:pass@`) or query parameter names matching the built-in sensitive name check: whole parameter-name tokens split on `_`, `-`, `.`, and camelCase boundaries (case-insensitive) or compacted names matching `key`, `apikey`, `token`, `secret`, `sig`, `signature`, `auth`, `authorization`, `pass`, `passwd`, `password`, `pwd`, `cred`, `creds`, `credential`, `credentials`, `session`, or `cookie`, plus compacted names ending with `token`, `secret`, `password`, `passwd`, or `apikey` (for example, `api_key`, `accessToken`, `password`, `session_id`, `sessionId`, and `accesstoken` are rejected, while `author`, `design`, `api-version`, `keyword`, `monkey`, and single-word `sessionid` are accepted; this name-based check targets common credential parameter names rather than arbitrary query-credential detection). `/chat/completions` is appended to the parsed URL path while preserving any query string. Credential-bearing URLs are rejected at load so credentials never reach HTTP client logs or diagnostics; pass API keys via `api_key_env` instead.
+- `budget` (optional): per-request `RunBudget` limits for `kb.propose` (`calls`, `input_tokens`, `output_tokens`, `images`, `gpu_seconds`). A fresh `RunBudget` is instantiated on each `propose` invocation, bounding prompt/output size and in-call retries rather than cumulative spend across separate runs. Omit to use the built-in default budget.
+- **Served-model equality:** `propose` compares the raw provider-reported response `model` against the requested model and allowlist before any display sanitising (if a provider omits `model`, it defaults to the requested model; explicit `null`, empty, or non-string values fail closed with `served_model_invalid`). A raw served name failing `^[A-Za-z0-9._:/@+-]{1,128}$` (or containing a secret span) fails closed with `served_model_invalid` and receives no allowlist suggestion snippet; the display placeholder `<invalid served model name>` is rejected as a profile or allowlist model value. For valid but different names (e.g., a dated snapshot like `gpt-4o-mini-2024-07-18`), `served_model_mismatch` reports both names and prints a sanitized `OCTOPUS_KB_MODEL_POLICY` snippet.
+
+### Redaction & Credential Protection Boundary
+
+- **Best-effort free-text masking vs. hard protection boundary:** Free-text secret masking in notes is **best-effort and pattern-based**. The actual protection boundary is the **fail-closed model allowlist** plus **exact active-credential scrub and reject**: configured active credentials bound in `secret_scope` (API keys and sensitive request headers, length ≥ 8) are masked in outbound prompts (including direct `ChatClient` message copies), diagnostics, and `httpx`/`httpcore` logs (including `exc_info`, `exc_text`, and `stack_info`), and any selected model output (live response, cache replay, or late store winner) containing an active credential in raw text or decoded JSON keys and string values is rejected with `model_output_contains_credential` before publishing (no proposal, inbox item, replay copy, new interpretation record, or wiki write; only SHA-256 and byte length are persisted).
+- **Exact free-text detection rule:** Bare auth-scheme credentials (`Bearer` / `Basic` / `Token`) match only on the **same line**, with **value length ≥ 8**, and **containing a digit or punctuation** (`[0-9._~+/=-]`); explicit `Authorization` and `Proxy-Authorization` **header values are masked to end of line** (including indented folded continuations after trailing whitespace and a line break). In `enforce` mode, all secret, active-secret, and PII spans are resolved in one sorted merge.
+- **Known redaction gaps:** Inline-code continuations (wrapped keys inside backticks) and plain/alphabetic split continuations followed by prose, percent-encoded query parameter names in free-text notes (endpoint URLs at config/policy/client load decode and reject them), short values (known active secrets shorter than 8 characters are ignored for scrubbing to avoid corrupting ordinary text, and bare scheme values shorter than 8 characters are not masked outside headers), and mixed-separator phone formats.
+
+Prompts are packaged resources — at runtime `propose` loads `src/octopus_kb_compound/_prompts/propose.md` via `importlib.resources` (the repo-root `prompts/propose.md` is a reference mirror, not read directly at runtime).
 
 ---
 
@@ -239,10 +284,12 @@ my-vault/
 │   ├── config.toml        # LLM provider profiles
 │   ├── rules.yaml         # (optional) user validator rules
 │   ├── proposals/         # LLM-proposed diffs
+│   ├── deferred/          # propose-stage deferred requests (policy/budget)
 │   ├── audit/             # stateful per-proposal record (pending→applied|rolled_back)
-│   ├── inbox/             # deferred proposals
-│   ├── rejections/        # hard-rejected proposals with rule_id
-│   └── staging/           # in-flight apply workspace
+│   ├── inbox/             # deferred proposals awaiting human review
+│   ├── rejections/        # rejected proposals with reason / rule_id
+│   ├── txn/               # in-flight apply transaction workspace
+│   └── staging/           # delivery-envelope staging area (ingest-envelope)
 ```
 
 `examples/minimal-vault/` and `examples/expanded-vault/` ship as reference shapes.
@@ -304,11 +351,13 @@ These settings come from the deployment, not from a request:
 
 An identical replayed `propose` returns the stored proposal with `replayed: true` and does not call the transport. A different body under the same id is still a collision.
 
-The legacy write paths (`validate --apply`, inbox accept, migrate, and the other mutation commands) are not gated by an approval. They stay ungated and are reported `unledgered`.
+Write paths (`validate --apply` and `inbox --accept`) require valid lineage and may require approval, depending on the activation authority (for example, reviewer-approved vs verifier-attested activation), when a proposal's source is parser-managed (from an activated revision under `.octopus-kb/revisions/`); unledgered local sources, `migrate`, and the other legacy mutation commands stay ungated and are reported `unledgered`.
+
+> **Known limitation (Gov-auth, frozen per D1):** A signed `publish` approval that activates a revision also authorizes applying proposals derived from that revision, and approval verification checks `expires_at` without checking `issued_at`. Hardening this scope is deferred until after v0.8.
 
 ## Status
 
-0.6.0 delivered: deterministic core + agent decision CLI + rule-gated LLM propose loop + eval baseline.
+0.6.1 (Unreleased): safety & installability hardening (single open transaction, guarded writes, wheel packaging, pure dry `validate`, `.octopus-kb/rules.yaml`, D5 redaction, and contract fixes) on top of the 0.6.0 deterministic core, agent decision CLI, rule-gated LLM propose loop, and eval baseline.
 
 Contributions welcome. Issues and PRs on the upstream repo.
 

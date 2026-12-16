@@ -113,7 +113,7 @@ def test_no_double_evaluation_validate_but_inbox_twice(tmp_path):
 def test_second_inbox_reject(tmp_path):
     v, k, p = _start(tmp_path)
     p["operations"] = [_create_op("wiki/New.md", confidence=0.5)]
-    assert a.validate_proposal_file(_write_proposal(v, p), v).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v, p), v, apply=True).status == "deferred"
 
     real_apply = inbox._apply_locked
 
@@ -138,7 +138,7 @@ def test_second_inbox_reject(tmp_path):
 def test_inbox_rejection_unsynced(tmp_path):
     v, k, p = _start(tmp_path)
     p["operations"][0]["confidence"] = 0.5
-    assert a.validate_proposal_file(_write_proposal(v, p), v).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v, p), v, apply=True).status == "deferred"
     inbox_file = k / "inbox" / "p1.json"
     orig_fsync = os.fsync
     orig_unlink = Path.unlink

@@ -27,7 +27,7 @@ Maintain the wiki as a living artifact. Every change should improve structure, e
 
 `plan-maintenance` does not mutate the vault; treat its output as guidance.
 
-To turn a raw source into wiki changes through the rule gate, run `octopus-kb propose raw/<file> --vault . --json`, then `octopus-kb validate .octopus-kb/proposals/<id>.json --vault . --apply --json`. Without `--apply`, `validate` is not a pure dry run: a reject verdict is written to `.octopus-kb/rejections/` and a defer verdict to `.octopus-kb/inbox/`.
+To turn a raw source into wiki changes through the rule gate, run `octopus-kb propose raw/<file> --vault . --json`, then `octopus-kb validate .octopus-kb/proposals/<id>.json --vault . --apply --json`. Without `--apply`, `validate` runs the same preflight checks (rules including `.octopus-kb/rules.yaml`, target existence, source spans, write boundary, lineage, and in-memory overlay lint) as a pure read-only dry run and writes nothing to `.octopus-kb/inbox/`, `.octopus-kb/rejections/`, or `.octopus-kb/audit/`. Decisions and changes are recorded only when `--apply` is passed.
 
 For health checks, use `octopus-kb vault-summary .` and `octopus-kb validate-frontmatter <path> --json`.
 

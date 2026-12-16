@@ -171,7 +171,7 @@ def _defer_via_validate(vault: Path) -> Path:
     directory.mkdir(parents=True)
     path = directory / f"{proposal['id']}.json"
     path.write_text(json.dumps(proposal), encoding="utf-8")
-    assert validate_proposal_file(path, vault).status == "deferred"
+    assert validate_proposal_file(path, vault, apply=True).status == "deferred"
     return vault / ".octopus-kb" / "inbox" / f"{proposal['id']}.json"
 
 

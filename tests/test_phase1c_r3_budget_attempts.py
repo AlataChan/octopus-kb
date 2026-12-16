@@ -93,7 +93,14 @@ def test_calls_limit_one_starts_at_zero_and_does_not_retry(tmp_path, monkeypatch
     with pytest.raises(ProposeDeferred) as caught:
         propose_from_raw(raw, vault)
     assert caught.value.reason == "budget_exhausted"
-    assert _inbox(vault)["diagnostic"] == "slow"
+    deferred = _inbox(vault)
+    assert "429" in deferred["diagnostic"]
+    assert "application/json" in deferred["diagnostic"]
+    assert "slow" not in deferred["diagnostic"]
+    assert deferred["upstream"]["status_code"] == 429
+    assert deferred["upstream"]["content_type"] == "application/json"
+    assert deferred["upstream"]["byte_length"] > 0
+    assert len(deferred["upstream"]["sha256"]) == 64
     assert len(calls) == 1
     assert budget.used.calls == 1
 
@@ -114,8 +121,13 @@ def test_retry_stops_when_the_call_budget_is_spent(tmp_path, monkeypatch):
     with pytest.raises(ProposeDeferred) as caught:
         propose_from_raw(raw, vault)
     assert caught.value.reason == "budget_exhausted"
-    assert _inbox(vault)["reason"] == "budget_exhausted"
-    assert _inbox(vault)["diagnostic"] == "still-slow"
+    deferred = _inbox(vault)
+    assert deferred["reason"] == "budget_exhausted"
+    assert "429" in deferred["diagnostic"]
+    assert "still-slow" not in deferred["diagnostic"]
+    assert deferred["upstream"]["status_code"] == 429
+    assert deferred["upstream"]["byte_length"] > 0
+    assert len(deferred["upstream"]["sha256"]) == 64
     assert len(calls) == 2
     assert budget.used.calls == 2
 
@@ -135,7 +147,12 @@ def test_token_exhaustion_after_a_retry_defers_budget_exhausted(tmp_path, monkey
     with pytest.raises(ProposeDeferred) as caught:
         propose_from_raw(raw, vault)
     assert caught.value.reason == "budget_exhausted"
-    assert _inbox(vault)["diagnostic"] == "token-wait"
+    deferred = _inbox(vault)
+    assert "429" in deferred["diagnostic"]
+    assert "token-wait" not in deferred["diagnostic"]
+    assert deferred["upstream"]["status_code"] == 429
+    assert deferred["upstream"]["byte_length"] > 0
+    assert len(deferred["upstream"]["sha256"]) == 64
     assert len(calls) == 1
     assert budget.used.output_tokens == 4000
 

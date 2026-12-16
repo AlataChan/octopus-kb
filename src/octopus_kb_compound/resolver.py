@@ -169,12 +169,35 @@ def contained_leaf(root: str | Path, candidate: str | Path) -> Path:
     """Real path of one leaf that stays inside ``root``.
 
     Call this before reading the leaf. An escaping symlink, a broken link,
-    and any other path whose realpath leaves ``root`` raise ``VaultRootError``
-    and are not opened.
+    and any other path whose realpath leaves ``root`` raise
+    ``VaultRootError("outside_root")`` and are not opened. A missing
+    non-symlink leaf inside ``root`` raises ``VaultRootError("not_found")``.
     """
     boundary = Path(root).resolve()
+    raw = Path(candidate)
+    if not raw.is_absolute():
+        raw = boundary / raw
     try:
-        target = Path(candidate).resolve(strict=True)
+        target = raw.resolve(strict=True)
+    except FileNotFoundError as exc:
+        try:
+            non_strict = raw.resolve(strict=False)
+        except OSError:
+            raise VaultRootError("outside_root") from exc
+        if not _contained(non_strict, boundary):
+            raise VaultRootError("outside_root") from exc
+        if raw.is_symlink():
+            raise VaultRootError("outside_root") from exc
+        cur = boundary
+        try:
+            rel_parts = raw.relative_to(boundary).parts
+        except ValueError:
+            rel_parts = ()
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise VaultRootError("outside_root") from exc
+        raise VaultRootError("not_found") from exc
     except OSError as exc:
         raise VaultRootError("outside_root") from exc
     if not _contained(target, boundary):

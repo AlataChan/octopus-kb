@@ -103,7 +103,7 @@ def test_unlocked_reject(tmp_path):
     # 1. reject_inbox acquires real OS flock on apply.lock
     v0, k0, p0 = _start(tmp_path / "lock_check")
     p0["operations"][0]["confidence"] = 0.5
-    assert a.validate_proposal_file(_write_proposal(v0, p0), v0).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v0, p0), v0, apply=True).status == "deferred"
     real_write_rej = inbox._write_rejection
     lock_held = {"blocked": False}
 
@@ -126,7 +126,7 @@ def test_unlocked_reject(tmp_path):
     # 2. Same-thread reentrant reject_inbox during accept_inbox is refused (never both applied & rejected)
     v1, k1, p1 = _start(tmp_path / "same_thread")
     p1["operations"][0]["confidence"] = 0.5
-    assert a.validate_proposal_file(_write_proposal(v1, p1), v1).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v1, p1), v1, apply=True).status == "deferred"
     real_apply = inbox._apply_locked
 
     def nested_reject(*args, **kwargs):
@@ -142,7 +142,7 @@ def test_unlocked_reject(tmp_path):
     # 3. Cross-thread reject_inbox waits for accept_inbox lock, then sees item already consumed
     v2, k2, p2 = _start(tmp_path / "cross_thread")
     p2["operations"][0]["confidence"] = 0.5
-    assert a.validate_proposal_file(_write_proposal(v2, p2), v2).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v2, p2), v2, apply=True).status == "deferred"
     entered = threading.Event()
     release = threading.Event()
 

@@ -233,8 +233,8 @@ def test_f5_contained_destination_allows_new_page_in_new_wiki_subdir(tmp_path):
     vault = _seed_with_raw(tmp_path, "f5_new_page")
     rel = "wiki/brand-new/nested/Page.md"
 
-    # contained_leaf stays read-only and still rejects non-existent leaves
-    with pytest.raises(VaultRootError, match="outside_root"):
+    # contained_leaf stays read-only and rejects non-existent in-vault leaves as not_found (R13.5)
+    with pytest.raises(VaultRootError, match="not_found"):
         contained_leaf(vault, vault / rel)
 
     dest = contained_destination(vault, rel)

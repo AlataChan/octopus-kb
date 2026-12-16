@@ -14,13 +14,22 @@ from typing import Any
 
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.controls import (
+    INVALID_SERVED_MODEL,
+    ActiveSecretLeakError,
     InterpretationStore,
+    PolicyError,
     Reservation,
     accounted_input,
+    assert_no_active_secret,
     interpretation_key,
+    is_valid_served_model,
     load_budget,
     load_policy,
     request_digest,
+    safe_diag,
+    sanitize_endpoint,
+    sanitize_served_model,
+    secret_scope,
 )
 from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
@@ -48,12 +57,17 @@ from octopus_kb_compound import llm as llm_mod
 from octopus_kb_compound.llm import (
     ChatClient,
     ChatRequest,
+    LLMCredentialLeakError,
     LLMError,
     LLMInvalidOutputError,
     LLMNetworkError,
     LLMRateLimitError,
 )
-from octopus_kb_compound.proposals import proposal_id_from_key, save_proposal, validate_proposal_dict
+from octopus_kb_compound.proposals import (
+    proposal_id_from_key,
+    save_proposal,
+    validate_proposal_error_paths,
+)
 from octopus_kb_compound.retrieve import build_retrieval_bundle
 
 
@@ -68,11 +82,11 @@ class ProposeRuntimeError(RuntimeError):
 class ProposeDeferred(ProposeRuntimeError):
     """The prompt was not sent. The part is in the inbox."""
 
-    def __init__(self, reason: str, measured_size: int, path: str):
+    def __init__(self, reason: str, measured_size: int, path: str, message: str | None = None):
         self.reason = reason
         self.measured_size = measured_size
         self.path = path
-        super().__init__(reason)
+        super().__init__(message or reason)
 
 
 @dataclass(frozen=True)
@@ -83,6 +97,8 @@ class _Send:
     base_digest: str
     attempt_digest: str
     served_model: str
+    body_length: int | None = None
+    body_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,7 +155,7 @@ def propose_from_raw(
         profile_key = profile_name or config.default_profile
         profile = config.resolve_profile(profile_name)
     except ConfigError as exc:
-        raise ProposeInputError(str(exc)) from exc
+        raise ProposeInputError(str(exc)) from None
 
     prompt_path = _prompt_path()
     prompt_bytes = prompt_path.read_bytes()
@@ -156,76 +172,143 @@ def propose_from_raw(
         },
     )
 
-    client = ChatClient(**profile.as_client_kwargs())
     source_provenance = provenance or raw_rel_path
-    try:
-        proposal, raw_response, response_key, replayed, producing_attempt, base_digest, served_model = _request_proposal_json(
-            client,
-            prompt,
-            root,
-            provenance=source_provenance,
-            prompt_digest=prompt_sha,
-            endpoint=profile.base_url,
-            model=profile.model,
+    with secret_scope((profile.api_key,)):
+        client = ChatClient(**profile.as_client_kwargs())
+        try:
+            proposal, raw_response, response_key, replayed, producing_attempt, base_digest, attempt_digest, served_model = _request_proposal_json(
+                client,
+                prompt,
+                root,
+                provenance=source_provenance,
+                prompt_digest=prompt_sha,
+                endpoint=profile.base_url,
+                model=profile.model,
+                profile_name=profile_key,
+                source_sha256=raw_sha,
+            )
+        except LLMError as exc:
+            raise ProposeRuntimeError(str(exc)) from None
+        stamp_kwargs = {
+            "proposal_id": proposal_id_from_key(response_key),
+            "raw_rel_path": raw_rel_path,
+            "raw_sha": raw_sha,
+            "profile_key": profile_key,
+            "model": profile.model,
+            "prompt_sha": prompt_sha,
+        }
+        proposal = _validate_selected_proposal(root, raw_response, parsed=proposal, **stamp_kwargs)
+
+        if not replayed:
+            store = InterpretationStore(root)
+            stored = store.publish(
+                response_key,
+                raw_response,
+                provenance=source_provenance,
+                request_digest_hex=base_digest,
+                attempt=producing_attempt,
+                served_model=served_model,
+            )
+            if stored != raw_response:
+                proposal = _validate_selected_proposal(root, stored, **stamp_kwargs)
+            store.record_attempt(
+                response_key,
+                provenance=source_provenance,
+                request_digest_hex=attempt_digest,
+                attempt=producing_attempt,
+                served_model=served_model,
+                reason="accepted",
+            )
+        saved = save_proposal(proposal, root)
+        write_lineage(root, proposal)
+        return ProposeResult(
+            proposal_id=str(proposal["id"]),
+            path=saved.relative_to(root).as_posix(),
+            operations=len(proposal.get("operations", [])),
+            replayed=replayed,
         )
-    except LLMError as exc:
-        raise ProposeRuntimeError(str(exc)) from exc
-    if not isinstance(proposal, dict):
+
+
+_UNPARSED = object()
+
+
+def _reject_credential_leak(vault: Path, byte_length: int, sha256_hex: str) -> None:
+    _write_rejection(
+        vault,
+        "model_output_contains_credential",
+        {
+            "reason": "model_output_contains_credential",
+            "byte_length": byte_length,
+            "sha256": sha256_hex,
+        },
+    )
+
+
+def _validate_selected_proposal(
+    root: Path,
+    raw_response: str,
+    *,
+    parsed: Any = _UNPARSED,
+    proposal_id: str,
+    raw_rel_path: str,
+    raw_sha: str,
+    profile_key: str,
+    model: str,
+    prompt_sha: str,
+) -> dict[str, Any]:
+    decoded = parsed
+    if decoded is _UNPARSED:
+        try:
+            decoded = json.loads(raw_response)
+        except (ValueError, RecursionError):
+            decoded = _UNPARSED
+    raw_out_bytes = raw_response.encode("utf-8")
+    try:
+        assert_no_active_secret(raw_response, None if decoded is _UNPARSED else decoded)
+    except ActiveSecretLeakError:
+        _reject_credential_leak(root, len(raw_out_bytes), hashlib.sha256(raw_out_bytes).hexdigest())
+        raise ProposeRuntimeError(
+            "model_output_contains_credential: model response contained an active credential"
+        ) from None
+    if decoded is _UNPARSED or not isinstance(decoded, dict):
         _write_rejection(
             root,
             "schema_invalid",
-            {"reason": "schema_invalid", "errors": ["proposal must be a JSON object"], "proposal": proposal},
+            {
+                "reason": "schema_invalid",
+                "status_code": 200,
+                "content_type": "application/json",
+                "byte_length": len(raw_out_bytes),
+                "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                "error_paths": [""],
+            },
         )
         raise ProposeRuntimeError("proposal schema invalid")
-
     _stamp_proposal(
-        proposal,
-        proposal_id=proposal_id_from_key(response_key),
+        decoded,
+        proposal_id=proposal_id,
         raw_rel_path=raw_rel_path,
         raw_sha=raw_sha,
         profile_key=profile_key,
-        model=profile.model,
+        model=model,
         prompt_sha=prompt_sha,
     )
-
-    errors = validate_proposal_dict(proposal)
-    if errors:
+    error_paths = validate_proposal_error_paths(decoded)
+    if error_paths:
         _write_rejection(
             root,
             "schema_invalid",
-            {"reason": "schema_invalid", "errors": errors, "proposal": proposal},
+            {
+                "reason": "schema_invalid",
+                "status_code": 200,
+                "content_type": "application/json",
+                "byte_length": len(raw_out_bytes),
+                "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                "error_paths": error_paths,
+            },
         )
         raise ProposeRuntimeError("proposal schema invalid")
-
-    if not replayed:
-        stored = InterpretationStore(root).publish(
-            response_key,
-            raw_response,
-            provenance=source_provenance,
-            request_digest_hex=base_digest,
-            attempt=producing_attempt,
-            served_model=served_model,
-        )
-        if stored != raw_response:
-            proposal = json.loads(stored)
-            raw_response = stored
-            _stamp_proposal(
-                proposal,
-                proposal_id=proposal_id_from_key(response_key),
-                raw_rel_path=raw_rel_path,
-                raw_sha=raw_sha,
-                profile_key=profile_key,
-                model=profile.model,
-                prompt_sha=prompt_sha,
-            )
-    saved = save_proposal(proposal, root)
-    write_lineage(root, proposal)
-    return ProposeResult(
-        proposal_id=str(proposal["id"]),
-        path=saved.relative_to(root).as_posix(),
-        operations=len(proposal.get("operations", [])),
-        replayed=replayed,
-    )
+    return decoded
 
 
 def _stamp_proposal(
@@ -312,12 +395,18 @@ def _request_proposal_json(
     prompt_digest: str,
     endpoint: str,
     model: str,
-) -> tuple[Any, str, str, bool, int, str, str]:
+    profile_name: str = "default",
+    source_sha256: str | None = None,
+) -> tuple[Any, str, str, bool, int, str, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
-    budget = load_budget()
-    policy = load_policy()
-    last_output = ""
+    try:
+        budget = load_budget()
+        policy = load_policy()
+    except (PolicyError, ValueError) as exc:
+        raise ProposeInputError(str(exc)) from None
+    last_body_len = 0
+    last_body_sha = hashlib.sha256(b"").hexdigest()
     response_format = {"type": "json_object"}
     store = InterpretationStore(vault)
     for attempt in range(1, 3):
@@ -332,27 +421,21 @@ def _request_proposal_json(
             prompt_digest=prompt_digest,
             endpoint=endpoint,
             model=model,
+            profile_name=profile_name,
             response_format=response_format,
             source_path=provenance,
+            source_sha256=source_sha256,
         )
         if sent.replayed:
-            return json.loads(sent.content), sent.content, sent.key, True, attempt, sent.base_digest, sent.served_model
+            return _UNPARSED, sent.content, sent.key, True, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
         parsed = _UNPARSED
         if sent.content:
             try:
                 parsed = json.loads(sent.content)
-            except json.JSONDecodeError as exc:
-                last_output = str(exc)
+            except (ValueError, RecursionError):
+                pass
         if parsed is not _UNPARSED:
-            store.record_attempt(
-                sent.key,
-                provenance=provenance,
-                request_digest_hex=sent.attempt_digest,
-                attempt=attempt,
-                served_model=sent.served_model,
-                reason="accepted",
-            )
-            return parsed, sent.content, sent.key, False, attempt, sent.base_digest, sent.served_model
+            return parsed, sent.content, sent.key, False, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
         store.record_attempt(
             sent.key,
             provenance=provenance,
@@ -361,14 +444,23 @@ def _request_proposal_json(
             served_model=sent.served_model,
             reason="non_json",
         )
-        last_output = last_output or sent.content
+        raw_non_json = sent.content.encode("utf-8")
+        last_body_len = sent.body_length if sent.body_length is not None else len(raw_non_json)
+        last_body_sha = sent.body_sha256 or hashlib.sha256(raw_non_json).hexdigest()
         if attempt == 1:
             messages = [*base_messages, {"role": "user", "content": _retry_schema_reminder()}]
             continue
         _write_rejection(
             vault,
             "llm_non_json",
-            {"reason": "llm_non_json", "last_output": last_output, "attempts": 2},
+            {
+                "reason": "llm_non_json",
+                "status_code": 200,
+                "content_type": "application/json",
+                "byte_length": last_body_len,
+                "sha256": last_body_sha,
+                "attempts": 2,
+            },
         )
         raise ProposeRuntimeError("LLM returned non-JSON output")
     raise ProposeRuntimeError("LLM returned non-JSON output")
@@ -386,8 +478,10 @@ def _controlled_send(
     prompt_digest: str,
     endpoint: str,
     model: str,
+    profile_name: str = "default",
     response_format: dict,
     source_path: str,
+    source_sha256: str | None = None,
 ) -> _Send:
     base = _bind_request(
         policy,
@@ -397,9 +491,16 @@ def _controlled_send(
         provenance=provenance,
         prompt_digest=prompt_digest,
         response_format=response_format,
+        source_sha256=source_sha256,
     )
     if not base.decision.allowed:
-        _defer(vault, base.decision.disposition, 0, source_path)
+        denial_msg = _policy_denial_message(
+            base.decision.disposition,
+            profile_name=profile_name,
+            endpoint=endpoint,
+            model=model,
+        )
+        _defer(vault, base.decision.disposition, 0, source_path, diagnostic=denial_msg, message=denial_msg)
     store = InterpretationStore(vault)
     cached = store.lookup(base.key)
     if isinstance(cached, str):
@@ -423,9 +524,16 @@ def _controlled_send(
             provenance=provenance,
             prompt_digest=prompt_digest,
             response_format=response_format,
+            source_sha256=source_sha256,
         )
         if not bound.decision.allowed:
-            _defer(vault, bound.decision.disposition, 0, source_path)
+            denial_msg = _policy_denial_message(
+                bound.decision.disposition,
+                profile_name=profile_name,
+                endpoint=endpoint,
+                model=model,
+            )
+            _defer(vault, bound.decision.disposition, 0, source_path, diagnostic=denial_msg, message=denial_msg)
     redacted = bound.redacted
     decision = bound.decision
     measured = accounted_input(
@@ -453,15 +561,33 @@ def _controlled_send(
                     "budget_exhausted",
                     measured + output_allowance,
                     source_path,
-                    diagnostic=str(last_error),
+                    diagnostic=last_error.persisted_summary(),
+                    upstream=last_error.persisted_meta() or None,
                 )
             reason = "oversized_prompt" if exceeded in {"input_tokens", "output_tokens", "images"} else "budget_exhausted"
             _defer(vault, reason, measured + output_allowance, source_path)
         try:
             response = client.chat(request, retries=0)
+        except LLMCredentialLeakError as exc:
+            budget.settle(reservation, None, timeout=True)
+            _reject_credential_leak(
+                vault,
+                exc.body_length if exc.body_length is not None else 0,
+                exc.body_sha256 or hashlib.sha256(b"").hexdigest(),
+            )
+            raise
         except LLMInvalidOutputError as exc:
             budget.settle(reservation, None)
-            return _Send(str(exc), base.key, False, base.digest, bound.digest, "")
+            return _Send(
+                "",
+                base.key,
+                False,
+                base.digest,
+                bound.digest,
+                "",
+                body_length=exc.body_length,
+                body_sha256=exc.body_sha256,
+            )
         except (LLMRateLimitError, LLMNetworkError) as exc:
             budget.settle(reservation, None, timeout=True)
             last_error = exc
@@ -473,9 +599,28 @@ def _controlled_send(
             budget.settle(reservation, None, timeout=True)
             raise
         budget.settle(reservation, _observed_usage(response, reservation))
-        if response.model != model:
-            raise LLMError("served_model_mismatch")
-        return _Send(response.content, base.key, False, base.digest, bound.digest, response.model)
+        raw_served = response.model
+        if not is_valid_served_model(raw_served):
+            safe_endpoint = sanitize_endpoint(endpoint)
+            safe_profile = safe_diag(profile_name, limit=128)
+            safe_requested = sanitize_served_model(model)
+            raise LLMError(
+                f"served_model_invalid: profile '{safe_profile}' ({safe_endpoint}) requested model "
+                f"'{safe_requested}', but the provider returned an invalid model identifier "
+                f"({INVALID_SERVED_MODEL})"
+            ) from None
+        if raw_served != model or policy._entry(endpoint, raw_served, None) is None:
+            safe_endpoint = sanitize_endpoint(endpoint)
+            safe_profile = safe_diag(profile_name, limit=128)
+            safe_requested = sanitize_served_model(model)
+            snippet = _allowlist_snippet(safe_profile, safe_endpoint, raw_served)
+            raise LLMError(
+                f"served_model_mismatch: profile '{safe_profile}' ({safe_endpoint}) requested model "
+                f"'{safe_requested}', but the provider served '{raw_served}'. "
+                f"To allow the served model, update the profile's model to '{raw_served}' "
+                f"and allowlist it via OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+            ) from None
+        return _Send(response.content, base.key, False, base.digest, bound.digest, raw_served)
     if last_error is not None:
         raise last_error
     raise LLMError("LLM request failed")
@@ -489,9 +634,6 @@ class _Bound:
     key: str
 
 
-_UNPARSED = object()
-
-
 def _bind_request(
     policy,
     *,
@@ -501,6 +643,7 @@ def _bind_request(
     provenance: str,
     prompt_digest: str,
     response_format: dict,
+    source_sha256: str | None = None,
 ) -> _Bound:
     decision = policy.apply(
         endpoint=endpoint,
@@ -522,6 +665,7 @@ def _bind_request(
         prompt_version_digest=prompt_digest,
         request_digest_hex=digest,
         policy_digest=policy.digest,
+        source_sha256=source_sha256,
     )
     return _Bound(decision, redacted, digest, key)
 
@@ -538,16 +682,61 @@ def _observed_usage(response, reserved: Reservation) -> Reservation | None:
     )
 
 
+def _allowlist_snippet(profile_name: str, endpoint: str, model: str) -> str:
+    safe_endpoint = sanitize_endpoint(endpoint).rstrip("/")
+    doc = {
+        "endpoints": [
+            {
+                "name": profile_name,
+                "base_url": safe_endpoint,
+                "model": model,
+                "accounting": {
+                    "byte_bounded": True,
+                    "per_message_overhead": 8,
+                    "per_request_overhead": 16,
+                    "image_cost": 1105,
+                    "max_image_dimension": 2048,
+                },
+            }
+        ]
+    }
+    return json.dumps(doc, ensure_ascii=False)
+
+
+def _policy_denial_message(
+    disposition: str,
+    *,
+    profile_name: str,
+    endpoint: str,
+    model: str,
+) -> str:
+    safe_endpoint = sanitize_endpoint(endpoint)
+    snippet = _allowlist_snippet(profile_name, safe_endpoint, model)
+    if disposition == "accounting_unavailable":
+        return (
+            f"accounting_unavailable: profile '{profile_name}' ({safe_endpoint} / {model}) "
+            f"is missing byte-bounded accounting in OCTOPUS_KB_MODEL_POLICY. "
+            f"To allow this pair, set OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+        )
+    return (
+        f"policy_denied: profile '{profile_name}' ({safe_endpoint} / {model}) "
+        f"is not allowlisted in OCTOPUS_KB_MODEL_POLICY. "
+        f"To allow this pair, set OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+    )
+
+
 def _defer(
     vault: Path,
     reason: str,
     measured_size: int,
     source_path: str,
     diagnostic: str | None = None,
+    message: str | None = None,
+    upstream: dict[str, Any] | None = None,
 ) -> None:
     directory = require_control_dir(vault, "deferred", create=True)
     proposal_id = "deferred-" + uuid.uuid4().hex[:16]
-    payload = {
+    payload: dict[str, Any] = {
         "id": proposal_id,
         "kind": "deferred_request",
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -557,12 +746,21 @@ def _defer(
         "source": {"kind": "propose", "path": source_path},
         "status": "deferred",
     }
-    if diagnostic:
-        payload["diagnostic"] = diagnostic
+    safe_diagnostic = safe_diag(diagnostic, limit=None) if diagnostic else None
+    safe_message = safe_diag(message, limit=None) if message else None
+    if safe_diagnostic:
+        payload["diagnostic"] = safe_diagnostic
+    if upstream:
+        payload["upstream"] = upstream
     target = directory / f"{proposal_id}.json"
     atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     fsync_dir(directory)
-    raise ProposeDeferred(reason, measured_size, target.relative_to(vault.resolve()).as_posix())
+    raise ProposeDeferred(
+        reason,
+        measured_size,
+        target.relative_to(vault.resolve()).as_posix(),
+        message=safe_message,
+    )
 
 
 def _retry_schema_reminder() -> str:

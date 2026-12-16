@@ -4,7 +4,14 @@ import os
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+
+from octopus_kb_compound.controls import (
+    INVALID_SERVED_MODEL,
+    endpoint_credential_error,
+    format_validation_error,
+    safe_diag,
+)
 
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
@@ -50,6 +57,11 @@ class Config:
         raw = self.profiles.get(profile_name)
         if raw is None:
             raise ConfigError(f"Unknown LLM profile: {profile_name}")
+        cred_err = endpoint_credential_error(raw.base_url)
+        if cred_err is not None:
+            raise ConfigError(f"LLM profile '{profile_name}' base_url {cred_err}")
+        if raw.model.strip() == INVALID_SERVED_MODEL:
+            raise ConfigError(f"LLM profile '{profile_name}' model must not be the invalid served model placeholder")
         api_key = os.environ.get(raw.api_key_env, "") if raw.api_key_env else ""
         return Profile(
             base_url=raw.base_url,
@@ -74,16 +86,31 @@ def load_config(vault_root: str | Path) -> Config:
             },
         )
 
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid config.toml: {safe_diag(exc, limit=200)}") from None
     if data.get("version") != 1:
         raise ConfigError(f"Unsupported config version in {path}: {data.get('version')!r}")
 
     llm = data.get("llm") or {}
+    if isinstance(llm, dict) and "text_f4" in llm:
+        raise ConfigError("set text_f4 in OCTOPUS_KB_MODEL_POLICY")
     profiles_raw = llm.get("profiles") or {}
-    profiles = {
-        name: _ProfileConfig.model_validate(value)
-        for name, value in profiles_raw.items()
-    }
+    profiles: dict[str, _ProfileConfig] = {}
+    for name, value in profiles_raw.items():
+        if isinstance(value, dict) and "text_f4" in value:
+            raise ConfigError(f"LLM profile '{name}': set text_f4 in OCTOPUS_KB_MODEL_POLICY")
+        try:
+            cfg = _ProfileConfig.model_validate(value)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid LLM profile '{name}': {format_validation_error(exc)}") from None
+        cred_err = endpoint_credential_error(cfg.base_url)
+        if cred_err is not None:
+            raise ConfigError(f"LLM profile '{name}' base_url {cred_err}")
+        if cfg.model.strip() == INVALID_SERVED_MODEL:
+            raise ConfigError(f"LLM profile '{name}' model must not be the invalid served model placeholder")
+        profiles[name] = cfg
     default_profile = str(llm.get("default_profile") or "default")
     if not profiles:
         profiles = {

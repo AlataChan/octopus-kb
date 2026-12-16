@@ -37,3 +37,12 @@ def test_ingest_writes_raw_page(tmp_path):
     assert result["path"].startswith("raw/")
     assert written.exists()
     assert "Source Title" in written.read_text(encoding="utf-8")
+
+
+def test_ingest_extracts_h1_title_when_title_omitted(tmp_path):
+    vault = tmp_path / "vault"
+    result = ingest(vault, "# Extracted Heading\n\nBody text")
+
+    assert result["path"] == "raw/extracted-heading.md"
+    content = (vault / result["path"]).read_text(encoding="utf-8")
+    assert 'title: "Extracted Heading"' in content or "title: Extracted Heading" in content

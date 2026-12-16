@@ -7,6 +7,8 @@ unsupported operation such as `delete_page` cannot bypass the validator chain.
 from __future__ import annotations
 
 import json
+import math
+import string
 import unicodedata
 from dataclasses import dataclass, field
 from importlib.resources import files
@@ -42,6 +44,51 @@ SUPPORTED_PRIMITIVES = {
 }
 VERDICT_RANK = {"pass": 0, "downgrade": 1, "defer": 2, "reject": 3}
 FORBIDDEN_ROOTS = {".octopus-kb", ".git", ".venv"}
+_DUMMY_TEMPLATE_CONTEXT = {
+    "op_count": 0,
+    "noncanonical_path": "",
+    "inconsistent_dir_case": "",
+}
+SUPPORTED_TEMPLATE_FIELDS = frozenset(_DUMMY_TEMPLATE_CONTEXT)
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader subclass that rejects duplicate or unhashable mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            already = key in mapping
+        except TypeError as exc:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found unhashable key",
+                key_node.start_mark,
+            ) from exc
+        if already:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
 
 
 class RuleSchemaError(ValueError):
@@ -298,7 +345,8 @@ def _op_count(proposal: dict[str, Any]) -> int:
 
 def _confidence(op: dict[str, Any]) -> float:
     try:
-        return float(op.get("confidence", 1.0))
+        val = float(op.get("confidence", 1.0))
+        return val if math.isfinite(val) else 0.0
     except (TypeError, ValueError):
         return 0.0
 
@@ -317,15 +365,64 @@ def _evaluation_context(proposal: dict[str, Any], vault: VaultState | None = Non
 def _render_reason(template: str, context: dict[str, Any]) -> str:
     try:
         return template.format(**context)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError):
         return template
+
+
+def _validate_reason_template(template: str, path: Any) -> None:
+    formatter = string.Formatter()
+    try:
+        parts = list(formatter.parse(template))
+    except ValueError as exc:
+        raise RuleSchemaError(f"{path}: invalid reason_template syntax: {exc}") from exc
+    for _literal, field_name, format_spec, _conversion in parts:
+        if field_name is None:
+            continue
+        if field_name not in SUPPORTED_TEMPLATE_FIELDS:
+            raise RuleSchemaError(f"{path}: unsupported reason_template field {field_name!r}")
+        if format_spec and ("{" in format_spec or "}" in format_spec):
+            raise RuleSchemaError(f"{path}: dynamic format_spec not allowed in reason_template")
+    try:
+        template.format(**_DUMMY_TEMPLATE_CONTEXT)
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+        raise RuleSchemaError(f"{path}: invalid reason_template: {exc}") from exc
+
+
+def _reject_nonfinite(value: Any, path: Any) -> None:
+    active: set[int] = set()
+    visited: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(value, True)]
+    while stack:
+        cur, entering = stack.pop()
+        if not entering:
+            active.discard(id(cur))
+            visited.add(id(cur))
+            continue
+        if isinstance(cur, float) and not math.isfinite(cur):
+            raise RuleSchemaError(f"{path}: non-finite numeric value is not allowed in rules")
+        if isinstance(cur, (dict, list)):
+            obj_id = id(cur)
+            if obj_id in active:
+                raise RuleSchemaError(f"{path}: cyclic alias structure is not allowed in rules")
+            if obj_id in visited:
+                continue
+            active.add(obj_id)
+            stack.append((cur, False))
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    stack.append((v, True))
+                    stack.append((k, True))
+            else:
+                for item in cur:
+                    stack.append((item, True))
 
 
 def _load_rule_file(path: Any) -> list[Rule]:
     try:
-        text = path.read_text(encoding="utf-8") if hasattr(path, "read_text") else Path(path).read_text(encoding="utf-8")
-        data = yaml.safe_load(text)
-    except OSError as exc:
+        raw_bytes = path.read_bytes() if hasattr(path, "read_bytes") else Path(path).read_bytes()
+        text = raw_bytes.decode("utf-8", errors="strict")
+        data = yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError, OverflowError) as exc:
         raise RuleSchemaError(f"cannot read rule file {path}: {exc}") from exc
     if data is None:
         data = {}
@@ -346,6 +443,7 @@ def _load_rule_file(path: Any) -> list[Rule]:
 
 
 def _validate_rule_file(data: Any, path: Any) -> None:
+    _reject_nonfinite(data, path)
     schema_resource = files("octopus_kb_compound").joinpath("_schemas", "rules", "v1.json")
     schema = json.loads(schema_resource.read_text(encoding="utf-8"))
     validator = jsonschema.Draft202012Validator(schema)
@@ -359,3 +457,4 @@ def _validate_rule_file(data: Any, path: Any) -> None:
         unknown = set(rule.get("check", {})) - SUPPORTED_PRIMITIVES
         if unknown:
             raise RuleSchemaError(f"{path}: unsupported check primitive: {sorted(unknown)[0]}")
+        _validate_reason_template(str(rule["reason_template"]), path)

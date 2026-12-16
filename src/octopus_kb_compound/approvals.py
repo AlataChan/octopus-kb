@@ -432,11 +432,16 @@ def _public_key_from_b64(value: str) -> Ed25519PublicKey:
 
 def _b64decode(value: str) -> bytes:
     text = value.strip()
+    if not text:
+        raise ValueError("empty base64 value")
     padded = text + "=" * (-len(text) % 4)
-    try:
-        return base64.b64decode(padded, validate=False)
-    except Exception:
-        return base64.urlsafe_b64decode(padded)
+    has_std = ("+" in padded) or ("/" in padded)
+    has_url = ("-" in padded) or ("_" in padded)
+    if has_std and has_url:
+        raise ValueError("mixed standard and urlsafe base64 alphabets")
+    if has_url:
+        return base64.b64decode(padded, altchars=b"-_", validate=True)
+    return base64.b64decode(padded, validate=True)
 
 
 def _as_utc(value: datetime) -> datetime:

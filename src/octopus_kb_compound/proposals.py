@@ -63,6 +63,40 @@ def validate_proposal_dict(data: dict[str, Any]) -> list[str]:
     return messages
 
 
+def _json_pointer(parts) -> str:
+    items = list(parts)
+    if not items:
+        return ""
+    from octopus_kb_compound.controls import safe_diag
+
+    escaped = [
+        safe_diag(part, limit=128).replace("~", "~0").replace("/", "~1")
+        for part in items
+    ]
+    return "/" + "/".join(escaped)
+
+
+def validate_proposal_error_paths(data: Any) -> list[str]:
+    """Return deduplicated RFC 6901 JSON pointers for schema errors (paths only, never values)."""
+    if not isinstance(data, dict):
+        return [""]
+    validator = jsonschema.Draft202012Validator(_load_schema())
+    pointers: list[str] = []
+    seen: set[str] = set()
+    for error in sorted(validator.iter_errors(data), key=lambda err: [str(p) for p in err.absolute_path]):
+        ptr = _json_pointer(error.absolute_path)
+        if ptr not in seen:
+            seen.add(ptr)
+            pointers.append(ptr)
+    if isinstance(data.get("id"), str):
+        try:
+            safe_proposal_id(data["id"])
+        except ValidateInputError:
+            if "/id" not in seen:
+                pointers.insert(0, "/id")
+    return pointers
+
+
 def proposal_id_from_key(interpretation_key: str) -> str:
     """Identity is the interpretation key. A model-supplied id is not used."""
 

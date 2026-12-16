@@ -82,9 +82,12 @@ def ingest(
     lang: str = "zh",
 ) -> dict[str, Any]:
     root = resolve_vault(vault)
+    metadata: dict[str, Any] = {"ingest_method": "alata"}
+    if title and title.strip():
+        metadata["title"] = title.strip()
     path = generate_raw_page(
         markdown,
-        {"title": title or "source", "ingest_method": "alata"},
+        metadata,
         root / "raw",
         lang=lang,
         tags=tags or [],

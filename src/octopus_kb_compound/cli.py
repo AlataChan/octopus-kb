@@ -12,7 +12,7 @@ from octopus_kb_compound.apply import (
     validate_proposal_file,
 )
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
-from octopus_kb_compound import ingest
+from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.envelope import ingest_envelope
 from octopus_kb_compound.export import export_graph_artifacts
 from octopus_kb_compound.frontmatter import FrontmatterError, parse_document
@@ -37,7 +37,13 @@ from octopus_kb_compound.propose import (
     propose_from_raw,
 )
 import octopus_kb_compound.retrieve as retrieve_mod
-from octopus_kb_compound.resolver import VaultRootError, configured_vaults, require_inside, resolve_vault
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    configured_vaults,
+    contained_leaf,
+    require_inside,
+    resolve_vault,
+)
 from octopus_kb_compound.retrieve import build_retrieval_bundle
 from octopus_kb_compound.schema import validate_frontmatter
 from octopus_kb_compound.summary import render_summary, summarize_vault
@@ -46,6 +52,11 @@ from octopus_kb_compound.vault import load_page
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="octopus-kb", description="Utilities for Obsidian-backed LLM knowledge bases.")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     lint_parser = subparsers.add_parser("lint", help="Lint a vault for broken links and metadata gaps.")
@@ -223,13 +234,12 @@ def _main(argv: list[str] | None = None) -> int:
         rc = _validate_vault_dir(args.vault)
         if rc is not None:
             return rc
-        rc = _validate_page_file(args.page)
-        if rc is not None:
-            return rc
-        require_inside(args.vault, args.page)
+        page_rel = _resolve_page_in_vault(args.page, args.vault)
+        if page_rel is None:
+            return 2
         profile = load_vault_profile(args.vault)
         pages = ObsidianStore(args.vault, profile).list_page_records()
-        target_page = load_page(args.page, root=args.vault)
+        target_page = load_page(args.vault / page_rel, root=args.vault)
         suggestions = suggest_links(target_page.body, pages, current_title=target_page.title)
         for suggestion in suggestions:
             print(f"{suggestion.target_title}\t{suggestion.anchor_text}\t{suggestion.reason}")
@@ -350,11 +360,11 @@ def _main(argv: list[str] | None = None) -> int:
         rc = _validate_vault_dir(args.vault)
         if rc is not None:
             return rc
-        rc = _validate_page_file(args.page)
-        if rc is not None:
-            return rc
+        page_rel = _resolve_page_in_vault(args.page, args.vault)
+        if page_rel is None:
+            return 2
 
-        print(render_plan(plan_maintenance(args.page, args.vault)))
+        print(render_plan(plan_maintenance(page_rel, args.vault)))
         return 0
 
     if args.command == "inspect-vault":
@@ -536,7 +546,7 @@ def _main(argv: list[str] | None = None) -> int:
                     return 2
                 result = reject_inbox(args.vault, args.review, args.reason)
             elif args.review:
-                result = review_inbox(args.vault, args.review)
+                result = review_inbox(args.vault, args.review, approval=_load_approval(args.approval))
             else:
                 print("Use --list or --review <id>", file=sys.stderr)
                 return 2
@@ -551,7 +561,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
         else:
             _print_inbox_result(result)
-        if args.review and args.accept:
+        if args.review and (args.accept or not args.reject):
             return _apply_result_exit_code(result)
         return 0
 
@@ -637,12 +647,14 @@ def _relative_path_for_output(path: Path, root: Path) -> str:
 
 def _resolve_page_in_vault(page: Path, vault: Path) -> str | None:
     vault_root = vault.resolve()
-    page_path = page.resolve() if page.is_absolute() else (vault / page).resolve()
-    if not page_path.is_relative_to(vault_root):
-        print("outside_root", file=sys.stderr)
-        return None
-    if not page_path.exists():
-        print(f"Page does not exist: {page}", file=sys.stderr)
+    candidate = page if page.is_absolute() else vault / page
+    try:
+        page_path = contained_leaf(vault_root, candidate)
+    except VaultRootError as exc:
+        if exc.reason == "not_found":
+            print(f"not_found: Page does not exist: {page}", file=sys.stderr)
+        else:
+            print(exc.reason, file=sys.stderr)
         return None
     if not page_path.is_file():
         print(f"Page is not a file: {page}", file=sys.stderr)
@@ -699,7 +711,21 @@ def _print_neighbors_result(result: dict) -> None:
 def _load_approval(path: Path | None) -> dict | None:
     if path is None:
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        raise ValidateInputError(f"Approval file does not exist: {path}") from exc
+    except OSError as exc:
+        raise ValidateRuntimeError(f"Cannot read approval file {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValidateInputError(f"Invalid approval JSON: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValidateInputError(f"Invalid approval JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValidateInputError("Invalid approval JSON: expected JSON object")
+    return data
 
 
 _UNRESOLVED_RESULT_STATUSES = frozenset(
@@ -758,6 +784,15 @@ def _print_inbox_result(result: dict) -> None:
     if "current_verdict" in result:
         print(f"proposal\t{result['proposal_id']}")
         print(f"verdict\t{result['current_verdict']}")
+        if "status" in result:
+            print(f"status\t{result['status']}")
+        preflight_info = result.get("preflight")
+        if isinstance(preflight_info, dict) and preflight_info.get("status"):
+            print(f"accept_preflight\t{preflight_info['status']}")
+        if result.get("message"):
+            print(f"message\t{result['message']}")
+        if result.get("open_transaction") is not None:
+            _print_open_transaction(result["open_transaction"])
         for rule in result.get("rule_results", []):
             print(f"rule\t{rule['rule_id']}\t{rule['verdict']}\t{rule['reason']}")
         return

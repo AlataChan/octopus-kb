@@ -140,6 +140,13 @@ def test_v_probe_r3_dry_validate_invalid_id_writes_hashed_rejection_sink(tmp_pat
 
         assert dest.read_text(encoding="utf-8") == "old"
         rejection = vault / ".octopus-kb" / "rejections" / f"invalid-{digest}.json"
+        # D7: dry validate writes nothing; apply=True writes the hashed rejection sink
+        assert not rejection.exists()
+
+        with pytest.raises(ValidateInputError, match="invalid_proposal_id"):
+            validate_proposal_file(p_path, vault, apply=True)
+
+        assert dest.read_text(encoding="utf-8") == "old"
         assert rejection.is_file()
 
     # Also test deferred path probe (../../../defer with confidence 0.5)
