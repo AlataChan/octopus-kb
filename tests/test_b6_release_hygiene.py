@@ -138,9 +138,14 @@ def test_recovery_guide_exists_and_is_linked_from_readme_and_changelog():
         "orphan_transaction",
         "legacy_txn_ownership_unproven",
         "legacy_txn_evidence_missing",
+        "legacy_txn_superseded",
         "rolled_back_with_conflicts",
+        ".octopus-kb/txn/<id>.a<N>",
+        "let sync finish",
+        "Pause sync clients",
     ):
         assert needle in guide, f"docs/recovery.md missing {needle!r}"
+    assert guide.index("let sync finish") < guide.index("Pause sync clients")
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -149,5 +154,6 @@ def test_recovery_guide_exists_and_is_linked_from_readme_and_changelog():
     assert "docs/recovery.md" in sec_062
     assert "legacy-quarantine" in sec_062
     assert "legacy_txn_evidence_missing:<id>" in sec_062
+    assert "legacy_txn_superseded:<id>@a<N>" in sec_062
     assert "ingest_vault_required" in sec_062
     assert "rolled_back_with_conflicts" in sec_062 and "conflicting paths' backups" in sec_062
