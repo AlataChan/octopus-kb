@@ -1,35 +1,34 @@
 """Unified PyYAML frontmatter codec.
 
-Provides a custom SafeLoader that preserves ISO dates/timestamps and YAML-1.1
-boolean-like words (yes/no/on/off/y/n) as strings while keeping true/false as
-booleans, strips a leading UTF-8 BOM, and rejects duplicate or unhashable keys.
+Provides a custom BaseLoader subclass that keeps every plain scalar as a string
+(no implicit int/float/bool/null/timestamp resolution), strips a leading UTF-8
+BOM, preserves clip-chomped block scalar semantics, and rejects duplicate or
+unhashable mapping keys.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Any
 
 import yaml
 
-_BOOL_TRUE_FALSE_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
+class FrontmatterLoader(yaml.BaseLoader):
+    """PyYAML BaseLoader tailored for Markdown frontmatter and vault profiles.
 
-class FrontmatterLoader(yaml.SafeLoader):
-    """PyYAML SafeLoader tailored for Markdown frontmatter and vault profiles.
-
-    - Drops the implicit timestamp resolver so dates stay strings.
-    - Restricts implicit booleans to true/false (any case) so YAML-1.1
-      yes/no/on/off/y/n stay strings.
+    - Keeps every plain scalar as a string (no implicit int/float/bool/null/timestamp).
     - Rejects duplicate and unhashable mapping keys.
     - Drops one trailing newline from clip-chomped block scalars (``|`` / ``>``)
       to preserve v0.6 reading semantics while leaving keep (``|+``/``>+``),
       strip (``|-``/``>-``), plain, and quoted scalars untouched.
+    - Optionally maps empty plain root-level values (e.g. ``e:``) to ``[]`` for
+      ``parse_document`` compatibility with v0.6.
     """
 
-    def __init__(self, stream: Any) -> None:
+    def __init__(self, stream: Any, *, empty_value_as_list: bool = False) -> None:
         super().__init__(stream)
+        self._empty_value_as_list = empty_value_as_list
         self._last_block_chomping: bool | None = None
         self._block_chomping: dict[int, bool | None] = {}
         self._dropped_clip_ends: set[int] = set()
@@ -49,108 +48,105 @@ class FrontmatterLoader(yaml.SafeLoader):
         self._block_chomping[token.end_mark.index] = self._last_block_chomping
         return token
 
+    def construct_scalar(self, node: yaml.ScalarNode) -> str:
+        value = super().construct_scalar(node)
+        if node.style in ("|", ">"):
+            end_idx = node.end_mark.index
+            if (
+                end_idx in self._block_chomping
+                and self._block_chomping[end_idx] is None
+                and value.endswith("\n")
+            ):
+                self._dropped_clip_ends.add(end_idx)
+                return value[:-1]
+        return value
 
-# Deep-copy implicit resolvers so yaml.SafeLoader is never mutated globally.
-FrontmatterLoader.yaml_implicit_resolvers = {
-    first_char: [
-        (tag, regexp)
-        for tag, regexp in resolvers
-        if tag not in ("tag:yaml.org,2002:timestamp", "tag:yaml.org,2002:bool")
-    ]
-    for first_char, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
-for _ch in ("t", "T", "f", "F"):
-    FrontmatterLoader.add_implicit_resolver(
-        "tag:yaml.org,2002:bool",
-        _BOOL_TRUE_FALSE_RE,
-        [_ch],
-    )
-
-
-def _construct_frontmatter_str(loader: FrontmatterLoader, node: yaml.ScalarNode) -> str:
-    value = loader.construct_scalar(node)
-    if node.style in ("|", ">"):
-        end_idx = node.end_mark.index
-        if end_idx in loader._block_chomping and loader._block_chomping[end_idx] is None and value.endswith("\n"):
-            loader._dropped_clip_ends.add(end_idx)
-            return value[:-1]
-    return value
-
-
-def _construct_unique_mapping(
-    loader: FrontmatterLoader,
-    node: yaml.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    if not isinstance(node, yaml.MappingNode):
-        raise yaml.constructor.ConstructorError(
-            None,
-            None,
-            f"expected a mapping node, but found {node.id}",
-            node.start_mark,
-        )
-    loader.flatten_mapping(node)
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            already = key in mapping
-        except TypeError as exc:
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
             raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
                 node.start_mark,
-                "found unacceptable key (unhashable)",
-                key_node.start_mark,
-            ) from exc
-        if already:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"found duplicate key {key!r}",
-                key_node.start_mark,
             )
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-        if (
-            node is loader._root_mapping
-            and isinstance(key, str)
-            and isinstance(value_node, yaml.ScalarNode)
-            and value_node.end_mark.index in loader._dropped_clip_ends
-        ):
-            loader._top_level_clip_keys.add(key)
-    return mapping
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                already = key in mapping
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unacceptable key (unhashable)",
+                    key_node.start_mark,
+                ) from exc
+            if already:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            if (
+                node is self._root_mapping
+                and self._empty_value_as_list
+                and isinstance(value_node, yaml.ScalarNode)
+                and value_node.style is None
+                and value_node.value == ""
+            ):
+                mapping[key] = []
+                continue
+            mapping[key] = self.construct_object(value_node, deep=deep)
+            if (
+                node is self._root_mapping
+                and isinstance(key, str)
+                and isinstance(value_node, yaml.ScalarNode)
+                and value_node.end_mark.index in self._dropped_clip_ends
+            ):
+                self._top_level_clip_keys.add(key)
+        return mapping
 
 
-FrontmatterLoader.add_constructor("tag:yaml.org,2002:str", _construct_frontmatter_str)
-FrontmatterLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
-
-
-def load_frontmatter_with_clip_keys(text: str) -> tuple[dict[str, Any], frozenset[str]]:
-    """Parse YAML frontmatter and return top-level keys loaded from clip block scalars."""
+def compose_frontmatter(
+    text: str,
+    *,
+    empty_value_as_list: bool = False,
+) -> tuple[yaml.MappingNode | None, dict[str, Any], frozenset[str]]:
+    """Compose and construct YAML frontmatter, returning ``(root_node, mapping, clip_keys)``."""
     if text.startswith("\ufeff"):
         text = text[1:]
-    loader = FrontmatterLoader(text)
+    loader = FrontmatterLoader(text, empty_value_as_list=empty_value_as_list)
     try:
         root = loader.get_single_node()
         if root is None:
-            return {}, frozenset()
-        if isinstance(root, yaml.MappingNode):
-            loader._root_mapping = root
+            return None, {}, frozenset()
+        if not isinstance(root, yaml.MappingNode):
+            raise ValueError("frontmatter must be a YAML mapping")
+        loader._root_mapping = root
         data = loader.construct_document(root)
     finally:
         loader.dispose()
     if data is None:
-        return {}, frozenset()
+        return None, {}, frozenset()
     if not isinstance(data, dict):
         raise ValueError("frontmatter must be a YAML mapping")
-    return data, frozenset(loader._top_level_clip_keys)
+    return root, data, frozenset(loader._top_level_clip_keys)
 
 
-def load_frontmatter(text: str) -> dict[str, Any]:
+def load_frontmatter_with_clip_keys(
+    text: str,
+    *,
+    empty_value_as_list: bool = False,
+) -> tuple[dict[str, Any], frozenset[str]]:
+    """Parse YAML frontmatter and return top-level keys loaded from clip block scalars."""
+    _, data, clip_keys = compose_frontmatter(text, empty_value_as_list=empty_value_as_list)
+    return data, clip_keys
+
+
+def load_frontmatter(text: str, *, empty_value_as_list: bool = False) -> dict[str, Any]:
     """Parse YAML frontmatter text into a dict using FrontmatterLoader."""
-    data, _ = load_frontmatter_with_clip_keys(text)
+    _, data, _ = compose_frontmatter(text, empty_value_as_list=empty_value_as_list)
     return data
 
 
@@ -295,50 +291,83 @@ def dump_frontmatter_styled(
     )
 
 
+class _AliasSafeDumper(yaml.SafeDumper):
+    """SafeDumper subclass that double-quotes alias strings while respecting flow_style."""
+
+
+_AliasSafeDumper.add_representer(_QuotedStr, _represent_quoted_str)
+
+
+def dump_alias_sequence(aliases: list[str], *, flow_style: bool) -> str:
+    """Serialize an alias list via PyYAML in flow or block style without trailing newline."""
+    dumped = yaml.dump(
+        [_QuotedStr(item) for item in aliases],
+        Dumper=_AliasSafeDumper,
+        allow_unicode=True,
+        default_flow_style=flow_style,
+        width=float("inf"),
+    )
+    return dumped.rstrip("\r\n")
+
+
+def yaml_comment_spans(text: str) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` character spans of YAML comments using scanner token gaps.
+
+    Never relies on a hand-written quote scanner: comments are detected solely
+    from `#` characters in text gaps between PyYAML scanner tokens (plus `#` on
+    a block-scalar indicator header line).
+    """
+    tokens = list(yaml.scan(text, Loader=yaml.BaseLoader))
+    spans: list[tuple[int, int]] = []
+
+    def _collect_gap_comments(gap_start: int, gap_end: int) -> None:
+        pos = gap_start
+        while pos < gap_end:
+            hash_idx = text.find("#", pos, gap_end)
+            if hash_idx == -1:
+                break
+            nl = text.find("\n", hash_idx, gap_end)
+            c_end = nl if nl != -1 else gap_end
+            spans.append((hash_idx, c_end))
+            pos = (nl + 1) if nl != -1 else gap_end
+
+    prev = 0
+    for tok in tokens:
+        start = tok.start_mark.index
+        end = tok.end_mark.index
+        if start > prev:
+            _collect_gap_comments(prev, start)
+        if isinstance(tok, yaml.ScalarToken) and tok.style in ("|", ">"):
+            nl = text.find("\n", start, end)
+            header_end = nl if nl != -1 else end
+            hash_idx = text.find("#", start, header_end)
+            if hash_idx != -1:
+                spans.append((hash_idx, header_end))
+        if end > prev:
+            prev = end
+    if prev < len(text):
+        _collect_gap_comments(prev, len(text))
+    return spans
+
+
+def span_has_yaml_comments(text: str, start: int, end: int) -> bool:
+    """Return True if any YAML comment overlaps ``[start, end)`` in ``text``."""
+    if start >= end:
+        return False
+    return any(cs < end and ce > start for cs, ce in yaml_comment_spans(text))
+
+
+def span_has_yaml_anchor_or_alias(text: str, start: int, end: int) -> bool:
+    """Return True if any YAML anchor or alias token overlaps ``[start, end)``."""
+    if start >= end:
+        return False
+    for tok in yaml.scan(text, Loader=yaml.BaseLoader):
+        if isinstance(tok, (yaml.AnchorToken, yaml.AliasToken)):
+            if tok.start_mark.index < end and tok.end_mark.index > start:
+                return True
+    return False
+
+
 def has_yaml_comments(fm_text: str) -> bool:
     """Return True if raw YAML frontmatter text contains any YAML comment."""
-    block_indent: int | None = None
-    for line in fm_text.splitlines():
-        if block_indent is not None:
-            if line == "" or (len(line) - len(line.lstrip(" ")) > block_indent):
-                continue
-            block_indent = None
-
-        stripped = line.lstrip(" ")
-        if not stripped:
-            continue
-        if stripped.startswith("#"):
-            return True
-
-        in_single = False
-        in_double = False
-        escaped = False
-        for idx, ch in enumerate(line):
-            if in_double:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                continue
-            if in_single:
-                if ch == "'":
-                    in_single = False
-                continue
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
-                return True
-
-        val = ""
-        if ":" in line:
-            _, rest = line.split(":", 1)
-            val = rest.strip()
-        elif stripped.startswith("- "):
-            val = stripped[2:].strip()
-        if val and val[0] in ("|", ">"):
-            block_indent = len(line) - len(stripped)
-    return False
+    return bool(yaml_comment_spans(fm_text))

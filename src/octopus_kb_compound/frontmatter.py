@@ -110,7 +110,7 @@ def parse_document(raw: str, *, strict: bool = False) -> tuple[dict, str]:
 
     try:
         fm_text = ("\n".join(fm_lines) + "\n") if fm_lines else ""
-        frontmatter = load_frontmatter(fm_text)
+        frontmatter = load_frontmatter(fm_text, empty_value_as_list=True)
     except (yaml.YAMLError, ValueError) as exc:
         if strict:
             raise FrontmatterError(f"invalid frontmatter: {exc}") from exc

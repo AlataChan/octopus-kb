@@ -37,10 +37,11 @@ from octopus_kb_compound.resolver import (
     vault_relative,
 )
 from octopus_kb_compound.yamlcodec import (
-    dump_frontmatter,
-    has_yaml_comments,
+    compose_frontmatter,
+    dump_alias_sequence,
     load_frontmatter,
-    load_frontmatter_with_clip_keys,
+    span_has_yaml_anchor_or_alias,
+    span_has_yaml_comments,
 )
 
 
@@ -257,7 +258,8 @@ def read_utf8_raw(path: Path) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
 
 
-def _split_frontmatter_raw(text: str) -> tuple[str, str]:
+def _split_frontmatter_spans(text: str) -> tuple[int, int]:
+    """Return ``(fm_start, fm_end)`` offsets of the YAML body inside ``text``."""
     if text.startswith("---\r\n"):
         pos = 5
     elif text.startswith("---\n"):
@@ -270,11 +272,11 @@ def _split_frontmatter_raw(text: str) -> tuple[str, str]:
         nl = text.find("\n", pos)
         if nl == -1:
             if text[pos:] == "---":
-                return text[fm_start:pos], ""
+                return fm_start, pos
             raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
         line_end = nl - 1 if nl > pos and text[nl - 1] == "\r" else nl
         if text[pos:line_end] == "---":
-            return text[fm_start:pos], text[nl + 1 :]
+            return fm_start, pos
         pos = nl + 1
 
 
@@ -292,17 +294,78 @@ def _typed_equal(left: object, right: object) -> bool:
     return left == right
 
 
+def _block_seq_replace_end(
+    fm_text: str,
+    val_node: yaml.SequenceNode,
+    *,
+    root_col: int,
+) -> int:
+    """Compute replacement end offset for a block sequence value node.
+
+    Preserves trailing blank lines and top-level comments belonging to subsequent
+    keys (indented strictly less than the sequence's column), while keeping any
+    inline or block-indented comments inside the replaced span so they are refused.
+    """
+    raw_end = val_node.end_mark.index
+    if not val_node.value:
+        return raw_end
+    last_item = val_node.value[-1]
+    last_end = last_item.end_mark.index
+    if last_end >= raw_end:
+        return raw_end
+
+    if (
+        isinstance(last_item, yaml.ScalarNode)
+        and last_item.style in ("|", ">")
+        and last_end > 0
+        and fm_text[last_end - 1] == "\n"
+    ):
+        line_end = last_end
+    else:
+        nl = fm_text.find("\n", last_end, raw_end)
+        line_end = (nl + 1) if nl != -1 else raw_end
+
+    if line_end >= raw_end:
+        return raw_end
+
+    val_col = val_node.start_mark.column
+    tail = fm_text[line_end:raw_end]
+    for line in tail.splitlines():
+        stripped = line.lstrip(" ")
+        if not stripped:
+            continue
+        indent = len(line) - len(stripped)
+        if not stripped.startswith("#"):
+            return raw_end
+        if val_col <= root_col or indent >= val_col:
+            return raw_end
+    return line_end
+
+
+def _find_root_key_pair(
+    root: yaml.MappingNode | None,
+    target_key: str,
+) -> tuple[yaml.Node, yaml.Node] | None:
+    if root is None:
+        return None
+    for key_node, value_node in root.value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == target_key:
+            return key_node, value_node
+    return None
+
+
 def safe_add_alias_render(original: str, alias: str) -> str:
-    """Render an add_alias update through yamlcodec while refusing YAML comments."""
+    """Surgically update only the ``aliases`` span in frontmatter without re-dumping."""
     has_bom = original.startswith("\ufeff")
     raw_text = original[1:] if has_bom else original
 
-    orig_fm_text, orig_body = _split_frontmatter_raw(raw_text)
-    if has_yaml_comments(orig_fm_text):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    fm_start, fm_end = _split_frontmatter_spans(raw_text)
+    orig_fm_text = raw_text[fm_start:fm_end]
+    eol = "\r\n" if ("\r\n" in raw_text[:fm_start] or "\r\n" in orig_fm_text) else "\n"
 
     try:
-        orig_fm, clip_keys = load_frontmatter_with_clip_keys(orig_fm_text)
+        list(yaml.scan(orig_fm_text, Loader=yaml.BaseLoader))
+        root, orig_fm, _ = compose_frontmatter(orig_fm_text, empty_value_as_list=True)
     except (yaml.YAMLError, ValueError) as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
 
@@ -315,28 +378,97 @@ def safe_add_alias_render(original: str, alias: str) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
     expected_aliases = list(old_aliases) if alias in old_aliases else [*old_aliases, alias]
 
-    updated_fm = dict(orig_fm)
-    updated_fm["aliases"] = list(expected_aliases)
+    pair = _find_root_key_pair(root, "aliases")
+    root_col = root.start_mark.column if root is not None else 0
 
+    if pair is None:
+        if root is not None and root.flow_style:
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+        span_start = span_end = len(orig_fm_text)
+        indent = " " * root_col
+        item_indent = " " * (root_col + 2)
+        block_lines = dump_alias_sequence(expected_aliases, flow_style=False).split("\n")
+        prefix_nl = (
+            eol
+            if orig_fm_text and not orig_fm_text.endswith(("\n", "\r"))
+            else ""
+        )
+        replacement = (
+            f"{prefix_nl}{indent}aliases:{eol}"
+            + eol.join(f"{item_indent}{line}" for line in block_lines)
+            + eol
+        )
+    else:
+        key_node, val_node = pair
+        if val_node.start_mark.index < key_node.end_mark.index:
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+        if isinstance(val_node, yaml.ScalarNode):
+            if val_node.style is not None or val_node.value != "":
+                raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+            if root is not None and root.flow_style:
+                span_start = val_node.start_mark.index
+                span_end = val_node.end_mark.index
+                replacement = dump_alias_sequence(expected_aliases, flow_style=True)
+            else:
+                nl = orig_fm_text.find("\n", val_node.end_mark.index)
+                key_col = key_node.start_mark.column
+                item_indent = " " * (key_col + 2)
+                block_lines = dump_alias_sequence(expected_aliases, flow_style=False).split("\n")
+                rendered_items = eol.join(f"{item_indent}{line}" for line in block_lines) + eol
+                if nl != -1:
+                    span_start = span_end = nl + 1
+                    replacement = rendered_items
+                else:
+                    span_start = span_end = len(orig_fm_text)
+                    replacement = eol + rendered_items
+        elif isinstance(val_node, yaml.SequenceNode) and val_node.flow_style:
+            span_start = val_node.start_mark.index
+            span_end = val_node.end_mark.index
+            replacement = dump_alias_sequence(expected_aliases, flow_style=True)
+        elif isinstance(val_node, yaml.SequenceNode):
+            if not val_node.value:
+                raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+            span_start = val_node.start_mark.index
+            span_end = _block_seq_replace_end(orig_fm_text, val_node, root_col=root_col)
+            val_col = val_node.start_mark.column
+            ends_with_nl = orig_fm_text[span_start:span_end].endswith("\n")
+            block_lines = dump_alias_sequence(expected_aliases, flow_style=False).split("\n")
+            replacement = eol.join(
+                [block_lines[0], *(" " * val_col + line for line in block_lines[1:])]
+            )
+            if ends_with_nl:
+                replacement += eol
+        else:
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+
+    try:
+        if span_has_yaml_comments(orig_fm_text, span_start, span_end):
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+        if span_has_yaml_anchor_or_alias(orig_fm_text, span_start, span_end):
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    except yaml.YAMLError as exc:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
+
+    new_fm_text = orig_fm_text[:span_start] + replacement + orig_fm_text[span_end:]
     prefix = "\ufeff" if has_bom else ""
-    dumped_fm = dump_frontmatter(updated_fm, clip_literal_keys=clip_keys - {"aliases"})
-    candidate = f"{prefix}---\n{dumped_fm}---\n{orig_body}"
+    candidate = f"{prefix}{raw_text[:fm_start]}{new_fm_text}{raw_text[fm_end:]}"
 
     cand_raw = candidate[1:] if has_bom else candidate
-    cand_fm_text, cand_body = _split_frontmatter_raw(cand_raw)
+    cand_fm_start, cand_fm_end = _split_frontmatter_spans(cand_raw)
+    cand_fm_text = cand_raw[cand_fm_start:cand_fm_end]
     try:
-        cand_fm = load_frontmatter(cand_fm_text)
+        list(yaml.scan(cand_fm_text, Loader=yaml.BaseLoader))
+        cand_fm = load_frontmatter(cand_fm_text, empty_value_as_list=True)
     except (yaml.YAMLError, ValueError) as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
 
-    if cand_body.encode("utf-8") != orig_body.encode("utf-8"):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
-    if not _typed_equal(cand_fm.get("aliases"), expected_aliases):
+    if cand_raw[cand_fm_end:].encode("utf-8") != raw_text[fm_end:].encode("utf-8"):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
-    orig_other = {k: v for k, v in orig_fm.items() if k != "aliases"}
-    cand_other = {k: v for k, v in cand_fm.items() if k != "aliases"}
-    if not _typed_equal(cand_other, orig_other):
+    expected_fm = dict(orig_fm)
+    expected_fm["aliases"] = list(expected_aliases)
+    if not _typed_equal(cand_fm, expected_fm):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     return candidate

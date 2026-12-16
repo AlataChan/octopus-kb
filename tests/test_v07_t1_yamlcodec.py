@@ -113,11 +113,16 @@ def test_yamlcodec_loader_dates_yaml11_booleans_bom_and_duplicate_keys():
     ]:
         assert loaded[key] == expected and type(loaded[key]) is str, key
 
-    # true/false stay booleans
-    for key in ("b_true", "b_True", "b_TRUE"):
-        assert loaded[key] is True, key
-    for key in ("b_false", "b_False", "b_FALSE"):
-        assert loaded[key] is False, key
+    # Under K1 (BaseLoader resolution), true/false also stay strings (exact raw spelling)
+    for key, expected in [
+        ("b_true", "true"),
+        ("b_True", "True"),
+        ("b_TRUE", "TRUE"),
+        ("b_false", "false"),
+        ("b_False", "False"),
+        ("b_FALSE", "FALSE"),
+    ]:
+        assert loaded[key] == expected and type(loaded[key]) is str, key
 
     # V dispute d probe: published + lang: no validate cleanly against PageMeta schema
     meta_dict = {
@@ -207,7 +212,7 @@ def test_yamlcodec_round_trip_all_required_shapes():
     assert reloaded["literal"] == "Literal para one.\n\nLiteral para two."
     assert reloaded["literal_strip"] == "No trailing newline"
     assert reloaded["long_summary"] == long_summary
-    assert reloaded["custom_unknown"] == {"nested_key": "值: 1", "items": [1, True, "no"]}
+    assert reloaded["custom_unknown"] == {"nested_key": "值: 1", "items": ["1", "true", "no"]}
 
 
 def test_parse_document_handles_bom_and_full_yaml_constructs():
@@ -431,19 +436,51 @@ def test_c3_r4_f6_add_alias_succeeds_losslessly_and_comments_still_refuse(tmp_pa
                 assert type(after_fm[k]) is type(v), (name, k)
         assert after_body == before_body
 
-    # Comments MUST still refuse rewrites (PyYAML drops comments)
-    for cname, content in [
+    # Comments outside the replaced aliases span are preserved byte-for-byte
+    for cname, content, expected_comment in [
         (
             "full-comment",
             "---\n# keep me\ntitle: Commented\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\nsummary: S\n---\ntext\n",
+            "# keep me",
         ),
         (
             "trailing-comment",
             "---\ntitle: Commented2 # trailing\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\nsummary: S\n---\ntext\n",
+            "# trailing",
         ),
         (
             "quoted-trailing-comment",
             '---\ntitle: "Commented3" # keep\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\nsummary: S\n---\ntext\n',
+            "# keep",
+        ),
+    ]:
+        page = vault / "wiki" / f"{cname}.md"
+        page.write_text(content, encoding="utf-8")
+        new_alias = f"NewAlias-{cname}"
+        res = apply_proposal(
+            vault,
+            json.loads(_alias_prop(vault, f"wiki/{cname}.md", new_alias, f"p-{cname}").read_text()),
+        )
+        assert res.status == "applied", (cname, res)
+        after = page.read_text(encoding="utf-8")
+        assert expected_comment in after
+        after_fm, after_body = parse_document(after)
+        assert after_fm["aliases"] == [new_alias]
+        assert after_body == "text"
+
+    # Comments inside the replaced aliases span MUST refuse with unchanged bytes
+    for cname, content in [
+        (
+            "alias-inline-comment",
+            "---\ntitle: C1\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\nsummary: S\naliases:\n  - Old # inline\n---\ntext\n",
+        ),
+        (
+            "alias-middle-comment",
+            "---\ntitle: C2\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\nsummary: S\naliases:\n  - Old\n  # middle\n  - Older\n---\ntext\n",
+        ),
+        (
+            "alias-flow-comment",
+            "---\ntitle: C3\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\nsummary: S\naliases: [Old, # in flow\n  Older]\n---\ntext\n",
         ),
     ]:
         page = vault / "wiki" / f"{cname}.md"
@@ -451,7 +488,10 @@ def test_c3_r4_f6_add_alias_succeeds_losslessly_and_comments_still_refuse(tmp_pa
         before_bytes = page.read_bytes()
         with pytest.raises(FrontmatterNotRoundTrippableError):
             safe_add_alias_render(content, "NewAlias")
-        res = apply_proposal(vault, json.loads(_alias_prop(vault, f"wiki/{cname}.md", "NewAlias", f"p-{cname}").read_text()))
+        res = apply_proposal(
+            vault,
+            json.loads(_alias_prop(vault, f"wiki/{cname}.md", "NewAlias", f"p-{cname}").read_text()),
+        )
         assert res.status == "deferred"
         assert res.message == "frontmatter_not_round_trippable"
         assert page.read_bytes() == before_bytes
@@ -641,3 +681,250 @@ def test_clip_block_scalar_matches_v06_semantics_and_keep_strip_quoted_untouched
     assert prof.index == "wiki/index.md"
 
 
+def _typed_equal(left: object, right: object) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if list(left.keys()) != list(right.keys()):
+            return False
+        return all(_typed_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_typed_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+# Explicit allow-list of intended YAML parsing improvements over 68dd5e4.
+# Every entry names the expected (frontmatter, body) under HEAD and the reason.
+_K1_DIFFERENTIAL_ALLOWLIST: dict[str, tuple[dict, str | None, str]] = {
+    "inline_flow_list": (
+        {"aliases": ["a", "b"], "tags": ["ai", "rag"]},
+        "body",
+        "YAML flow sequences parse as lists instead of raw bracketed strings",
+    ),
+    "inline_flow_list_quoted": (
+        {"aliases": ["a, b", "c: d", "O'Reilly"]},
+        "body",
+        "YAML flow sequences with quoted values containing commas, colons, and apostrophes parse as lists",
+    ),
+    "unindented_block_list": (
+        {"tags": ["x", "y"]},
+        "body",
+        "Zero-indented YAML block sequences parse as lists instead of empty lists",
+    ),
+    "four_space_indented_list": (
+        {"tags": ["alpha", "beta"]},
+        "body",
+        "Arbitrarily indented (4-space) YAML block sequences parse as lists",
+    ),
+    "folded_block_scalar": (
+        {"summary": "a b"},
+        "body",
+        "Folded block scalars (>) fold lines with clip-chomp instead of returning literal '>'",
+    ),
+    "literal_block_blank_line": (
+        {"summary": "First paragraph.\n\nSecond paragraph."},
+        "body",
+        "Blank lines inside literal block scalars (|) are preserved instead of ending the block early",
+    ),
+    "literal_keep_chomp": (
+        {"summary": "keep line\n\n"},
+        "body",
+        "Keep chomping (|+) preserves trailing newlines instead of returning literal '|+'",
+    ),
+    "literal_strip_chomp": (
+        {"summary": "strip line"},
+        "body",
+        "Strip chomping (|-) parses block content instead of returning literal '|-'",
+    ),
+    "folded_strip_chomp": (
+        {"summary": "fold one fold two"},
+        "body",
+        "Folded strip chomping (>-) folds block content instead of returning literal '>-'",
+    ),
+    "wrapped_plain_scalar": (
+        {"summary": "First line second wrapped line"},
+        "body",
+        "Multiline wrapped plain scalars join continuation lines instead of dropping them",
+    ),
+    "bom_prefixed_frontmatter": (
+        {"title": "BOM", "tags": []},
+        "Body",
+        "Leading UTF-8 BOM before opening '---' is stripped instead of skipping frontmatter",
+    ),
+    "trailing_comment_apostrophe": (
+        {"summary": "Don't forget"},
+        "body",
+        "Trailing YAML comments after plain scalars with apostrophes are stripped from the scalar value",
+    ),
+    "trailing_comment_double_quote": (
+        {"summary": '5" screen'},
+        "body",
+        "Trailing YAML comments after plain scalars with double quotes are stripped from the scalar value",
+    ),
+    "multiline_quoted_with_comment": (
+        {"summary": "two lines"},
+        "body",
+        "Multiline double-quoted scalars with trailing comments parse cleanly",
+    ),
+    "trailing_comment_plain": (
+        {"summary": "normal"},
+        "body",
+        "Trailing YAML comments after plain scalars are stripped from the scalar value",
+    ),
+    "comment_line_with_colon": (
+        {"title": "Topic"},
+        "body",
+        "Full-line YAML comments containing ':' are ignored instead of parsed as mapping keys",
+    ),
+    "quoted_colon_hash_with_comment": (
+        {"title": "Vector: Store #1"},
+        "body",
+        "Quoted scalars containing ':' and '#' followed by a trailing comment unquote cleanly and drop only the comment",
+    ),
+    "nested_flow_map": (
+        {"extra": {"a": "1", "b": "true", "c": "null"}},
+        "body",
+        "YAML flow mappings parse as dicts with BaseLoader string scalars instead of raw brace strings",
+    ),
+    "duplicate_key_non_strict": (
+        {},
+        "---\ntitle: First\ntitle: Second\n---\nbody\n",
+        "Duplicate mapping keys are rejected (returning empty frontmatter + raw text in non-strict mode) instead of silently overwriting",
+    ),
+    "yaml_anchor_and_alias": (
+        {"a": "anchored", "b": "anchored"},
+        "body",
+        "YAML anchors and aliases resolve with clip-chomp instead of returning literal '&ref |' / '*ref'",
+    ),
+    "double_quoted_newline_escape": (
+        {"note": "line1\nline2"},
+        "body",
+        "Standard YAML escape sequences in double-quoted scalars (\\n) are unescaped",
+    ),
+}
+
+
+def test_k1_differential_frontmatter_corpus_against_68dd5e4():
+    repo_root = Path(__file__).resolve().parents[1]
+    fixture_path = repo_root / "tests" / "fixtures" / "v07_frontmatter_68dd5e4_baseline.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    cases = fixture["cases"]
+    assert len(cases) >= 40
+
+    seen_allowlisted: set[str] = set()
+    for case_id, entry in cases.items():
+        if "example_path" in entry:
+            raw = (repo_root / entry["example_path"]).read_text(encoding="utf-8")
+        else:
+            raw = entry["raw"]
+        actual_fm, actual_body = parse_document(raw)
+
+        if case_id in _K1_DIFFERENTIAL_ALLOWLIST:
+            seen_allowlisted.add(case_id)
+            exp_fm, exp_body, reason = _K1_DIFFERENTIAL_ALLOWLIST[case_id]
+            assert reason.strip(), f"allow-list entry {case_id} must document a reason"
+            assert _typed_equal(actual_fm, exp_fm), (
+                f"{case_id} ({reason}): expected fm={exp_fm!r}, got {actual_fm!r}"
+            )
+            if exp_body is not None:
+                assert actual_body == exp_body, (
+                    f"{case_id} ({reason}): expected body={exp_body!r}, got {actual_body!r}"
+                )
+        else:
+            old_fm = entry["old_frontmatter"]
+            old_body = entry["old_body"]
+            assert _typed_equal(actual_fm, old_fm), (
+                f"{case_id}: diverged from 68dd5e4 without allow-list entry: "
+                f"68dd5e4={old_fm!r}, HEAD={actual_fm!r}"
+            )
+            assert actual_body == old_body, (
+                f"{case_id}: body diverged from 68dd5e4: 68dd5e4={old_body!r}, HEAD={actual_body!r}"
+            )
+
+    assert seen_allowlisted == set(_K1_DIFFERENTIAL_ALLOWLIST), "stale allow-list entries"
+
+
+def test_k2_surgical_alias_edit_preserves_unmodified_bytes_and_refuses_in_span_comments(tmp_path: Path):
+    # 1. Comments outside aliases (including tricky quote-like characters in plain scalars) are preserved verbatim
+    for summary_line in [
+        "summary: Don't forget # editor note",
+        'summary: 5" screen # editor note',
+        'summary: "two\n  lines" # editor note',
+        "summary: normal # editor note",
+        "summary: |\n  # editor note",
+    ]:
+        orig = f"---\ntitle: Topic\n{summary_line}\n---\nBody\n"
+        rendered = safe_add_alias_render(orig, "topic-alias")
+        assert f"title: Topic\n{summary_line}\n" in rendered
+        assert "# editor note" in rendered
+        fm, body = parse_document(rendered)
+        assert fm["aliases"] == ["topic-alias"]
+        assert body == "Body"
+
+    # 2. Numeric/octal/sexagesimal/float/null/bool spellings survive untouched
+    num_doc = (
+        "---\n"
+        "title: 0123\n"
+        "code: 0012\n"
+        "time: 12:34\n"
+        "amount: 1.20\n"
+        "images_dropped: 2\n"
+        "ok: true\n"
+        "optional: null\n"
+        "empty_field:\n"
+        "---\n"
+        "Body\n"
+    )
+    rendered_num = safe_add_alias_render(num_doc, "Alt")
+    assert rendered_num.startswith(num_doc[: num_doc.index("\n---\n") + 1])
+    fm_num, _ = parse_document(rendered_num)
+    assert fm_num == {
+        "title": "0123",
+        "code": "0012",
+        "time": "12:34",
+        "amount": "1.20",
+        "images_dropped": "2",
+        "ok": "true",
+        "optional": "null",
+        "empty_field": [],
+        "aliases": ["Alt"],
+    }
+
+    # 3. Existing aliases shapes: flow list (with trailing comment), block list (0/2/4-space), empty value, CRLF
+    flow_doc = "---\ntitle: 0123 # keep\naliases: [A, B] # after flow\ntags: []\n---\nBody\n"
+    flow_out = safe_add_alias_render(flow_doc, "C")
+    assert "title: 0123 # keep\n" in flow_out
+    assert "# after flow\n" in flow_out
+    assert parse_document(flow_out)[0]["aliases"] == ["A", "B", "C"]
+
+    block_after_comment = "---\ntitle: T\naliases:\n  - A\n# next section\ntags: []\n---\nBody\n"
+    block_out = safe_add_alias_render(block_after_comment, "B")
+    assert "# next section\ntags: []\n" in block_out
+    assert parse_document(block_out)[0]["aliases"] == ["A", "B"]
+
+    empty_alias_doc = "---\ntitle: T\naliases: # note on key\ntags: []\n---\nBody\n"
+    empty_out = safe_add_alias_render(empty_alias_doc, "First")
+    assert "aliases: # note on key\n" in empty_out
+    assert parse_document(empty_out)[0]["aliases"] == ["First"]
+
+    crlf_doc = "---\r\ntitle: 0123\r\naliases:\r\n  - A\r\ntags: []\r\n---\r\nBody\r\n"
+    crlf_out = safe_add_alias_render(crlf_doc, "B")
+    assert crlf_out.startswith("---\r\ntitle: 0123\r\naliases:\r\n")
+    assert crlf_out.endswith("tags: []\r\n---\r\nBody\r\n")
+    assert parse_document(crlf_out)[0]["aliases"] == ["A", "B"]
+
+    # 4. Comments INSIDE the replaced aliases span, anchors/refs, or invalid YAML MUST refuse
+    for bad_doc in [
+        "---\ntitle: T\naliases:\n  - A # inline\n  - B\n---\nBody\n",
+        "---\ntitle: T\naliases:\n  - A\n  - B # last inline\n---\nBody\n",
+        "---\ntitle: T\naliases:\n  - A\n  # between\n  - B\n---\nBody\n",
+        "---\ntitle: T\naliases:\n  - A\n  # trailing indented\ntags: []\n---\nBody\n",
+        "---\ntitle: T\naliases: [\n  A, # inside flow\n  B\n]\n---\nBody\n",
+        "---\ntitle: T\naliases:\n  - | # block header comment\n    A\n---\nBody\n",
+        "---\nother: &al\n  - A\naliases: *al\n---\nBody\n",
+        "---\ntitle: T\naliases: &al\n  - A\nother: *al\n---\nBody\n",
+        "---\ntitle: T\naliases: not-a-list\n---\nBody\n",
+        "---\ntitle: [unclosed\n---\nBody\n",
+    ]:
+        with pytest.raises(FrontmatterNotRoundTrippableError):
+            safe_add_alias_render(bad_doc, "New")

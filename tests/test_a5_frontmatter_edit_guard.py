@@ -222,7 +222,7 @@ def test_f6_round_trippable_constructs_apply_and_comments_remain_deferred(tmp_pa
             expected_aliases=[alias],
         )
 
-    commented = {
+    commented_outside_aliases = {
         "trailing-comment": (
             "---\n"
             "title: RAG # trailing comment\n"
@@ -232,7 +232,8 @@ def test_f6_round_trippable_constructs_apply_and_comments_remain_deferred(tmp_pa
             "layer: wiki\n"
             "summary: RAG\n"
             "---\n"
-            "text\n"
+            "text\n",
+            "# trailing comment",
         ),
         "quoted-trailing-comment": (
             "---\n"
@@ -243,10 +244,53 @@ def test_f6_round_trippable_constructs_apply_and_comments_remain_deferred(tmp_pa
             "layer: wiki\n"
             "summary: RAG\n"
             "---\n"
+            "text\n",
+            "# keep comment",
+        ),
+    }
+    for name, (content, expected_comment) in commented_outside_aliases.items():
+        alias = f"Alias-{name}"
+        _assert_applied_losslessly(
+            vault,
+            f"wiki/{name}.md",
+            content,
+            name,
+            alias=alias,
+            expected_aliases=[alias],
+        )
+        assert expected_comment in (vault / f"wiki/{name}.md").read_text(encoding="utf-8")
+
+    commented_inside_aliases = {
+        "alias-inline-comment": (
+            "---\n"
+            "title: RAG\n"
+            "type: concept\n"
+            "lang: en\n"
+            "role: concept\n"
+            "layer: wiki\n"
+            "summary: RAG\n"
+            "aliases:\n"
+            "  - Existing # comment inside aliases\n"
+            "---\n"
+            "text\n"
+        ),
+        "alias-flow-comment": (
+            "---\n"
+            "title: RAG\n"
+            "type: concept\n"
+            "lang: en\n"
+            "role: concept\n"
+            "layer: wiki\n"
+            "summary: RAG\n"
+            "aliases: [\n"
+            "  Existing, # keep\n"
+            "  Second\n"
+            "]\n"
+            "---\n"
             "text\n"
         ),
     }
-    for name, content in commented.items():
+    for name, content in commented_inside_aliases.items():
         _assert_deferred_and_unchanged(vault, f"wiki/{name}.md", content, name)
 
 
@@ -271,16 +315,41 @@ def test_bom_applies_losslessly_while_full_line_comment_and_invalid_yaml_defer(t
         expected_aliases=["RAG Ops"],
     )
 
+    full_line_comment_page = (
+        "---\n"
+        "# top-level comment\n"
+        "title: RAG\n"
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        "summary: RAG\n"
+        "---\n"
+        "text\n"
+    )
+    _assert_applied_losslessly(
+        vault,
+        "wiki/full-line-comment.md",
+        full_line_comment_page,
+        "full-line-comment",
+        alias="RAG Ops Comment",
+        expected_aliases=["RAG Ops Comment"],
+    )
+    assert "# top-level comment" in (vault / "wiki/full-line-comment.md").read_text(encoding="utf-8")
+
     cases = {
-        "full-line-comment": (
+        "comment-between-aliases": (
             "---\n"
-            "# top-level comment\n"
             "title: RAG\n"
             "type: concept\n"
             "lang: en\n"
             "role: concept\n"
             "layer: wiki\n"
             "summary: RAG\n"
+            "aliases:\n"
+            "  - First\n"
+            "  # comment inside aliases\n"
+            "  - Second\n"
             "---\n"
             "text\n"
         ),
