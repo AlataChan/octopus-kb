@@ -32,6 +32,7 @@ from octopus_kb_compound.proposals import (
     ValidateRuntimeError,
 )
 from octopus_kb_compound.resolver import (
+    ApplyLogIOError,
     VaultRootError,
     atomic_write_bytes,
     check_casefold_dir_collision,
@@ -42,6 +43,7 @@ from octopus_kb_compound.resolver import (
     fsync_regular_file,
     is_canonical_rel_path,
     normalize_rel_path,
+    read_apply_log,
     require_control_dir,
     require_safe_inplace_leaf,
     stat_stamp,
@@ -764,34 +766,12 @@ def _apply_log_has_record(
     attempt: object,
     outcome: str,
 ) -> bool:
-    log_path = require_safe_inplace_leaf(root, "apply-log.jsonl")
-    try:
-        raw = log_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return False
-    except UnicodeDecodeError as exc:
-        raise ValidateRuntimeError("apply_log_torn") from exc
-    if not raw:
-        return False
-    if not raw.endswith("\n"):
-        raise ValidateRuntimeError("apply_log_torn")
-    found = False
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValidateRuntimeError("apply_log_torn") from exc
-        if not isinstance(item, dict):
-            raise ValidateRuntimeError("apply_log_torn")
-        if (
-            item.get("proposal_id") == proposal_id
-            and item.get("outcome") == outcome
-            and item.get("attempt") == attempt
-        ):
-            found = True
-    return found
+    return any(
+        item.get("proposal_id") == proposal_id
+        and item.get("outcome") == outcome
+        and item.get("attempt") == attempt
+        for item in read_apply_log(root)
+    )
 
 
 def _cleanup_conflicting_txn_dir(
@@ -980,6 +960,8 @@ def _run_terminal_cleanup(
                 txn_dir=txn_dir,
             )
         audit.mark_cleanup_done(audit_path)
+    except ApplyLogIOError:
+        return True
     except (ValidateInputError, ValidateRuntimeError):
         raise
     except OSError:

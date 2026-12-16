@@ -23,7 +23,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from octopus_kb_compound.proposals import ValidateInputError
+from typing import Any
+
+from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError
 
 
 MANAGED_DIR = ".octopus-kb"
@@ -504,6 +506,54 @@ def require_safe_inplace_leaf(root: str | Path, *parts: str) -> Path:
     if st.st_nlink > 1:
         raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
     return leaf
+
+
+class ApplyLogIOError(ValidateRuntimeError):
+    """I/O failure reading or appending ``.octopus-kb/apply-log.jsonl``."""
+
+
+def read_apply_log(root: str | Path) -> list[dict[str, Any]]:
+    """Read and strictly validate ``.octopus-kb/apply-log.jsonl`` at the byte level.
+
+    Requires LF line endings (a lone CR or CRLF is torn), valid UTF-8, and one
+    JSON object per line. Raises ``ValidateRuntimeError("apply_log_torn")`` on
+    malformed content, ``ApplyLogIOError`` (a ``ValidateRuntimeError``) on I/O
+    errors, and ``ValidateInputError`` on symlink or hard-link violations.
+    """
+    try:
+        log_path = require_safe_inplace_leaf(root, "apply-log.jsonl")
+        raw = log_path.read_bytes()
+    except FileNotFoundError:
+        return []
+    except ValidateInputError:
+        raise
+    except OSError as exc:
+        raise ApplyLogIOError(str(exc)) from exc
+
+    if not raw:
+        return []
+    if not raw.endswith(b"\n"):
+        raise ValidateRuntimeError("apply_log_torn")
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    records: list[dict[str, Any]] = []
+    for raw_line in raw[:-1].split(b"\n"):
+        if not raw_line or b"\r" in raw_line:
+            raise ValidateRuntimeError("apply_log_torn")
+        try:
+            text = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidateRuntimeError("apply_log_torn") from exc
+        try:
+            item = json.loads(text, parse_constant=_reject_constant)
+        except (ValueError, RecursionError) as exc:
+            raise ValidateRuntimeError("apply_log_torn") from exc
+        if not isinstance(item, dict):
+            raise ValidateRuntimeError("apply_log_torn")
+        records.append(item)
+    return records
 
 
 def append_safe_inplace_line(root: str | Path, leaf_name: str, text: str) -> Path:

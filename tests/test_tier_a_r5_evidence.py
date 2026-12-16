@@ -155,14 +155,14 @@ def test_applied_log_read_error_fails_closed_without_duplicating_or_deleting(tmp
     backup = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     assert backup.read_bytes() == b"# Log\n"
 
-    real = Path.read_text
+    real = Path.read_bytes
 
     def broken(self, *args, **kwargs):
         if self == log:
             _eio()
         return real(self, *args, **kwargs)
 
-    with patch.object(Path, "read_text", broken):
+    with patch.object(Path, "read_bytes", broken):
         r = a.recover_proposal("p1", v)
 
     assert r.cleanup_pending is True

@@ -516,34 +516,39 @@ def _apply_locked(
         human_override=human_override,
     )
     if not pf.ok:
-        if pf.is_hard_reject and pf.verdict is not None:
-            return _handle_hard_reject(
-                root,
-                pf.proposal,
-                pf.verdict,
-                pf.rule_results,
-                from_validate=from_validate,
-                from_inbox=from_inbox,
-            )
-        if pf.decision is not None:
-            if pf.decision.record_apply_outcome is not None:
-                record_apply(
+        try:
+            if pf.is_hard_reject and pf.verdict is not None:
+                return _handle_hard_reject(
                     root,
-                    proposal_id,
-                    pf.authority,
-                    pf.decision.record_apply_outcome,
-                    attempt=attempt_num,
+                    pf.proposal,
+                    pf.verdict,
+                    pf.rule_results,
+                    from_validate=from_validate,
+                    from_inbox=from_inbox,
                 )
-            _write_decision(
-                root,
-                pf.decision.directory,
-                pf.proposal,
-                pf.decision.rule_results,
-                status=pf.decision.status,
-                reason=pf.decision.reason,
-                authority=pf.decision.authority,
-                outcome=pf.decision.outcome,
-            )
+            if pf.decision is not None:
+                if pf.decision.record_apply_outcome is not None:
+                    record_apply(
+                        root,
+                        proposal_id,
+                        pf.authority,
+                        pf.decision.record_apply_outcome,
+                        attempt=attempt_num,
+                    )
+                _write_decision(
+                    root,
+                    pf.decision.directory,
+                    pf.proposal,
+                    pf.decision.rule_results,
+                    status=pf.decision.status,
+                    reason=pf.decision.reason,
+                    authority=pf.decision.authority,
+                    outcome=pf.decision.outcome,
+                )
+        except (ValidateInputError, ValidateRuntimeError):
+            raise
+        except OSError as exc:
+            raise ValidateRuntimeError(str(exc)) from exc
         return pf.result
 
     store = pf.store or ObsidianStore(root)
