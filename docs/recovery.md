@@ -1,5 +1,10 @@
 # Manual Transaction Recovery Guide
 
+> **Upgrading a vault that v0.6.1 touched, or any synced vault: finish syncing first.**
+> Before you run `octopus-kb recover` for the first time, let every sync client finish delivering `.octopus-kb/audit/`, `.octopus-kb/txn/` and `.octopus-kb/apply-log.jsonl` on every replica.
+> Recovery can only judge the evidence present locally. If a later attempt's audit and its apply-log entry have not arrived yet, recovery cannot tell a committed retry from a first interrupted apply, and it may roll the page back.
+> Records that arrive later do **not** restore the live text. The committed bytes survive under `.octopus-kb/legacy-quarantine/<id>.<n>/new/`, so keep that folder until you have checked the live pages.
+
 When an `apply` or `recover` run stops mid-flight, normal crash recovery uses the CLI's shell-safe command form:
 
 ```sh
@@ -130,7 +135,7 @@ Steps:
    octopus-kb recover --vault <vault> -- <id>
    ```
 
-   Once the `applied` audit is present, recovery preserves the committed pages, quarantines `.octopus-kb/txn/<id>/`, and clears `cleanup_pending`.
+   Both current audit records must arrive (the committed attempt's `<id>.a<N>.json` and the current copy of the older attempt's audit) before recovery can proceed. Once the `applied` audit is present, recovery preserves the committed pages, quarantines `.octopus-kb/txn/<id>/`, and clears `cleanup_pending`.
 4. If `.octopus-kb/apply-log.jsonl` itself fails with `apply_log_torn`, restore an untorn copy from a trusted replica or backup before retrying recovery.
 
 ---
@@ -163,7 +168,7 @@ Key properties:
 
 2. Check each `.octopus-kb/audit/<id>*.json` file to confirm every attempt for `<id>` is closed (`cleanup_pending` absent/false, no `pending` attempt).
 3. If an audit ended in `rolled_back_with_conflicts`, inspect `.octopus-kb/legacy-quarantine/<id>.<n>/backup/` against your live `wiki/` pages and merge or confirm any conflicting edits.
-4. Compare file digests (`shasum -a 256`) inside `backup/` and `new/` if you need to verify which attempt a quarantined folder came from.
+4. Compare file digests (`shasum -a 256`) inside `backup/` and `new/` against the audit records to check content. Digests establish content equality only: two attempts that wrote the same bytes have identical digests, so establish which attempt a quarantined folder came from independently (replica history, timestamps, backups).
 
 ### When and How to Remove
 

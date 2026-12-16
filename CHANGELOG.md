@@ -11,6 +11,7 @@
 
 ### Known limitations
 
+- **Finish syncing before recovering an upgraded or synced vault.** Recovery judges only the evidence present locally. If a committed retry's audit and its `apply-log.jsonl` entry have not yet arrived on a replica, an older `pending` legacy audit can still roll that page back. Records that arrive later do not restore the live text, although the committed bytes stay under `.octopus-kb/legacy-quarantine/<id>.<n>/new/`. See [docs/recovery.md](docs/recovery.md). Tracked for v0.7: refuse an older `pending` legacy audit whenever a later closed attempt is visible, and refuse matching `applied` log rows whose `attempt` field is not a positive integer.
 - **Documented filesystem limitations (no planned fix):**
   - **No-hardlink `O_EXCL` create fallback race (B3):** On filesystems without hard links (the `O_EXCL` fallback path in `_exclusive_create_bytes`), a concurrent save racing the fallback's failed `fsync` can still be lost if it occurs before the post-write stability stamp is captured or within the same filesystem timestamp tick. Minimal mitigation retains the file intact as a conflict when unstable; no planned fix.
   - **Persistent sync failure barrier re-issue (B7):** After a persistent directory or file sync failure, a retry may not re-issue every durability barrier across all code paths. Minimal mitigation re-fsyncs operation-relevant barriers (vault root, `.octopus-kb/`, `rejections/`, `inbox/`, and `apply-log.jsonl` for applied cleanup) before dropping evidence; no planned fix.
