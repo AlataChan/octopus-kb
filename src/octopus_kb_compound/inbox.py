@@ -149,6 +149,14 @@ def accept_inbox(
             from_inbox=True,
         )
         if result.status in ("applied", "already_applied") or result.verdict == "reject":
+            # B7 minimal mitigation: re-fsync metadata parents before dropping inbox item.
+            meta_dir = root / ".octopus-kb"
+            rej_dir = meta_dir / "rejections"
+            if rej_dir.is_dir() and not rej_dir.is_symlink():
+                fsync_dir(rej_dir)
+            if meta_dir.is_dir() and not meta_dir.is_symlink():
+                fsync_dir(meta_dir)
+            fsync_dir(root)
             _unlink_validated_inbox_item(root, inbox_path)
             fsync_dir(inbox_path.parent)
         else:
@@ -252,6 +260,8 @@ def _write_rejection(
         entry["rule_results"] = rule_results
     _atomic_write_json(target, entry)
     fsync_dir(rejection_dir)
+    fsync_dir(rejection_dir.parent)
+    fsync_dir(root)
     return target
 
 

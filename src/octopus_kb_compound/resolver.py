@@ -278,6 +278,28 @@ _UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
 )
 
 
+def stat_stamp(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Cheap POSIX stability tuple checked across guarded reads (R4)."""
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
+
+
+def fsync_regular_file(path: Path) -> None:
+    """Open an existing regular non-hardlinked file with ``O_NOFOLLOW`` and ``fsync`` it."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{path.name}")
+        if fst.st_nlink > 1:
+            raise ValidateInputError(f"control_tree_unsafe:{path.name}:hardlink")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def fsync_dir(directory: Path) -> None:
     """Fsync a directory descriptor, failing closed on I/O errors.
 

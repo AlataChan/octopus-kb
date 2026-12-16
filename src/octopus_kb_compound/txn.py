@@ -38,7 +38,10 @@ from octopus_kb_compound.resolver import (
     check_control_tree,
     contained_destination,
     fsync_dir,
+    fsync_regular_file,
     require_control_dir,
+    require_safe_inplace_leaf,
+    stat_stamp,
 )
 
 
@@ -145,13 +148,15 @@ def _read_fd_all(fd: int) -> bytes:
 
 
 _NON_REGULAR = object()
+_UNSTABLE_READ = object()
 
 
 def _read_regular_nofollow(path: Path) -> tuple[os.stat_result, bytes] | None | object:
-    """Open ``path`` with ``O_NOFOLLOW``, verify regular file, and return ``(fstat, bytes)``.
+    """Open ``path`` with ``O_NOFOLLOW``, verify regular file and R4 stability, return ``(fstat, bytes)``.
 
-    Returns ``None`` ONLY on ``FileNotFoundError``, and ``_NON_REGULAR`` on symlink
-    (``ELOOP``) or non-regular file. Any other ``OSError`` propagates.
+    Returns ``None`` ONLY on ``FileNotFoundError``, ``_NON_REGULAR`` on symlink (``ELOOP``)
+    or non-regular file, and ``_UNSTABLE_READ`` if the R4 stat stamp changed across the read.
+    Any other ``OSError`` propagates.
     """
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
@@ -165,12 +170,27 @@ def _read_regular_nofollow(path: Path) -> tuple[os.stat_result, bytes] | None | 
             return _NON_REGULAR
         raise
     try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
+        fst_before = os.fstat(fd)
+        if not stat.S_ISREG(fst_before.st_mode):
             return _NON_REGULAR
-        return fst, _read_fd_all(fd)
+        stamp_before = stat_stamp(fst_before)
+        data = _read_fd_all(fd)
+        fst_after = os.fstat(fd)
+        if stat_stamp(fst_after) != stamp_before:
+            return _UNSTABLE_READ
     finally:
         os.close(fd)
+    try:
+        lst_after = os.lstat(path)
+    except FileNotFoundError:
+        return _UNSTABLE_READ
+    if (
+        stat.S_ISLNK(lst_after.st_mode)
+        or not stat.S_ISREG(lst_after.st_mode)
+        or stat_stamp(lst_after) != stamp_before
+    ):
+        return _UNSTABLE_READ
+    return fst_before, data
 
 
 def guarded_replace(
@@ -216,6 +236,8 @@ def guarded_replace(
             if not isinstance(expected, str):
                 return MutationOutcome(ok=False, reason="changed_since_txn")
             read_res = _read_regular_nofollow(path)
+            if read_res is _UNSTABLE_READ:
+                return MutationOutcome(ok=False, reason="unstable_read")
             if read_res is None or read_res is _NON_REGULAR:
                 return MutationOutcome(ok=False, reason="changed_since_txn")
             fst, actual_bytes = read_res
@@ -229,9 +251,9 @@ def guarded_replace(
             if (
                 stat.S_ISLNK(cur_st.st_mode)
                 or not stat.S_ISREG(cur_st.st_mode)
-                or (cur_st.st_dev, cur_st.st_ino) != (fst.st_dev, fst.st_ino)
+                or stat_stamp(cur_st) != stat_stamp(fst)
             ):
-                return MutationOutcome(ok=False, reason="changed_since_txn")
+                return MutationOutcome(ok=False, reason="unstable_read")
 
         os.replace(tmp_path, path)
         keep_tmp = True
@@ -253,6 +275,7 @@ def guarded_unlink(
     Follows Rule (b) strictly: any content hash verification runs BEFORE the final
     ``os.lstat`` identity check, which is immediately followed by ``os.unlink``.
     """
+    stamp_before: tuple[int, int, int, int, int] | None = None
     if expected_sha is not None:
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
@@ -266,16 +289,19 @@ def guarded_unlink(
                 return MutationOutcome(ok=False, reason="identity_mismatch")
             raise
         try:
-            fst = os.fstat(rfd)
-            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != expected_ident:
+            fst_before = os.fstat(rfd)
+            if not stat.S_ISREG(fst_before.st_mode) or (fst_before.st_dev, fst_before.st_ino) != expected_ident:
                 return MutationOutcome(ok=False, reason="identity_mismatch")
+            stamp_before = stat_stamp(fst_before)
             raw = _read_fd_all(rfd)
+            if stat_stamp(os.fstat(rfd)) != stamp_before:
+                return MutationOutcome(ok=False, reason="unstable_read")
         finally:
             os.close(rfd)
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             return MutationOutcome(ok=False, reason="changed_since_txn")
 
-    # Final comparison immediately before os.unlink (Rule b).
+    # Final comparison immediately before os.unlink (Rule b + R4).
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -287,6 +313,8 @@ def guarded_unlink(
         or (st.st_dev, st.st_ino) != expected_ident
     ):
         return MutationOutcome(ok=False, reason="identity_mismatch")
+    if stamp_before is not None and stat_stamp(st) != stamp_before:
+        return MutationOutcome(ok=False, reason="unstable_read")
 
     os.unlink(path)
     fsync_dir(path.parent)
@@ -696,6 +724,16 @@ def _run_terminal_cleanup(
     _validate_recovery_paths(root, txn_dir, modified, created)
 
     try:
+        # B7 minimal mitigation: re-fsync key durability barriers before dropping evidence.
+        meta_dir = root / ".octopus-kb"
+        if meta_dir.is_dir() and not meta_dir.is_symlink():
+            fsync_dir(meta_dir)
+        fsync_dir(root)
+        for ctrl_name in ("rejections", "inbox"):
+            ctrl_dir = meta_dir / ctrl_name
+            if ctrl_dir.is_dir() and not ctrl_dir.is_symlink():
+                fsync_dir(ctrl_dir)
+
         if status == "applied":
             attempt_val = entry.get("attempt")
             if not _apply_log_has_record(root, proposal_id, attempt_val, "applied"):
@@ -706,6 +744,8 @@ def _run_terminal_cleanup(
                     "applied",
                     attempt=attempt_val if isinstance(attempt_val, int) else None,
                 )
+            else:
+                fsync_regular_file(require_safe_inplace_leaf(root, "apply-log.jsonl"))
             if is_legacy_dir:
                 for child_name in ("backup", "new"):
                     _delete_validated_tree(root, txn_dir / child_name, txn_dir, is_legacy_dir=True)
@@ -833,10 +873,11 @@ def execute_apply_txn(
             )
             return ApplyResult(status="rejected_post_lint", verdict=verdict_final)
 
-        # Durability order (F4): fsync backup/staged dirs, txn/, .octopus-kb/, and audit/ before any target changes.
+        # Durability order (F4 + B7): fsync backup/staged dirs, txn/, .octopus-kb/, vault root, and audit/.
         _fsync_tree_dirs(txn_dir)
         fsync_dir(txn_root)
         fsync_dir(txn_root.parent)
+        fsync_dir(root)
 
         ledger = {
             "created": sorted(created),
@@ -903,7 +944,7 @@ def _preflight_used_backups(
         after_sha = file_hashes[rel_path]["after_sha256"]
         dest = root / rel_path
         read_res = _read_regular_nofollow(dest)
-        if read_res is None or read_res is _NON_REGULAR:
+        if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
             preflight_conflicts.add(rel_path)
             continue
         _, cur_bytes = read_res
@@ -915,7 +956,7 @@ def _preflight_used_backups(
             continue
         source = backup / rel_path
         backup_res = _read_regular_nofollow(source)
-        if backup_res is None or backup_res is _NON_REGULAR:
+        if backup_res is None or backup_res is _NON_REGULAR or backup_res is _UNSTABLE_READ:
             return None, set(), f"recovery_refused:{rel_path}:backup_missing_or_corrupt"
         _, backup_bytes = backup_res
         if hashlib.sha256(backup_bytes).hexdigest() != before_sha:
@@ -975,7 +1016,7 @@ def recover_locked(
             for rel_path in modified:
                 source = backup / rel_path
                 backup_res = _read_regular_nofollow(source)
-                if backup_res is None or backup_res is _NON_REGULAR:
+                if backup_res is None or backup_res is _NON_REGULAR or backup_res is _UNSTABLE_READ:
                     return ApplyResult(
                         status="recovery_refused",
                         audit_path=_rel(audit_path, root),
@@ -1039,7 +1080,7 @@ def recover_locked(
                 if rel_path not in verified_backups:
                     # Was already at before_sha during preflight; never add to restore plan after preflight.
                     read_res = _read_regular_nofollow(destination)
-                    if read_res is None or read_res is _NON_REGULAR:
+                    if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
                         conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
                         conflicting_paths.add(rel_path)
                     elif hashlib.sha256(read_res[1]).hexdigest() != before_sha:

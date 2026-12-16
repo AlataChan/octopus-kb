@@ -32,6 +32,7 @@ from octopus_kb_compound.resolver import (
     contained_leaf,
     is_revision_tree,
     require_inside,
+    stat_stamp,
     vault_relative,
 )
 
@@ -199,7 +200,7 @@ class ObsidianStore:
         prepared: PreparedWrite | None = None,
         staged_dir: Path | None = None,
     ) -> WriteReceipt:
-        from octopus_kb_compound.txn import _LEGACY_UNCHECKED, guarded_replace
+        from octopus_kb_compound.txn import guarded_replace
 
         prepared = prepared or self.prepare_ops(ops)
         resolved_destinations = {
@@ -221,9 +222,11 @@ class ObsidianStore:
                 expected = "absent" if expected_sha is None else expected_sha
             elif rel_path in prepared.snapshots:
                 snap = prepared.snapshots[rel_path]
+                if snap.exists and not snap.before_sha256:
+                    raise ValueError(f"missing_snapshot:{rel_path}")
                 expected = "absent" if not snap.exists else snap.before_sha256
             else:
-                expected = _LEGACY_UNCHECKED
+                raise ValueError(f"missing_snapshot:{rel_path}")
 
             payload = (
                 (staged_dir / rel_path).read_bytes()
@@ -471,7 +474,7 @@ _HARDLINK_FALLBACK_ERRNOS = frozenset(
 
 
 def _snapshot_target(dest: Path) -> TargetSnapshot:
-    """Read ``dest`` once via ``O_NOFOLLOW`` and capture bytes, SHA-256, and inode identity."""
+    """Read ``dest`` once via ``O_NOFOLLOW`` with R4 stability check; capture bytes, SHA-256, and identity."""
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -484,9 +487,10 @@ def _snapshot_target(dest: Path) -> TargetSnapshot:
             raise VaultRootError("symlink_in_path") from exc
         raise
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
             raise VaultRootError("outside_root")
+        stamp_before = stat_stamp(st_before)
         chunks: list[bytes] = []
         while True:
             chunk = os.read(fd, 65536)
@@ -494,14 +498,26 @@ def _snapshot_target(dest: Path) -> TargetSnapshot:
                 break
             chunks.append(chunk)
         raw = b"".join(chunks)
+        if stat_stamp(os.fstat(fd)) != stamp_before:
+            raise RuntimeError(f"unstable_read:{dest.name}")
     finally:
         os.close(fd)
+    try:
+        lst_after = os.lstat(dest)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"unstable_read:{dest.name}") from exc
+    if (
+        stat.S_ISLNK(lst_after.st_mode)
+        or not stat.S_ISREG(lst_after.st_mode)
+        or stat_stamp(lst_after) != stamp_before
+    ):
+        raise RuntimeError(f"unstable_read:{dest.name}")
     return TargetSnapshot(
         exists=True,
         raw_bytes=raw,
         before_sha256=hashlib.sha256(raw).hexdigest(),
-        st_dev=st.st_dev,
-        st_ino=st.st_ino,
+        st_dev=st_before.st_dev,
+        st_ino=st_before.st_ino,
     )
 
 
@@ -535,21 +551,30 @@ def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int
     except Exception:
         os.close(fd)
         raise
+    written_stamp: tuple[int, int, int, int, int] | None = None
     with os.fdopen(fd, "wb") as handle:
         try:
             handle.write(payload)
             handle.flush()
+            written_stamp = stat_stamp(os.fstat(handle.fileno()))
             os.fsync(handle.fileno())
         except Exception:
-            try:
-                current_stat = os.lstat(destination)
-            except OSError:
-                current_stat = None
-            if (
-                current_stat is not None
-                and current_stat.st_dev == dev_ino[0]
-                and current_stat.st_ino == dev_ino[1]
-            ):
-                destination.unlink(missing_ok=True)
+            if written_stamp is not None:
+                try:
+                    fd_now = os.fstat(handle.fileno())
+                    current_stat = os.lstat(destination)
+                except OSError:
+                    fd_now = None
+                    current_stat = None
+                if (
+                    fd_now is not None
+                    and current_stat is not None
+                    and not stat.S_ISLNK(current_stat.st_mode)
+                    and stat.S_ISREG(current_stat.st_mode)
+                    and current_stat.st_nlink == 1
+                    and stat_stamp(fd_now) == written_stamp
+                    and stat_stamp(current_stat) == written_stamp
+                ):
+                    destination.unlink(missing_ok=True)
             raise
     return dev_ino
