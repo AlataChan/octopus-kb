@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError, safe_proposal_id
-from octopus_kb_compound.resolver import fsync_dir, require_control_dir
+from octopus_kb_compound.resolver import fsync_dir, normalize_rel_path, require_control_dir
 
 
 _NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.[jJ][sS][oO][nN]$")
@@ -91,7 +91,13 @@ def has_valid_conflicts(
     """Return True iff ``raw_conflicts`` is a non-empty list of valid conflict entries."""
     if not isinstance(raw_conflicts, list) or not raw_conflicts:
         return False
-    allowed_paths = set(modified) | set(created)
+    allowed_paths: set[str] = set()
+    for p in (*modified, *created):
+        allowed_paths.add(p)
+        try:
+            allowed_paths.add(normalize_rel_path(p))
+        except ValueError:
+            pass
     for item in raw_conflicts:
         if not isinstance(item, dict):
             return False
@@ -99,7 +105,13 @@ def has_valid_conflicts(
         reason = item.get("reason")
         if not isinstance(path, str) or not path or not isinstance(reason, str) or not reason:
             return False
-        if path not in allowed_paths:
+        if path in allowed_paths:
+            continue
+        try:
+            norm = normalize_rel_path(path)
+        except ValueError:
+            return False
+        if norm not in allowed_paths:
             return False
     return True
 

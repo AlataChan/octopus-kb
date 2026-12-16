@@ -39,6 +39,8 @@ from octopus_kb_compound.resolver import (
     contained_destination,
     fsync_dir,
     fsync_regular_file,
+    is_canonical_rel_path,
+    normalize_rel_path,
     require_control_dir,
     require_safe_inplace_leaf,
     stat_stamp,
@@ -441,6 +443,48 @@ def _relative_lexical_parts(root: Path, target: Path) -> tuple[str, ...]:
     raise ValidateInputError(f"invalid_ledger_path: {target}")
 
 
+def _normalize_ledger_paths(
+    modified: list[Any] | None,
+    created: list[Any] | None,
+    conflicting_paths: set[str] | None = None,
+) -> tuple[list[str], list[str], dict[str, str], frozenset[str]]:
+    """Normalise ledger and conflict paths once; refuse any canonical or case-folded alias."""
+    norm_modified: list[str] = []
+    norm_created: list[str] = []
+    raw_by_canonical: dict[str, str] = {}
+    seen_cf: dict[str, str] = {}
+
+    def _add(raw: Any, dest: list[str]) -> None:
+        if not isinstance(raw, str):
+            raise ValidateInputError(f"invalid_ledger_path: {raw!r}")
+        try:
+            norm = normalize_rel_path(raw)
+        except ValueError as exc:
+            raise ValidateInputError(f"invalid_ledger_path: {raw}") from exc
+        cf = norm.casefold()
+        if cf in seen_cf:
+            raise ValidateInputError(f"ledger_alias:{norm}")
+        seen_cf[cf] = raw
+        raw_by_canonical[norm] = raw
+        dest.append(norm)
+
+    for raw in modified or []:
+        _add(raw, norm_modified)
+    for raw in created or []:
+        _add(raw, norm_created)
+
+    protected_cf: set[str] = set()
+    for raw in conflicting_paths or ():
+        if not isinstance(raw, str):
+            raise ValidateInputError(f"invalid_ledger_path: {raw!r}")
+        try:
+            cnorm = normalize_rel_path(raw)
+        except ValueError as exc:
+            raise ValidateInputError(f"invalid_ledger_path: {raw}") from exc
+        protected_cf.add(cnorm.casefold())
+    return norm_modified, norm_created, raw_by_canonical, frozenset(protected_cf)
+
+
 def assert_deletable(
     root: Path,
     path: Path,
@@ -459,6 +503,10 @@ def assert_deletable(
         raise ValidateInputError(f"invalid_staging_path: {txn_dir}")
     safe_proposal_id(txn_parts[2])
 
+    norm_modified, norm_created, _, protected_cf = _normalize_ledger_paths(
+        ledger_modified, ledger_created, conflicting_paths
+    )
+
     rel_parts = _relative_lexical_parts(root, path)
     if rel_parts[:3] == txn_parts:
         if len(rel_parts) == 3:
@@ -470,26 +518,34 @@ def assert_deletable(
             if rel_parts[3] != "backup" or ledger_modified is None:
                 raise ValidateInputError(f"invalid_ledger_path: {'/'.join(rel_parts)}")
             sub_rel = "/".join(rel_parts[4:])
+            try:
+                sub_norm = normalize_rel_path(sub_rel)
+            except ValueError as exc:
+                raise ValidateInputError(f"invalid_ledger_path: {sub_rel}") from exc
             allowed_parents = {
                 "/".join(PurePosixPath(m).parts[:d])
-                for m in ledger_modified
+                for m in norm_modified
                 for d in range(1, len(PurePosixPath(m).parts))
             }
-            if sub_rel in ledger_modified:
-                if (conflicting_paths and sub_rel in conflicting_paths) or (
-                    _path_write_boundary_error(vault_real, sub_rel) is not None
+            if sub_norm in norm_modified:
+                if (sub_norm.casefold() in protected_cf) or (
+                    _path_write_boundary_error(vault_real, sub_norm) is not None
                 ):
-                    raise ValidateInputError(f"invalid_ledger_path: {sub_rel}")
-            elif sub_rel not in allowed_parents:
-                raise ValidateInputError(f"invalid_ledger_path: {sub_rel}")
+                    raise ValidateInputError(f"invalid_ledger_path: {sub_norm}")
+            elif sub_norm not in allowed_parents:
+                raise ValidateInputError(f"invalid_ledger_path: {sub_norm}")
     elif rel_parts[0] == "wiki":
         rel_str = "/".join(rel_parts)
+        try:
+            rel_norm = normalize_rel_path(rel_str)
+        except ValueError as exc:
+            raise ValidateInputError(f"invalid_ledger_path: {rel_str}") from exc
         if (
             ledger_created is None
-            or rel_str not in ledger_created
-            or _path_write_boundary_error(vault_real, rel_str) is not None
+            or rel_norm not in norm_created
+            or _path_write_boundary_error(vault_real, rel_norm) is not None
         ):
-            raise ValidateInputError(f"invalid_ledger_path: {rel_str}")
+            raise ValidateInputError(f"invalid_ledger_path: {rel_norm}")
     else:
         raise ValidateInputError(f"invalid_ledger_path: {'/'.join(rel_parts)}")
 
@@ -619,17 +675,18 @@ def _cleanup_conflicting_txn_dir(
     if txn_dir.is_dir():
         fsync_dir(txn_dir)
 
+    norm_modified, _, _, protected_cf = _normalize_ledger_paths(modified, [], conflicting_paths)
     backup_root = txn_dir / "backup"
     if backup_root.is_dir():
-        for rel_path in modified:
-            if rel_path in conflicting_paths:
+        for rel_path in norm_modified:
+            if rel_path.casefold() in protected_cf:
                 continue
             bfile = backup_root / rel_path
             if _delete_validated_file(
                 root,
                 bfile,
                 txn_dir,
-                ledger_modified=modified,
+                ledger_modified=norm_modified,
                 conflicting_paths=conflicting_paths,
                 is_legacy_dir=is_legacy_dir,
             ):
@@ -720,8 +777,15 @@ def _run_terminal_cleanup(
     ):
         raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
 
+    conflicting_paths = (
+        {str(c["path"]) for c in conflicts}
+        if status == "rolled_back_with_conflicts"
+        else set()
+    )
     txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(root, proposal_id, entry.get("staging_path"))
-    _validate_recovery_paths(root, txn_dir, modified, created)
+    norm_modified, _, _, _ = _validate_recovery_paths(
+        root, txn_dir, modified, created, conflicting_paths=conflicting_paths
+    )
 
     try:
         # B7 minimal mitigation: re-fsync key durability barriers before dropping evidence.
@@ -757,16 +821,11 @@ def _run_terminal_cleanup(
                 if txn_root.is_dir():
                     fsync_dir(txn_root)
         else:
-            conflicting_paths = (
-                {str(c["path"]) for c in conflicts}
-                if status == "rolled_back_with_conflicts"
-                else set()
-            )
             _cleanup_rollback_txn_dir(
                 root,
                 proposal_id,
                 is_legacy_dir=is_legacy_dir,
-                modified=modified,
+                modified=norm_modified,
                 conflicting_paths=conflicting_paths,
             )
         audit.mark_cleanup_done(audit_path)
@@ -843,6 +902,9 @@ def execute_apply_txn(
             )
         created = [ref.locator for ref in prepared.created]
         modified = [ref.locator for ref in prepared.modified]
+        for rel_path in prepared.content_by_path:
+            if not is_canonical_rel_path(rel_path):
+                raise ValidateInputError(f"noncanonical_path:{rel_path}")
         file_hashes: dict[str, dict[str, str | None]] = {}
         for rel_path, content in prepared.content_by_path.items():
             staged_bytes = content.encode("utf-8")
@@ -935,13 +997,15 @@ def _preflight_used_backups(
     backup: Path,
     modified: list[str],
     file_hashes: dict[str, dict[str, str | None]],
+    raw_by_canonical: dict[str, str] | None = None,
 ) -> tuple[dict[str, bytes] | None, set[str], str | None]:
     """Compute the fixed restore plan once in preflight; propagate all read ``OSError``s."""
     verified_backups: dict[str, bytes] = {}
     preflight_conflicts: set[str] = set()
     for rel_path in modified:
-        before_sha = file_hashes[rel_path]["before_sha256"]
-        after_sha = file_hashes[rel_path]["after_sha256"]
+        raw_key = raw_by_canonical.get(rel_path, rel_path) if raw_by_canonical else rel_path
+        before_sha = file_hashes[raw_key]["before_sha256"]
+        after_sha = file_hashes[raw_key]["after_sha256"]
         dest = root / rel_path
         read_res = _read_regular_nofollow(dest)
         if read_res is None or read_res is _NON_REGULAR or read_res is _UNSTABLE_READ:
@@ -994,7 +1058,9 @@ def recover_locked(
     created = entry.get("created", [])
     if not isinstance(modified, list) or not isinstance(created, list):
         raise ValidateInputError("invalid_ledger_path")
-    _validate_recovery_paths(root, txn_dir, modified, created)
+    norm_modified, norm_created, raw_by_canonical, _ = _validate_recovery_paths(
+        root, txn_dir, modified, created
+    )
 
     is_legacy_audit = audit.is_legacy_filename(audit_path)
     has_file_hashes_field = "file_hashes" in entry
@@ -1013,7 +1079,7 @@ def recover_locked(
                     audit_path=_rel(audit_path, root),
                     message="recovery_refused:legacy_ledger_requires_force_legacy",
                 )
-            for rel_path in modified:
+            for rel_path in norm_modified:
                 source = backup / rel_path
                 backup_res = _read_regular_nofollow(source)
                 if backup_res is None or backup_res is _NON_REGULAR or backup_res is _UNSTABLE_READ:
@@ -1029,7 +1095,7 @@ def recover_locked(
                 raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
             assert isinstance(raw_hashes, dict)
             checked_backups, preflight_conflicts, refusal = _preflight_used_backups(
-                root, backup, modified, raw_hashes
+                root, backup, norm_modified, raw_hashes, raw_by_canonical
             )
             if refusal is not None:
                 return ApplyResult(
@@ -1042,7 +1108,7 @@ def recover_locked(
             has_hashes = True
 
         # Preflight lstat on every created path so OSError propagates before any mutation.
-        for rel_path in created:
+        for rel_path in norm_created:
             try:
                 os.lstat(root / rel_path)
             except FileNotFoundError:
@@ -1066,13 +1132,14 @@ def recover_locked(
     conflicting_paths: set[str] = set()
 
     try:
-        for rel_path in modified:
+        for rel_path in norm_modified:
             destination = root / rel_path
             _collect_ledger_dirs(destination)
             if has_hashes:
                 assert isinstance(raw_hashes, dict)
-                before_sha = raw_hashes[rel_path]["before_sha256"]
-                after_sha = raw_hashes[rel_path]["after_sha256"]
+                raw_key = raw_by_canonical[rel_path]
+                before_sha = raw_hashes[raw_key]["before_sha256"]
+                after_sha = raw_hashes[raw_key]["after_sha256"]
                 if rel_path in preflight_conflicts:
                     conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
                     conflicting_paths.add(rel_path)
@@ -1098,11 +1165,12 @@ def recover_locked(
                 guarded_replace(destination, _LEGACY_UNCHECKED, verified_backups[rel_path])
             _collect_ledger_dirs(destination)
 
-        for rel_path in created:
+        for rel_path in norm_created:
             destination = root / rel_path
             _collect_ledger_dirs(destination)
             if has_hashes:
                 assert isinstance(raw_hashes, dict)
+                raw_key = raw_by_canonical[rel_path]
                 try:
                     dest_st = os.lstat(destination)
                 except FileNotFoundError:
@@ -1115,18 +1183,18 @@ def recover_locked(
                     conflicts.append({"path": rel_path, "reason": "changed_since_txn"})
                     conflicting_paths.add(rel_path)
                     continue
-                ident = _recorded_created_ident(rel_path, created_inodes)
+                ident = _recorded_created_ident(rel_path, created_inodes, raw_key=raw_key)
                 if ident is None:
                     conflicts.append({"path": rel_path, "reason": "missing_create_identity"})
                     conflicting_paths.add(rel_path)
                     continue
                 if assert_deletable(
-                    root, destination, txn_dir, ledger_created=created, is_legacy_dir=is_legacy_dir
+                    root, destination, txn_dir, ledger_created=norm_created, is_legacy_dir=is_legacy_dir
                 ):
                     outcome = guarded_unlink(
                         destination,
                         ident,
-                        expected_sha=raw_hashes[rel_path]["after_sha256"],
+                        expected_sha=raw_hashes[raw_key]["after_sha256"],
                     )
                     if not outcome.ok:
                         conflicts.append({"path": rel_path, "reason": outcome.reason or "changed_since_txn"})
@@ -1141,7 +1209,7 @@ def recover_locked(
                     and stat.S_ISREG(dest_st.st_mode)
                     and dest_st.st_nlink == 1
                     and assert_deletable(
-                        root, destination, txn_dir, ledger_created=created, is_legacy_dir=is_legacy_dir
+                        root, destination, txn_dir, ledger_created=norm_created, is_legacy_dir=is_legacy_dir
                     )
                 ):
                     guarded_unlink(destination, (dest_st.st_dev, dest_st.st_ino))
@@ -1229,12 +1297,15 @@ def _validate_recovery_paths(
     txn_dir: Path,
     modified: list[Any],
     created: list[Any],
-) -> None:
+    *,
+    conflicting_paths: set[str] | None = None,
+) -> tuple[list[str], list[str], dict[str, str], frozenset[str]]:
+    norm_modified, norm_created, raw_by_canonical, protected_cf = _normalize_ledger_paths(
+        modified, created, conflicting_paths
+    )
     root_resolved = root.resolve()
     backup_resolved = (txn_dir / "backup").resolve()
-    for rel_path in [*modified, *created]:
-        if not isinstance(rel_path, str):
-            raise ValidateInputError(f"invalid_ledger_path: {rel_path!r}")
+    for rel_path in [*norm_modified, *norm_created]:
         err = _path_write_boundary_error(root, rel_path)
         if err is not None:
             raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
@@ -1252,15 +1323,18 @@ def _validate_recovery_paths(
             or backup_target_resolved == backup_resolved
         ):
             raise ValidateInputError(f"invalid_ledger_path: {rel_path}")
+    return norm_modified, norm_created, raw_by_canonical, protected_cf
 
 
 def _recorded_created_ident(
     rel_path: str,
     created_inodes: object,
+    *,
+    raw_key: str | None = None,
 ) -> tuple[int, int] | None:
     if not isinstance(created_inodes, dict):
         return None
-    info = created_inodes.get(rel_path)
+    info = created_inodes.get(raw_key) if raw_key is not None and raw_key in created_inodes else created_inodes.get(rel_path)
     if not isinstance(info, dict):
         return None
     rec_dev = info.get("st_dev")

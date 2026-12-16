@@ -84,3 +84,11 @@ rules:
       op_target_exists: true
     verdict: reject
     reason_template: "create_page target already exists or is duplicated"
+
+  - id: safety.noncanonical_path
+    description: Reject operation targets that are not already in canonical POSIX NFC form.
+    applies_to: [create_page, add_alias, append_log]
+    check:
+      op_target_noncanonical: true
+    verdict: reject
+    reason_template: "noncanonical_path:{noncanonical_path}"

@@ -18,7 +18,7 @@ import yaml
 
 from octopus_kb_compound.links import normalize_page_name
 from octopus_kb_compound.proposals import validate_proposal_dict
-from octopus_kb_compound.resolver import VaultRootError, contained_destination
+from octopus_kb_compound.resolver import VaultRootError, contained_destination, is_canonical_rel_path
 from octopus_kb_compound.schema import validate_frontmatter
 
 
@@ -32,6 +32,7 @@ SUPPORTED_PRIMITIVES = {
     "op_target_outside_vault",
     "op_target_in_forbidden_area",
     "op_target_exists",
+    "op_target_noncanonical",
 }
 VERDICT_RANK = {"pass": 0, "downgrade": 1, "defer": 2, "reject": 3}
 FORBIDDEN_ROOTS = {".octopus-kb", ".git", ".venv"}
@@ -168,6 +169,8 @@ def _primitive_fires(
         return bool(value) and any(_target_in_forbidden_area(path, vault) for path in _op_targets(proposal))
     if name == "op_target_exists":
         return bool(value) and _op_target_exists(proposal, vault)
+    if name == "op_target_noncanonical":
+        return bool(value) and any(not is_canonical_rel_path(path) for path in _op_targets(proposal))
     raise RuleSchemaError(f"unsupported check primitive: {name}")
 
 
@@ -293,7 +296,8 @@ def _confidence(op: dict[str, Any]) -> float:
 
 
 def _evaluation_context(proposal: dict[str, Any]) -> dict[str, Any]:
-    return {"op_count": _op_count(proposal)}
+    noncanonical = next((p for p in _op_targets(proposal) if not is_canonical_rel_path(p)), "")
+    return {"op_count": _op_count(proposal), "noncanonical_path": noncanonical}
 
 
 def _render_reason(template: str, context: dict[str, Any]) -> str:

@@ -17,6 +17,7 @@ import json
 import os
 import stat
 import tempfile
+import unicodedata
 import warnings
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -178,6 +179,34 @@ def contained_leaf(root: str | Path, candidate: str | Path) -> Path:
     if not _contained(target, boundary):
         raise VaultRootError("outside_root")
     return target
+
+
+def is_canonical_rel_path(path: str) -> bool:
+    """Return True iff ``path`` is a canonical relative POSIX NFC path."""
+    if not isinstance(path, str) or not path or "\x00" in path or "\\" in path or path.endswith("/"):
+        return False
+    if any(seg in ("", ".", "..") for seg in path.split("/")):
+        return False
+    if unicodedata.normalize("NFC", path) != path:
+        return False
+    return PurePosixPath(path).as_posix() == path
+
+
+def normalize_rel_path(path: str) -> str:
+    """Normalise a relative POSIX path to canonical NFC form for ledger/recovery comparison."""
+    if not isinstance(path, str) or not path or "\x00" in path or "\\" in path:
+        raise ValueError(f"invalid_ledger_path: {path!r}")
+    if path.startswith("/") or path.endswith("/"):
+        raise ValueError(f"invalid_ledger_path: {path}")
+    if ".." in path.split("/"):
+        raise ValueError(f"invalid_ledger_path: {path}")
+    pure = PurePosixPath(unicodedata.normalize("NFC", path))
+    if pure.is_absolute():
+        raise ValueError(f"invalid_ledger_path: {path}")
+    norm = pure.as_posix()
+    if norm in ("", ".") or not is_canonical_rel_path(norm):
+        raise ValueError(f"invalid_ledger_path: {path}")
+    return norm
 
 
 def contained_destination(root: str | Path, rel: str | Path) -> Path:

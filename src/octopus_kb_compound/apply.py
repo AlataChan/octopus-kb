@@ -39,6 +39,7 @@ from octopus_kb_compound.resolver import (
     contained_destination,
     contained_leaf,
     fsync_dir,
+    is_canonical_rel_path,
     require_control_dir,
     require_inside,
     resolve_vault,
@@ -506,6 +507,8 @@ def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
         err = _path_write_boundary_error(vault, target)
         if err is not None:
             return err
+        if not is_canonical_rel_path(target):
+            return f"noncanonical_path:{target}"
     return None
 
 
