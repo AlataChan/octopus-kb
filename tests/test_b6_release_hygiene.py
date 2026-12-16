@@ -127,3 +127,27 @@ def test_readme_version_pptx_note_gov_auth_and_chinese_lines_intact():
     assert "PPTX" in ingest_section or ".pptx" in ingest_section
 
     assert "Gov-auth" in readme or ("publish" in readme and "issued_at" in readme)
+    assert "docs/recovery.md" in readme
+
+
+def test_recovery_guide_exists_and_is_linked_from_readme_and_changelog():
+    guide = (REPO_ROOT / "docs" / "recovery.md").read_text(encoding="utf-8")
+    for needle in (
+        "octopus-kb recover --vault <vault> -- <id>",
+        "legacy-quarantine",
+        "orphan_transaction",
+        "legacy_txn_ownership_unproven",
+        "legacy_txn_evidence_missing",
+        "rolled_back_with_conflicts",
+    ):
+        assert needle in guide, f"docs/recovery.md missing {needle!r}"
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    sec_062 = changelog.split("## [0.6.2] - Unreleased", 1)[1].split("## [0.6.1]", 1)[0]
+    assert "docs/recovery.md" in readme
+    assert "docs/recovery.md" in sec_062
+    assert "legacy-quarantine" in sec_062
+    assert "legacy_txn_evidence_missing:<id>" in sec_062
+    assert "ingest_vault_required" in sec_062
+    assert "rolled_back_with_conflicts" in sec_062 and "conflicting paths' backups" in sec_062
