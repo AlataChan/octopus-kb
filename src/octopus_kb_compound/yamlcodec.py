@@ -23,7 +23,31 @@ class FrontmatterLoader(yaml.SafeLoader):
     - Restricts implicit booleans to true/false (any case) so YAML-1.1
       yes/no/on/off/y/n stay strings.
     - Rejects duplicate and unhashable mapping keys.
+    - Drops one trailing newline from clip-chomped block scalars (``|`` / ``>``)
+      to preserve v0.6 reading semantics while leaving keep (``|+``/``>+``),
+      strip (``|-``/``>-``), plain, and quoted scalars untouched.
     """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._last_block_chomping: bool | None = None
+        self._block_chomping: dict[int, bool | None] = {}
+        self._dropped_clip_ends: set[int] = set()
+        self._root_mapping: yaml.MappingNode | None = None
+        self._top_level_clip_keys: set[str] = set()
+
+    def scan_block_scalar_indicators(
+        self, start_mark: yaml.Mark
+    ) -> tuple[bool | None, int | None]:
+        chomping, increment = super().scan_block_scalar_indicators(start_mark)
+        self._last_block_chomping = chomping
+        return chomping, increment
+
+    def scan_block_scalar(self, style: str) -> yaml.ScalarToken:
+        self._last_block_chomping = None
+        token = super().scan_block_scalar(style)
+        self._block_chomping[token.end_mark.index] = self._last_block_chomping
+        return token
 
 
 # Deep-copy implicit resolvers so yaml.SafeLoader is never mutated globally.
@@ -41,6 +65,16 @@ for _ch in ("t", "T", "f", "F"):
         _BOOL_TRUE_FALSE_RE,
         [_ch],
     )
+
+
+def _construct_frontmatter_str(loader: FrontmatterLoader, node: yaml.ScalarNode) -> str:
+    value = loader.construct_scalar(node)
+    if node.style in ("|", ">"):
+        end_idx = node.end_mark.index
+        if end_idx in loader._block_chomping and loader._block_chomping[end_idx] is None and value.endswith("\n"):
+            loader._dropped_clip_ends.add(end_idx)
+            return value[:-1]
+    return value
 
 
 def _construct_unique_mapping(
@@ -76,33 +110,86 @@ def _construct_unique_mapping(
                 key_node.start_mark,
             )
         mapping[key] = loader.construct_object(value_node, deep=deep)
+        if (
+            node is loader._root_mapping
+            and isinstance(key, str)
+            and isinstance(value_node, yaml.ScalarNode)
+            and value_node.end_mark.index in loader._dropped_clip_ends
+        ):
+            loader._top_level_clip_keys.add(key)
     return mapping
 
 
+FrontmatterLoader.add_constructor("tag:yaml.org,2002:str", _construct_frontmatter_str)
 FrontmatterLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
 
 
-def load_frontmatter(text: str) -> dict[str, Any]:
-    """Parse YAML frontmatter text into a dict using FrontmatterLoader."""
+def load_frontmatter_with_clip_keys(text: str) -> tuple[dict[str, Any], frozenset[str]]:
+    """Parse YAML frontmatter and return top-level keys loaded from clip block scalars."""
     if text.startswith("\ufeff"):
         text = text[1:]
-    data = yaml.load(text, Loader=FrontmatterLoader)
+    loader = FrontmatterLoader(text)
+    try:
+        root = loader.get_single_node()
+        if root is None:
+            return {}, frozenset()
+        if isinstance(root, yaml.MappingNode):
+            loader._root_mapping = root
+        data = loader.construct_document(root)
+    finally:
+        loader.dispose()
     if data is None:
-        return {}
+        return {}, frozenset()
     if not isinstance(data, dict):
         raise ValueError("frontmatter must be a YAML mapping")
+    return data, frozenset(loader._top_level_clip_keys)
+
+
+def load_frontmatter(text: str) -> dict[str, Any]:
+    """Parse YAML frontmatter text into a dict using FrontmatterLoader."""
+    data, _ = load_frontmatter_with_clip_keys(text)
     return data
 
 
-def dump_frontmatter(mapping: Mapping[str, Any]) -> str:
+def _can_emit_clip_literal(value: str) -> bool:
+    if not value or value.endswith("\n") or "\r" in value:
+        return False
+    emitter = yaml.emitter.Emitter(None, allow_unicode=True)
+    return bool(emitter.analyze_scalar(value + "\n").allow_block)
+
+
+def dump_frontmatter(
+    mapping: Mapping[str, Any],
+    *,
+    clip_literal_keys: frozenset[str] = frozenset(),
+) -> str:
     """Serialize a mapping to YAML frontmatter via yaml.safe_dump."""
     if not mapping:
         return ""
-    return yaml.safe_dump(
-        dict(mapping),
+    if not clip_literal_keys:
+        return yaml.safe_dump(
+            dict(mapping),
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+            width=float("inf"),
+        )
+    prepared: dict[Any, Any] = {}
+    for key, value in mapping.items():
+        if (
+            key in clip_literal_keys
+            and isinstance(value, str)
+            and _can_emit_clip_literal(value)
+        ):
+            prepared[key] = _LiteralBlockStr(value + "\n")
+        else:
+            prepared[key] = value
+    return yaml.dump(
+        prepared,
+        Dumper=_ClipBlockSafeDumper,
         allow_unicode=True,
         sort_keys=False,
         default_flow_style=False,
@@ -116,6 +203,10 @@ class _QuotedStr(str):
 
 class _LiteralBlockStr(str):
     """Marker subclass instructing _StyledSafeDumper to emit a literal block scalar."""
+
+
+class _ClipBlockSafeDumper(yaml.SafeDumper):
+    """SafeDumper subclass that only overrides explicit _LiteralBlockStr markers."""
 
 
 class _StyledSafeDumper(yaml.SafeDumper):
@@ -143,6 +234,7 @@ def _represent_list_empty_flow(dumper: yaml.SafeDumper, data: list[Any]) -> yaml
     )
 
 
+_ClipBlockSafeDumper.add_representer(_LiteralBlockStr, _represent_literal_block_str)
 _StyledSafeDumper.add_representer(_QuotedStr, _represent_quoted_str)
 _StyledSafeDumper.add_representer(_LiteralBlockStr, _represent_literal_block_str)
 _StyledSafeDumper.add_representer(list, _represent_list_empty_flow)
@@ -152,7 +244,7 @@ def _style_value(value: Any, *, quote_strings: bool, force_literal: bool = False
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
-        if force_literal or ("\n" in value and "\r" not in value):
+        if force_literal or ("\n" in value and "\r" not in value and not value.endswith("\n")):
             if "\r" not in value:
                 return _LiteralBlockStr(value)
             return _QuotedStr(value)

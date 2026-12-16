@@ -36,7 +36,12 @@ from octopus_kb_compound.resolver import (
     stat_stamp,
     vault_relative,
 )
-from octopus_kb_compound.yamlcodec import dump_frontmatter, has_yaml_comments, load_frontmatter
+from octopus_kb_compound.yamlcodec import (
+    dump_frontmatter,
+    has_yaml_comments,
+    load_frontmatter,
+    load_frontmatter_with_clip_keys,
+)
 
 
 class FrontmatterNotRoundTrippableError(ValueError):
@@ -297,7 +302,7 @@ def safe_add_alias_render(original: str, alias: str) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     try:
-        orig_fm = load_frontmatter(orig_fm_text)
+        orig_fm, clip_keys = load_frontmatter_with_clip_keys(orig_fm_text)
     except (yaml.YAMLError, ValueError) as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
 
@@ -314,7 +319,8 @@ def safe_add_alias_render(original: str, alias: str) -> str:
     updated_fm["aliases"] = list(expected_aliases)
 
     prefix = "\ufeff" if has_bom else ""
-    candidate = f"{prefix}---\n{dump_frontmatter(updated_fm)}---\n{orig_body}"
+    dumped_fm = dump_frontmatter(updated_fm, clip_literal_keys=clip_keys - {"aliases"})
+    candidate = f"{prefix}---\n{dumped_fm}---\n{orig_body}"
 
     cand_raw = candidate[1:] if has_bom else candidate
     cand_fm_text, cand_body = _split_frontmatter_raw(cand_raw)

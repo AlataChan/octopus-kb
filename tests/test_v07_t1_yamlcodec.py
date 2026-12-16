@@ -203,8 +203,8 @@ def test_yamlcodec_round_trip_all_required_shapes():
     ]
     assert reloaded["unindented"] == ["First", "Second"]
     assert reloaded["four_space"] == ["alpha", "beta"]
-    assert reloaded["folded"] == "Folded line one folded line two\n"
-    assert reloaded["literal"] == "Literal para one.\n\nLiteral para two.\n"
+    assert reloaded["folded"] == "Folded line one folded line two"
+    assert reloaded["literal"] == "Literal para one.\n\nLiteral para two."
     assert reloaded["literal_strip"] == "No trailing newline"
     assert reloaded["long_summary"] == long_summary
     assert reloaded["custom_unknown"] == {"nested_key": "值: 1", "items": [1, True, "no"]}
@@ -232,7 +232,7 @@ def test_parse_document_handles_bom_and_full_yaml_constructs():
     assert fm["published"] == "2026-04-18" and type(fm["published"]) is str
     assert fm["aliases"] == ["KB", "知识库系统"]
     assert fm["tags"] == ["ai", "rag"]
-    assert fm["summary"] == "First line second line\n"
+    assert fm["summary"] == "First line second line"
     assert body == "# Body"
 
     with pytest.raises(FrontmatterError):
@@ -508,3 +508,136 @@ def test_create_page_codec_byte_identical_for_ordinary_frontmatter():
         "# Late Chunking\n"
     )
     assert rendered == expected
+
+
+def test_clip_block_scalar_matches_v06_semantics_and_keep_strip_quoted_untouched(tmp_path: Path):
+    import textwrap
+    from octopus_kb_compound.models import PageMeta
+    from octopus_kb_compound.yamlcodec import load_frontmatter
+
+    # 1. render_frontmatter -> parse_document round-trip for short, 100-char wrapped, and CJK summaries
+    short_summary = "short summary"
+    wrapped_input = " ".join(["word"] * 20) + "."
+    assert len(wrapped_input) == 100
+    wrapped_expected_v06 = "\n".join(textwrap.wrap(wrapped_input, width=72))
+    assert "\n" in wrapped_expected_v06
+    cjk_summary = "这是一个关于知识库架构与文档预处理的中文摘要示例。"
+
+    for original, expected in [
+        (short_summary, short_summary),
+        (wrapped_input, wrapped_expected_v06),
+        (cjk_summary, cjk_summary),
+    ]:
+        meta = PageMeta(
+            title="Test",
+            page_type="concept",
+            lang="zh",
+            role="concept",
+            layer="wiki",
+            summary=original,
+        )
+        rendered = render_frontmatter(meta)
+        parsed, _ = parse_document(rendered + "\n# Body\n")
+        assert parsed["summary"] == expected
+        assert not parsed["summary"].endswith("\n")
+
+    # 2. Multi-line clip literal `|` matches v0.6 ('a\nb', no trailing newline)
+    fm_multi, _ = parse_document("---\ntitle: M\nsummary: |\n  a\n  b\n---\nbody\n")
+    assert fm_multi["summary"] == "a\nb"
+
+    # 3. Keep (`|+`, `>+`), strip (`|-`, `>-`), indent indicators, anchors, and plain/quoted scalars
+    sample = (
+        "clip_lit: |\n  clip line\n"
+        "clip_fold: >\n  fold a\n  fold b\n"
+        "keep_lit: |+\n  keep one\n"
+        "keep_lit_two: |+\n  keep two\n\n"
+        "keep_fold: >+\n  keep fold\n\n"
+        "strip_lit: |-\n  strip line\n"
+        "strip_fold: >-\n  strip a\n  strip b\n"
+        "indent_clip: |2\n  indented\n"
+        "indent_keep: |2+\n  indented keep\n"
+        "anchor_clip: &ac |\n  anchored\n"
+        "anchor_clip_ref: *ac\n"
+        "anchor_keep: &ak |+\n  anchored keep\n"
+        "anchor_keep_ref: *ak\n"
+        'quoted_nl: "quoted\\n"\n'
+        "plain_val: plain value\n"
+    )
+    loaded = load_frontmatter(sample)
+    assert loaded["clip_lit"] == "clip line"
+    assert loaded["clip_fold"] == "fold a fold b"
+    assert loaded["keep_lit"] == "keep one\n"
+    assert loaded["keep_lit_two"] == "keep two\n\n"
+    assert loaded["keep_fold"] == "keep fold\n\n"
+    assert loaded["strip_lit"] == "strip line"
+    assert loaded["strip_fold"] == "strip a strip b"
+    assert loaded["indent_clip"] == "indented"
+    assert loaded["indent_keep"] == "indented keep\n"
+    assert loaded["anchor_clip"] == "anchored"
+    assert loaded["anchor_clip_ref"] == "anchored"
+    assert loaded["anchor_keep"] == "anchored keep\n"
+    assert loaded["anchor_keep_ref"] == "anchored keep\n"
+    assert loaded["quoted_nl"] == "quoted\n"
+    assert loaded["plain_val"] == "plain value"
+
+    # 4. add_alias on a page with `summary: |` leaves parsed summary unchanged (and survives repeated edits)
+    vault = _seed_with_raw(tmp_path, "clip-alias")
+    page = vault / "wiki" / "clip_summary.md"
+    page.write_text(
+        render_frontmatter(make_concept_meta("ClipTest", summary=short_summary)) + "\n# Body\n",
+        encoding="utf-8",
+    )
+    before_fm, _ = parse_document(page.read_text(encoding="utf-8"))
+    assert before_fm["summary"] == short_summary
+
+    res = validate_proposal_file(
+        _alias_prop(vault, "wiki/clip_summary.md", "ClipAlias", "p-clip-alias"),
+        vault,
+        apply=True,
+    )
+    assert res.status == "applied"
+    after_fm, _ = parse_document(page.read_text(encoding="utf-8"))
+    assert after_fm["summary"] == short_summary
+    assert after_fm["aliases"] == ["ClipAlias"]
+
+    # 5. add_alias on a page mixing clip `|` and keep `|+` preserves both semantics
+    mixed = vault / "wiki" / "mixed_chomp.md"
+    mixed.write_text(
+        "---\n"
+        "title: MixedChomp\n"
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        "summary: |\n"
+        "  a\n"
+        "  b\n"
+        "keep_note: |+\n"
+        "  keep newline\n"
+        "---\n"
+        "# Body\n",
+        encoding="utf-8",
+    )
+    res_mixed = validate_proposal_file(
+        _alias_prop(vault, "wiki/mixed_chomp.md", "MixedAlias", "p-mixed-chomp"),
+        vault,
+        apply=True,
+    )
+    assert res_mixed.status == "applied"
+    mixed_fm, _ = parse_document(mixed.read_text(encoding="utf-8"))
+    assert mixed_fm["summary"] == "a\nb"
+    assert mixed_fm["keep_note"] == "keep newline\n"
+    assert mixed_fm["aliases"] == ["MixedAlias"]
+
+    # 6. Profile loader (.octopus-kb.yml) also applies clip chomping v0.6 semantics
+    prof_vault = tmp_path / "profile-clip"
+    prof_vault.mkdir()
+    (prof_vault / ".octopus-kb.yml").write_text(
+        "schema: |\n  wiki/LLM_wiki.md\nindex: >\n  wiki/index.md\n",
+        encoding="utf-8",
+    )
+    prof = load_vault_profile(prof_vault)
+    assert prof.schema == "wiki/LLM_wiki.md"
+    assert prof.index == "wiki/index.md"
+
+

@@ -70,7 +70,7 @@ def test_parse_document_supports_crlf_frontmatter():
     frontmatter, body = parse_document(raw)
 
     assert frontmatter["title"] == "Test"
-    assert frontmatter["summary"] == "Body line\n"
+    assert frontmatter["summary"] == "Body line"
     assert body == "Hello"
 
 

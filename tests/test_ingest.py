@@ -133,7 +133,7 @@ def test_generate_raw_page_writes_parseable_document(tmp_path: Path) -> None:
     assert frontmatter["tags"] == ["rag"]
     assert frontmatter["source_url"] == "https://example.com/articles/rag"
     assert frontmatter["ingest_method"] == "jina-reader"
-    assert frontmatter["summary"] == "This source explains retrieval augmented generation.\n"
+    assert frontmatter["summary"] == "This source explains retrieval augmented generation."
     assert body.startswith("# Example Source")
 
 
@@ -306,5 +306,5 @@ def test_cli_ingest_file_writes_raw_page(tmp_path: Path, monkeypatch: pytest.Mon
     assert frontmatter["source_file"] == "report.pdf"
     assert frontmatter["original_format"] == "pdf"
     assert frontmatter["ingest_method"] == "markitdown"
-    assert frontmatter["summary"] == "Third-quarter architecture review.\n"
+    assert frontmatter["summary"] == "Third-quarter architecture review."
     assert body.startswith("# Q3 Research Report")
