@@ -81,7 +81,6 @@ python -c "import octopus_kb_compound; print(octopus_kb_compound.__file__)"
 - `retrieve-bundle` 若无法写入检索标记，会在标准错误输出中打印
   `warning: could not touch retrieve-bundle marker`；检索成功时标准输出仍是
   正常结果，退出码为 `0`。不要只因标准错误输出非空而重试。
-- `validate` 不加 `--apply`，也可能将拒绝或待复核结果写入
-  `.octopus-kb/rejections/` 或 `.octopus-kb/inbox/`；它不是完全只读的预览。
+- `validate` 不加 `--apply` 时为纯只读预检，运行与 `--apply` 相同的完整预检链路（含 `.octopus-kb/rules.yaml`、目标存在性、源行范围、写边界、lineage 与内存覆盖 lint），不会写入 `.octopus-kb/rejections/`、`.octopus-kb/inbox/` 或审计文件；仅在传入 `--apply` 时记录决策与变更。
 - 应用变更中断且留下 `pending` 审计记录时，先执行 `recover`，再按返回
-  状态安排后续操作；恢复后的原提案会被标记为已回滚，不能直接重复应用。
+  状态安排后续操作；恢复完成后再次执行 `validate --apply` 会以新的尝试编号重试。

@@ -129,7 +129,7 @@ def test_validate_apply_creates_new_concept_page_with_audit(tmp_path):
             "body": "# Late Chunking\n\nIntroduced in recent work.\n",
             "rationale": "New concept from source.",
             "confidence": 0.9,
-            "source_span": {"path": "raw/x.md", "start_line": 1, "end_line": 10},
+            "source_span": {"path": "raw/x.md", "start_line": 1, "end_line": 1},
         }
     ]
     proposal = _write_proposal(vault, good)

@@ -17,7 +17,7 @@ from octopus_kb_compound.apply import (
     ValidateRuntimeError,
     _apply_locked,
     _build_vault_state,
-    _builtins_rules_path,
+    _load_vault_rules,
     _rule_results_to_dicts,
     _vault_apply_lock,
 )
@@ -30,7 +30,7 @@ from octopus_kb_compound.resolver import (
     resolve_vault,
 )
 from octopus_kb_compound.txn import require_no_open_transaction
-from octopus_kb_compound.validators.declarative import evaluate_chain, load_rules
+from octopus_kb_compound.validators.declarative import evaluate_chain
 
 
 _INBOX_ANNOTATION_KEYS = (
@@ -185,7 +185,7 @@ def reject_inbox(vault: Path | str, proposal_id: str, reason: str) -> dict[str, 
 
 
 def _evaluate(root: Path, proposal: dict[str, Any], *, human_override: bool):
-    rules = load_rules(_builtins_rules_path())
+    rules = _load_vault_rules(root)
     return evaluate_chain(
         proposal,
         _build_vault_state(root),

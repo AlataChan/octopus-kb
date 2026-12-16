@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator
 
 from octopus_kb_compound import audit
+from octopus_kb_compound.adapters.base import PreparedWrite
 from octopus_kb_compound.adapters.obsidian.store import (
     FrontmatterNotRoundTrippableError,
     ObsidianStore,
@@ -1004,6 +1005,7 @@ def execute_apply_txn(
     attempt_num: int,
     introduces_severe_lint: Callable[[Path, dict[str, str]], bool],
     write_decision: Callable[..., Path],
+    prepared: PreparedWrite | None = None,
 ) -> ApplyResult:
     """Execute staged prepare, backup, audit-first commit, and cleanup under the vault lock."""
     owned_txn_dir: Path | None = None
@@ -1017,22 +1019,24 @@ def execute_apply_txn(
         if txn_dir.exists():
             raise _orphan_txn_error(root, proposal_id)
 
-        try:
-            prepared = store.prepare_ops(ops)
-        except FrontmatterNotRoundTrippableError:
-            write_decision(
-                root,
-                "inbox",
-                proposal,
-                [],
-                status="deferred",
-                reason="frontmatter_not_round_trippable",
-            )
-            return ApplyResult(
-                status="deferred",
-                verdict="defer",
-                message="frontmatter_not_round_trippable",
-            )
+        preflight_prepared = prepared is not None
+        if prepared is None:
+            try:
+                prepared = store.prepare_ops(ops)
+            except FrontmatterNotRoundTrippableError:
+                write_decision(
+                    root,
+                    "inbox",
+                    proposal,
+                    [],
+                    status="deferred",
+                    reason="frontmatter_not_round_trippable",
+                )
+                return ApplyResult(
+                    status="deferred",
+                    verdict="defer",
+                    message="frontmatter_not_round_trippable",
+                )
         created = [ref.locator for ref in prepared.created]
         modified = [ref.locator for ref in prepared.modified]
         for rel_path in prepared.content_by_path:
@@ -1042,7 +1046,7 @@ def execute_apply_txn(
         if dir_conflict is not None:
             raise ValidateInputError(f"inconsistent_dir_case:{dir_conflict[0]}|{dir_conflict[1]}")
 
-        if introduces_severe_lint(root, prepared.content_by_path):
+        if not preflight_prepared and introduces_severe_lint(root, prepared.content_by_path):
             write_decision(
                 root,
                 "rejections",

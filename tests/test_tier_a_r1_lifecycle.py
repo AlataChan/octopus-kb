@@ -78,7 +78,7 @@ def test_wiki_swap(tmp_path):
 def test_pending_create_inbox(tmp_path):
     v, k, p = _start(tmp_path)
     p["operations"] = [_create_op("wiki/Fresh.md", confidence=0.5)]
-    assert a.validate_proposal_file(_write_proposal(v, p), v).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v, p), v, apply=True).status == "deferred"
 
     with patch.object(audit, "mark_applied", side_effect=OSError("injected")), pytest.raises(
         a.ValidateRuntimeError
@@ -104,7 +104,7 @@ def test_pending_create_inbox(tmp_path):
 def test_hard_reject_after_success(tmp_path):
     v, k, p = _start(tmp_path)
     p["operations"] = [_create_op("wiki/Fresh.md", confidence=0.5)]
-    assert a.validate_proposal_file(_write_proposal(v, p), v).status == "deferred"
+    assert a.validate_proposal_file(_write_proposal(v, p), v, apply=True).status == "deferred"
     inbox_path = k / "inbox" / "p1.json"
     saved_inbox = inbox_path.read_bytes()
 

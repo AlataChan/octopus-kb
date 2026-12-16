@@ -57,7 +57,7 @@ def _prop_for(vault: Path, proposal_id: str, confidence: float = 1.0) -> dict:
 def test_v_probe_m1_inbox_retry_after_interrupted_write_preserves_backup_and_restores_bytes(tmp_path):
     vault = _seed_with_raw(tmp_path, "m1")
     p_path = _write_prop(vault, _prop_for(vault, "p-m1", confidence=0.5))
-    assert validate_proposal_file(p_path, vault).status == "deferred"
+    assert validate_proposal_file(p_path, vault, apply=True).status == "deferred"
 
     log = vault / "wiki" / "LOG.md"
     original_bytes = log.read_bytes()
@@ -156,7 +156,7 @@ def test_f2_nested_public_entries_do_not_deadlock_and_hold_real_flock(tmp_path):
     vault = _seed_with_raw(tmp_path, "f2_lock")
     p1 = _write_prop(vault, _prop_for(vault, "p-val"))
     p2 = _write_prop(vault, _prop_for(vault, "p-inb", confidence=0.5))
-    assert validate_proposal_file(p2, vault).status == "deferred"
+    assert validate_proposal_file(p2, vault, apply=True).status == "deferred"
 
     lock_checked = {"blocked": False}
     real_apply_ops = ObsidianStore.apply_ops
@@ -306,7 +306,7 @@ def test_f3_inbox_retains_on_non_terminal_failure_and_second_retry_succeeds(tmp_
     proposal = json.loads((vault / proposed.path).read_text(encoding="utf-8"))
     proposal["operations"][0]["confidence"] = 0.5
     p_path = _write_prop(vault, proposal)
-    assert validate_proposal_file(p_path, vault).status == "deferred"
+    assert validate_proposal_file(p_path, vault, apply=True).status == "deferred"
 
     inbox_path = vault / ".octopus-kb" / "inbox" / f"{proposal['id']}.json"
     assert inbox_path.is_file()
@@ -353,7 +353,7 @@ def test_f3_inbox_retains_on_non_terminal_failure_and_second_retry_succeeds(tmp_
         }
     ]
     p_lint = _write_prop(vault, bad_lint)
-    assert validate_proposal_file(p_lint, vault).status == "deferred"
+    assert validate_proposal_file(p_lint, vault, apply=True).status == "deferred"
     lint_inbox = vault / ".octopus-kb" / "inbox" / "p-postlint.json"
     res_lint = accept_inbox(vault, "p-postlint")
     assert res_lint.status == "rejected_post_lint"

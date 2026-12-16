@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
+import stat
+import unicodedata
+from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.resources import files
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from octopus_kb_compound import audit
+from octopus_kb_compound.adapters.base import PreparedWrite
 from octopus_kb_compound.adapters.obsidian.store import (
     FrontmatterNotRoundTrippableError,
     ObsidianStore,
@@ -17,7 +23,7 @@ from octopus_kb_compound.adapters.obsidian.store import (
     safe_add_alias_render,
 )
 from octopus_kb_compound.canonical import _canonical_pages_by_key
-from octopus_kb_compound.ckr.operations import operations_from_proposal
+from octopus_kb_compound.ckr.operations import CanonicalOp, operations_from_proposal
 from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lineage import (
     assess_lineage,
@@ -36,6 +42,7 @@ from octopus_kb_compound.resolver import (
     VaultRootError,
     atomic_write_bytes,
     check_casefold_dir_collision,
+    check_control_tree,
     contained_destination,
     contained_leaf,
     find_inconsistent_dir_case,
@@ -56,6 +63,8 @@ from octopus_kb_compound.txn import (
     require_no_open_transaction,
 )
 from octopus_kb_compound.validators.declarative import (
+    Rule,
+    RuleSchemaError,
     VaultState,
     Verdict,
     evaluate_chain,
@@ -65,11 +74,13 @@ from octopus_kb_compound.validators.declarative import (
 
 __all__ = [
     "ApplyResult",
+    "PreflightResult",
     "SEVERE_LINT_CODES",
     "ValidateInputError",
     "ValidateRuntimeError",
     "apply_proposal",
     "fsync_dir",
+    "preflight",
     "recover_proposal",
     "validate_proposal_file",
 ]
@@ -133,6 +144,382 @@ def _require_proposal_id_or_reject(
         raise
 
 
+@dataclass
+class PreflightResult:
+    """Outcome of the shared, read-only preflight used by both dry validate and apply."""
+
+    ok: bool
+    proposal: dict[str, Any]
+    result: ApplyResult
+    verdict: Verdict | None = None
+    rule_results: list[dict[str, str]] = field(default_factory=list)
+    effective_override: dict[str, list[str]] | None = None
+    authority: dict[str, Any] = field(default_factory=lambda: {"kind": "unledgered"})
+    store: ObsidianStore | None = None
+    ops: list[CanonicalOp] = field(default_factory=list)
+    prepared: PreparedWrite | None = None
+    # Side-effect descriptors consumed only by mutating apply (preflight writes nothing):
+    is_hard_reject: bool = False
+    decision_dir: str | None = None
+    decision_status: str | None = None
+    decision_reason: str | None = None
+    decision_rule_results: list[dict[str, str]] = field(default_factory=list)
+    decision_authority: dict[str, Any] | None = None
+    decision_outcome: str | None = None
+    record_apply_outcome: str | None = None
+
+
+def preflight(
+    proposal: dict[str, Any],
+    vault: Path | str,
+    *,
+    verdict: Verdict | None = None,
+    override: dict[str, list[str]] | None = None,
+    approval: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    human_override: bool = False,
+    open_transaction: dict[str, Any] | None = None,
+) -> PreflightResult:
+    """Pure, read-only preflight shared by dry ``validate`` and ``apply``.
+
+    Checks, in order:
+    1. Declarative rule chain (builtins + optional ``.octopus-kb/rules.yaml``),
+       reusing Tier A's canonical-path, dir-case, create-exists, and boundary rules.
+    2. Write boundary containment.
+    3. Target existence for ``add_alias`` and ``append_log`` (unless created earlier
+       in the same proposal) and ``add_alias`` frontmatter round-trippability.
+    4. Lineage and approval assessment.
+    5. Primary unledgered source existence and SHA-256 integrity.
+    6. Operation ``source_span`` bounds/source existence and CKR operation construction.
+    7. In-memory ``prepare_ops`` and severe overlay lint check.
+
+    Performs zero filesystem writes.
+    """
+    root = resolve_vault(vault)
+    proposal_id = safe_proposal_id(proposal.get("id"))
+    working = copy.deepcopy(proposal)
+
+    allow_override = human_override
+    allowed_override_ids: set[str] | None = None
+    if (
+        not allow_override
+        and verdict is not None
+        and isinstance(override, dict)
+        and isinstance(override.get("overridden_rules"), list)
+        and override["overridden_rules"]
+        and verdict.overridden_rules
+    ):
+        requested = {r for r in override["overridden_rules"] if isinstance(r, str)}
+        if requested and requested.issubset(set(verdict.overridden_rules)):
+            allow_override = True
+            allowed_override_ids = requested
+
+    rules = _load_vault_rules(root)
+    evaluated = evaluate_chain(
+        working,
+        _build_vault_state(root),
+        rules,
+        human_override=allow_override,
+        allowed_override_ids=allowed_override_ids,
+    )
+    rule_results = _rule_results_to_dicts(evaluated)
+    if evaluated.final == "reject":
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            is_hard_reject=True,
+            result=ApplyResult(
+                status="rejected",
+                verdict=evaluated.final,
+                rule_results=rule_results,
+                open_transaction=open_transaction,
+            ),
+        )
+    if evaluated.final == "defer":
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            decision_dir="inbox",
+            decision_status="deferred",
+            decision_rule_results=rule_results,
+            result=ApplyResult(
+                status="deferred",
+                verdict=evaluated.final,
+                rule_results=rule_results,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    effective_override = (
+        {"overridden_rules": evaluated.overridden_rules}
+        if allow_override
+        else None
+    )
+
+    boundary_error = _write_boundary_error(root, working)
+    if boundary_error is not None:
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            decision_dir="rejections",
+            decision_status="rejected_write_boundary",
+            decision_reason=boundary_error,
+            result=ApplyResult(
+                status="rejected_write_boundary",
+                verdict=evaluated.final,
+                message=boundary_error,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    missing_target = _target_existence_error(root, working)
+    if missing_target is not None:
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            decision_dir="rejections",
+            decision_status="rejected",
+            decision_reason=missing_target,
+            result=ApplyResult(
+                status="rejected",
+                verdict=evaluated.final,
+                message=missing_target,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    if not _add_alias_ops_round_trippable(root, working):
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            decision_dir="inbox",
+            decision_status="deferred",
+            decision_reason="frontmatter_not_round_trippable",
+            result=ApplyResult(
+                status="deferred",
+                verdict="defer",
+                message="frontmatter_not_round_trippable",
+                open_transaction=open_transaction,
+            ),
+        )
+
+    lineage_dir = require_control_dir(root, "lineage", create=False)
+    check_casefold_dir_collision(lineage_dir, proposal_id, suffix=".json")
+    canonicalize_sources(root, working)
+    decision = assess_lineage(root, working, approval=approval, now=now)
+    if not decision.allowed:
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected",
+            decision_reason=decision.reason,
+            decision_authority=decision.authority,
+            decision_outcome=decision.reason,
+            record_apply_outcome=decision.reason,
+            result=ApplyResult(
+                status="rejected",
+                message=decision.reason,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    primary_source = working.get("source")
+    primary_path = primary_source.get("path") if isinstance(primary_source, dict) else None
+    primary_is_managed = (
+        isinstance(primary_path, str)
+        and bool(primary_path)
+        and is_parser_managed(root, primary_path)
+    )
+    if not primary_is_managed:
+        source_error = _unledgered_source_error(root, working)
+        if source_error is not None:
+            return PreflightResult(
+                ok=False,
+                proposal=working,
+                verdict=evaluated,
+                rule_results=rule_results,
+                authority=decision.authority,
+                decision_dir="rejections",
+                decision_status="rejected",
+                decision_reason=source_error,
+                decision_authority=decision.authority,
+                decision_outcome=source_error,
+                record_apply_outcome=source_error,
+                result=ApplyResult(
+                    status="rejected",
+                    verdict=evaluated.final,
+                    message=source_error,
+                    open_transaction=open_transaction,
+                ),
+            )
+
+    span_error = _source_span_error(root, working)
+    if span_error is not None:
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected",
+            decision_reason=span_error,
+            result=ApplyResult(
+                status="rejected",
+                verdict=evaluated.final,
+                message=span_error,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    try:
+        ops = operations_from_proposal(working)
+    except ValueError as exc:
+        reason = f"invalid_operation:{exc}"
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected",
+            decision_reason=reason,
+            result=ApplyResult(
+                status="rejected",
+                verdict=evaluated.final,
+                message=reason,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    store = ObsidianStore(root)
+    try:
+        prepared = store.prepare_ops(ops)
+    except FrontmatterNotRoundTrippableError:
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="inbox",
+            decision_status="deferred",
+            decision_reason="frontmatter_not_round_trippable",
+            result=ApplyResult(
+                status="deferred",
+                verdict="defer",
+                message="frontmatter_not_round_trippable",
+                open_transaction=open_transaction,
+            ),
+        )
+    except FileNotFoundError as exc:
+        reason = f"target_missing:{exc}"
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected",
+            decision_reason=reason,
+            result=ApplyResult(
+                status="rejected",
+                verdict=evaluated.final,
+                message=reason,
+                open_transaction=open_transaction,
+            ),
+        )
+    except FileExistsError as exc:
+        reason = f"target_exists:{exc}"
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected",
+            decision_reason=reason,
+            result=ApplyResult(
+                status="rejected",
+                verdict=evaluated.final,
+                message=reason,
+                open_transaction=open_transaction,
+            ),
+        )
+    except VaultRootError as exc:
+        reason = str(exc)
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected_write_boundary",
+            decision_reason=reason,
+            result=ApplyResult(
+                status="rejected_write_boundary",
+                verdict=evaluated.final,
+                message=reason,
+                open_transaction=open_transaction,
+            ),
+        )
+    except RuntimeError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+
+    if _introduces_severe_lint(root, prepared.content_by_path):
+        return PreflightResult(
+            ok=False,
+            proposal=working,
+            verdict=evaluated,
+            rule_results=rule_results,
+            authority=decision.authority,
+            decision_dir="rejections",
+            decision_status="rejected_post_lint",
+            decision_reason="post-apply lint failed",
+            result=ApplyResult(
+                status="rejected_post_lint",
+                verdict=evaluated.final,
+                open_transaction=open_transaction,
+            ),
+        )
+
+    return PreflightResult(
+        ok=True,
+        proposal=working,
+        verdict=evaluated,
+        rule_results=rule_results,
+        effective_override=effective_override,
+        authority=decision.authority,
+        store=store,
+        ops=ops,
+        prepared=prepared,
+        result=ApplyResult(
+            status=evaluated.final,
+            verdict=evaluated.final,
+            rule_results=rule_results,
+            open_transaction=open_transaction,
+        ),
+    )
+
+
 def validate_proposal_file(
     proposal_path: Path | str,
     vault: Path | str,
@@ -162,7 +549,11 @@ def validate_proposal_file(
                 root, proposal, override=override, approval=approval, now=now, from_validate=True
             )
 
-    proposal, proposal_id = _require_proposal_id_or_reject(root, raw_proposal, raw_bytes, locked=False)
+    # D7: dry validate is strictly read-only (no inbox/, rejections/, audit/, or lock writes).
+    check_control_tree(root)
+    if not isinstance(raw_proposal, dict):
+        raise ValidateInputError("invalid_proposal_id")
+    proposal_id = safe_proposal_id(raw_proposal.get("id"))
     try:
         open_txn = audit.find_open_transaction(root)
         existing_audit = audit.find_entry(root, proposal_id)
@@ -175,32 +566,14 @@ def validate_proposal_file(
         if entry.get("status") != "rolled_back" or entry.get("cleanup_pending"):
             return audit_status_result(root, existing_audit, entry, open_transaction=open_txn)
 
-    rules = load_rules(_builtins_rules_path())
-    verdict = evaluate_chain(proposal, _build_vault_state(root), rules)
-    rule_results = _rule_results_to_dicts(verdict)
-    if verdict.final in ("reject", "defer"):
-        status = "rejected" if verdict.final == "reject" else "deferred"
-        directory = "rejections" if verdict.final == "reject" else "inbox"
-        if open_txn is None:
-            _write_decision_if_closed(
-                root, directory, proposal, rule_results, locked=False, status=status
-            )
-        return ApplyResult(
-            status=status, verdict=verdict.final, rule_results=rule_results, open_transaction=open_txn
-        )
-    if not _add_alias_ops_round_trippable(root, proposal):
-        if open_txn is None:
-            _write_decision_if_closed(
-                root, "inbox", proposal, [],
-                locked=False, status="deferred", reason="frontmatter_not_round_trippable",
-            )
-        return ApplyResult(
-            status="deferred", verdict="defer",
-            message="frontmatter_not_round_trippable", open_transaction=open_txn,
-        )
-    return ApplyResult(
-        status=verdict.final, verdict=verdict.final, rule_results=rule_results, open_transaction=open_txn
-    )
+    return preflight(
+        raw_proposal,
+        root,
+        override=override,
+        approval=approval,
+        now=now,
+        open_transaction=open_txn,
+    ).result
 
 
 def apply_proposal(
@@ -257,136 +630,54 @@ def _apply_locked(
         else:
             return audit_status_result(root, existing_audit, entry)
 
-    allow_override = human_override
-    allowed_override_ids: set[str] | None = None
-    if (
-        not allow_override
-        and verdict is not None
-        and isinstance(override, dict)
-        and isinstance(override.get("overridden_rules"), list)
-        and override["overridden_rules"]
-        and verdict.overridden_rules
-    ):
-        requested = {r for r in override["overridden_rules"] if isinstance(r, str)}
-        if requested and requested.issubset(set(verdict.overridden_rules)):
-            allow_override = True
-            allowed_override_ids = requested
-
-    rules = load_rules(_builtins_rules_path())
-    evaluated = evaluate_chain(
+    pf = preflight(
         proposal,
-        _build_vault_state(root),
-        rules,
-        human_override=allow_override,
-        allowed_override_ids=allowed_override_ids,
+        root,
+        verdict=verdict,
+        override=override,
+        approval=approval,
+        now=now,
+        human_override=human_override,
     )
-    rule_results = _rule_results_to_dicts(evaluated)
-    if evaluated.final == "reject":
-        return _handle_hard_reject(
-            root,
-            proposal,
-            evaluated,
-            rule_results,
-            from_validate=from_validate,
-            from_inbox=from_inbox,
-        )
-    if evaluated.final == "defer":
-        _write_decision(root, "inbox", proposal, rule_results, status="deferred")
-        return ApplyResult(status="deferred", verdict=evaluated.final, rule_results=rule_results)
-    if not _add_alias_ops_round_trippable(root, proposal):
-        _write_decision(
-            root,
-            "inbox",
-            proposal,
-            [],
-            status="deferred",
-            reason="frontmatter_not_round_trippable",
-        )
-        return ApplyResult(
-            status="deferred",
-            verdict="defer",
-            message="frontmatter_not_round_trippable",
-        )
-    verdict = evaluated
-    effective_override = (
-        {"overridden_rules": evaluated.overridden_rules}
-        if allow_override
-        else None
-    )
-
-    lineage_dir = require_control_dir(root, "lineage", create=False)
-    check_casefold_dir_collision(lineage_dir, proposal_id, suffix=".json")
-    canonicalize_sources(root, proposal)
-    decision = assess_lineage(root, proposal, approval=approval, now=now)
-    if not decision.allowed:
-        record_apply(root, proposal_id, decision.authority, decision.reason, attempt=attempt_num)
-        _write_decision(
-            root,
-            "rejections",
-            proposal,
-            [],
-            status="rejected",
-            reason=decision.reason,
-            authority=decision.authority,
-            outcome=decision.reason,
-        )
-        return ApplyResult(status="rejected", message=decision.reason)
-    primary_source = proposal.get("source")
-    primary_path = primary_source.get("path") if isinstance(primary_source, dict) else None
-    primary_is_managed = (
-        isinstance(primary_path, str)
-        and bool(primary_path)
-        and is_parser_managed(root, primary_path)
-    )
-    if not primary_is_managed:
-        source_error = _unledgered_source_error(root, proposal)
-        if source_error is not None:
-            record_apply(root, proposal_id, decision.authority, source_error, attempt=attempt_num)
+    if not pf.ok:
+        if pf.is_hard_reject and pf.verdict is not None:
+            return _handle_hard_reject(
+                root,
+                pf.proposal,
+                pf.verdict,
+                pf.rule_results,
+                from_validate=from_validate,
+                from_inbox=from_inbox,
+            )
+        if pf.record_apply_outcome is not None:
+            record_apply(root, proposal_id, pf.authority, pf.record_apply_outcome, attempt=attempt_num)
+        if pf.decision_dir is not None and pf.decision_status is not None:
             _write_decision(
                 root,
-                "rejections",
-                proposal,
-                [],
-                status="rejected",
-                reason=source_error,
-                authority=decision.authority,
-                outcome=source_error,
+                pf.decision_dir,
+                pf.proposal,
+                pf.decision_rule_results,
+                status=pf.decision_status,
+                reason=pf.decision_reason,
+                authority=pf.decision_authority,
+                outcome=pf.decision_outcome,
             )
-            return ApplyResult(
-                status="rejected",
-                verdict=verdict.final if verdict else None,
-                message=source_error,
-            )
-    boundary_error = _write_boundary_error(root, proposal)
-    if boundary_error is not None:
-        _write_decision(
-            root,
-            "rejections",
-            proposal,
-            [],
-            status="rejected_write_boundary",
-            reason=boundary_error,
-        )
-        return ApplyResult(
-            status="rejected_write_boundary",
-            verdict=verdict.final if verdict else None,
-            message=boundary_error,
-        )
+        return pf.result
 
-    store = ObsidianStore(root)
-    ops = operations_from_proposal(proposal)
+    store = pf.store or ObsidianStore(root)
     return execute_apply_txn(
         root,
-        proposal,
+        pf.proposal,
         proposal_id,
         store,
-        ops,
-        verdict_final=verdict.final if verdict else None,
-        effective_override=effective_override,
-        authority=decision.authority,
+        pf.ops,
+        verdict_final=pf.verdict.final if pf.verdict else None,
+        effective_override=pf.effective_override,
+        authority=pf.authority,
         attempt_num=attempt_num,
         introduces_severe_lint=_introduces_severe_lint,
         write_decision=_write_decision,
+        prepared=pf.prepared,
     )
 
 
@@ -624,6 +915,99 @@ def _rule_results_to_dicts(verdict: Verdict) -> list[dict[str, str]]:
         {"rule_id": result.rule_id, "verdict": result.verdict, "reason": result.reason}
         for result in verdict.rule_results
     ]
+
+
+def _target_existence_error(root: Path, proposal: dict[str, Any]) -> str | None:
+    created_keys: set[str] = set()
+    for op in proposal.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        kind = op.get("op")
+        if kind == "create_page":
+            path = op.get("path")
+            if isinstance(path, str) and path:
+                created_keys.add(_normalize_target_key(path))
+            continue
+        if kind in ("add_alias", "append_log"):
+            target = _op_target(op)
+            if not target:
+                continue
+            if _normalize_target_key(target) in created_keys:
+                continue
+            try:
+                dest = contained_destination(root, target)
+            except VaultRootError:
+                return f"target_missing:{target}"
+            if not dest.is_file():
+                return f"target_missing:{target}"
+    return None
+
+
+def _source_span_error(root: Path, proposal: dict[str, Any]) -> str | None:
+    for op in proposal.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        span = op.get("source_span")
+        if span is None:
+            continue
+        if not isinstance(span, dict):
+            return "invalid_source_span"
+        span_path = span.get("path")
+        start_line = span.get("start_line")
+        end_line = span.get("end_line")
+        if (
+            not isinstance(span_path, str)
+            or not span_path
+            or isinstance(start_line, bool)
+            or isinstance(end_line, bool)
+            or not isinstance(start_line, int)
+            or not isinstance(end_line, int)
+            or start_line < 1
+            or end_line < start_line
+        ):
+            return f"invalid_source_span:{span_path}:{start_line}-{end_line}"
+        try:
+            candidate = require_inside(root, span_path)
+            real_target = contained_leaf(root, candidate)
+        except VaultRootError:
+            return f"span_source_missing:{span_path}"
+        if not real_target.is_file():
+            return f"span_source_missing:{span_path}"
+        try:
+            text = real_target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return f"span_source_missing:{span_path}"
+        line_count = len(text.splitlines())
+        if end_line > line_count:
+            return f"span_out_of_bounds:{span_path}:{start_line}-{end_line}/{line_count}"
+    return None
+
+
+def _normalize_target_key(path: str) -> str:
+    return unicodedata.normalize("NFC", PurePosixPath(path).as_posix()).casefold()
+
+
+def _load_vault_rules(root: Path) -> list[Rule]:
+    meta_dir = require_control_dir(root, create=False)
+    user_rules: Path | None = None
+    candidate = meta_dir / "rules.yaml"
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidateInputError(
+                "control_tree_unsafe:.octopus-kb/rules.yaml "
+                "(control_dir_symlink:.octopus-kb/rules.yaml)"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise ValidateInputError("control_tree_unsafe:.octopus-kb/rules.yaml")
+        user_rules = candidate
+    try:
+        return load_rules(_builtins_rules_path(), user_rules)
+    except RuleSchemaError as exc:
+        raise ValidateInputError(str(exc)) from exc
 
 
 def _builtins_rules_path():

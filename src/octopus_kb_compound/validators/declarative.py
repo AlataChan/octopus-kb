@@ -325,7 +325,7 @@ def _load_rule_file(path: Any) -> list[Rule]:
     try:
         text = path.read_text(encoding="utf-8") if hasattr(path, "read_text") else Path(path).read_text(encoding="utf-8")
         data = yaml.safe_load(text)
-    except OSError as exc:
+    except (OSError, yaml.YAMLError) as exc:
         raise RuleSchemaError(f"cannot read rule file {path}: {exc}") from exc
     if data is None:
         data = {}
