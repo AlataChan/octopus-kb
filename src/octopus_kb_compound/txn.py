@@ -37,6 +37,7 @@ from octopus_kb_compound.resolver import (
     check_casefold_dir_collision,
     check_control_tree,
     contained_destination,
+    find_inconsistent_dir_case,
     fsync_dir,
     fsync_regular_file,
     is_canonical_rel_path,
@@ -689,9 +690,15 @@ def _delete_txn_storage(
 ) -> None:
     """Remove all validated storage for a transaction directory and fsync its parent."""
     if is_legacy_dir:
-        for child_name in ("backup", "new"):
+        children = (txn_dir / "backup", txn_dir / "new")
+        for child in children:
+            assert_deletable(
+                root, child, txn_dir, ledger_modified=modified,
+                ledger_created=created, conflicting_paths=conflicting_paths, is_legacy_dir=True,
+            )
+        for child in children:
             _delete_validated_tree(
-                root, txn_dir / child_name, txn_dir, ledger_modified=modified,
+                root, child, txn_dir, ledger_modified=modified,
                 ledger_created=created, conflicting_paths=conflicting_paths, is_legacy_dir=True,
             )
         if txn_dir.is_dir():
@@ -1031,6 +1038,9 @@ def execute_apply_txn(
         for rel_path in prepared.content_by_path:
             if not is_canonical_rel_path(rel_path):
                 raise ValidateInputError(f"noncanonical_path:{rel_path}")
+        dir_conflict = find_inconsistent_dir_case(prepared.content_by_path, root)
+        if dir_conflict is not None:
+            raise ValidateInputError(f"inconsistent_dir_case:{dir_conflict[0]}|{dir_conflict[1]}")
 
         if introduces_severe_lint(root, prepared.content_by_path):
             write_decision(

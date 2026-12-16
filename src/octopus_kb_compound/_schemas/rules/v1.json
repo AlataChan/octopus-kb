@@ -56,7 +56,8 @@
             "op_target_outside_vault": {"type": "boolean"},
             "op_target_in_forbidden_area": {"type": "boolean"},
             "op_target_exists": {"type": "boolean"},
-            "op_target_noncanonical": {"type": "boolean"}
+            "op_target_noncanonical": {"type": "boolean"},
+            "op_target_inconsistent_dir_case": {"type": "boolean"}
           }
         },
         "verdict": {"$ref": "#/$defs/verdict"},

@@ -38,6 +38,7 @@ from octopus_kb_compound.resolver import (
     check_casefold_dir_collision,
     contained_destination,
     contained_leaf,
+    find_inconsistent_dir_case,
     fsync_dir,
     is_canonical_rel_path,
     require_control_dir,
@@ -500,6 +501,7 @@ def _unledgered_source_error(root: Path, proposal: dict[str, Any]) -> str | None
 
 
 def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
+    targets: list[str] = []
     for op in proposal.get("operations", []):
         target = _op_target(op)
         if not target:
@@ -509,6 +511,10 @@ def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
             return err
         if not is_canonical_rel_path(target):
             return f"noncanonical_path:{target}"
+        targets.append(target)
+    dir_conflict = find_inconsistent_dir_case(targets, vault)
+    if dir_conflict is not None:
+        return f"inconsistent_dir_case:{dir_conflict[0]}|{dir_conflict[1]}"
     return None
 
 

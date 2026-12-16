@@ -92,3 +92,11 @@ rules:
       op_target_noncanonical: true
     verdict: reject
     reason_template: "noncanonical_path:{noncanonical_path}"
+
+  - id: safety.inconsistent_dir_case
+    description: Reject operation targets with conflicting parent directory capitalisation within the proposal or on disk.
+    applies_to: [create_page, add_alias, append_log]
+    check:
+      op_target_inconsistent_dir_case: true
+    verdict: reject
+    reason_template: "inconsistent_dir_case:{inconsistent_dir_case}"

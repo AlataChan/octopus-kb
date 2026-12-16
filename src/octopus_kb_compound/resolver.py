@@ -19,6 +19,7 @@ import stat
 import tempfile
 import unicodedata
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -190,6 +191,56 @@ def is_canonical_rel_path(path: str) -> bool:
     if unicodedata.normalize("NFC", path) != path:
         return False
     return PurePosixPath(path).as_posix() == path
+
+
+def find_inconsistent_dir_case(
+    targets: Iterable[str],
+    vault_root: Path | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(a, b)`` if target parent dir prefixes differ in case within ``targets`` or vs disk."""
+    seen: dict[str, str] = {}
+    root_real = Path(vault_root).resolve() if vault_root is not None else None
+    dir_cache: dict[Path, list[tuple[str, str]]] = {}
+
+    for target in targets:
+        if not is_canonical_rel_path(target):
+            continue
+        parts = target.split("/")
+        if len(parts) < 2:
+            continue
+        parents = parts[:-1]
+        for depth in range(1, len(parents) + 1):
+            prefix = "/".join(parents[:depth])
+            key = prefix.casefold()
+            prev = seen.get(key)
+            if prev is not None and prev != prefix:
+                return prev, prefix
+            seen[key] = prefix
+        if root_real is None:
+            continue
+        cur = root_real
+        for idx, seg in enumerate(parents):
+            entries = dir_cache.get(cur)
+            if entries is None:
+                try:
+                    with os.scandir(cur) as it:
+                        entries = [
+                            (e.name, unicodedata.normalize("NFC", e.name))
+                            for e in sorted(it, key=lambda e: e.name)
+                            if e.is_dir(follow_symlinks=False)
+                        ]
+                except (FileNotFoundError, NotADirectoryError):
+                    break
+                dir_cache[cur] = entries
+            seg_cf = seg.casefold()
+            exact_raw = next((r for r, n in entries if n == seg), None)
+            if exact_raw is None:
+                diff_nfc = next((n for _, n in entries if n.casefold() == seg_cf), None)
+                if diff_nfc is not None:
+                    return "/".join([*parents[:idx], diff_nfc]), "/".join(parents[: idx + 1])
+                break
+            cur = cur / exact_raw
+    return None
 
 
 def normalize_rel_path(path: str) -> str:

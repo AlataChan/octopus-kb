@@ -18,7 +18,12 @@ import yaml
 
 from octopus_kb_compound.links import normalize_page_name
 from octopus_kb_compound.proposals import validate_proposal_dict
-from octopus_kb_compound.resolver import VaultRootError, contained_destination, is_canonical_rel_path
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    contained_destination,
+    find_inconsistent_dir_case,
+    is_canonical_rel_path,
+)
 from octopus_kb_compound.schema import validate_frontmatter
 
 
@@ -33,6 +38,7 @@ SUPPORTED_PRIMITIVES = {
     "op_target_in_forbidden_area",
     "op_target_exists",
     "op_target_noncanonical",
+    "op_target_inconsistent_dir_case",
 }
 VERDICT_RANK = {"pass": 0, "downgrade": 1, "defer": 2, "reject": 3}
 FORBIDDEN_ROOTS = {".octopus-kb", ".git", ".venv"}
@@ -97,7 +103,6 @@ def evaluate_chain(
     for rule in _schema_first(rules):
         if not _rule_applies(rule, proposal):
             continue
-        context = _evaluation_context(proposal)
         if not all(_primitive_fires(name, value, proposal, vault) for name, value in rule.check.items()):
             continue
 
@@ -112,6 +117,7 @@ def evaluate_chain(
 
         if rule.verdict == "pass":
             continue
+        context = _evaluation_context(proposal, vault)
         results.append(
             RuleResult(
                 rule_id=rule.id,
@@ -171,6 +177,8 @@ def _primitive_fires(
         return bool(value) and _op_target_exists(proposal, vault)
     if name == "op_target_noncanonical":
         return bool(value) and any(not is_canonical_rel_path(path) for path in _op_targets(proposal))
+    if name == "op_target_inconsistent_dir_case":
+        return bool(value) and (find_inconsistent_dir_case(_op_targets(proposal), vault.vault_root) is not None)
     raise RuleSchemaError(f"unsupported check primitive: {name}")
 
 
@@ -295,9 +303,15 @@ def _confidence(op: dict[str, Any]) -> float:
         return 0.0
 
 
-def _evaluation_context(proposal: dict[str, Any]) -> dict[str, Any]:
-    noncanonical = next((p for p in _op_targets(proposal) if not is_canonical_rel_path(p)), "")
-    return {"op_count": _op_count(proposal), "noncanonical_path": noncanonical}
+def _evaluation_context(proposal: dict[str, Any], vault: VaultState | None = None) -> dict[str, Any]:
+    targets = _op_targets(proposal)
+    noncanonical = next((p for p in targets if not is_canonical_rel_path(p)), "")
+    dir_conflict = find_inconsistent_dir_case(targets, vault.vault_root if vault is not None else None)
+    return {
+        "op_count": _op_count(proposal),
+        "noncanonical_path": noncanonical,
+        "inconsistent_dir_case": f"{dir_conflict[0]}|{dir_conflict[1]}" if dir_conflict else "",
+    }
 
 
 def _render_reason(template: str, context: dict[str, Any]) -> str:
