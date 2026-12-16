@@ -49,7 +49,13 @@ from octopus_kb_compound.approvals import (
 from octopus_kb_compound.jsoncanon import canonical_bytes
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.frontmatter import render_frontmatter
-from octopus_kb_compound.resolver import VaultRootError, deployment_tenant, resolve_vault_id
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    deployment_tenant,
+    require_control_dir,
+    require_safe_inplace_leaf,
+    resolve_vault_id,
+)
 
 _RANK = {"succeeded": 0, "consistent_unverified": 1, "completed_partial": 2}
 _SCHEMA_DIR = Path(__file__).resolve().parent / "_schemas"
@@ -233,7 +239,7 @@ def _schema_error(name: str, instance: dict) -> bool:
 
 def _stage(root: Path, logical: str, revision: str, part: dict) -> None:
     digest = part["part_digest"]
-    target = root / ".octopus-kb" / "staging" / logical / revision / f"{digest}.json"
+    target = require_safe_inplace_leaf(root, "staging", logical, revision, f"{digest}.json")
     payload = canonical_bytes(part) + b"\n"
     if target.is_file() and _stage_is_complete(target, digest, payload):
         return
@@ -359,7 +365,11 @@ def _commit(
 ) -> None:
     revision = manifest["revision_id"]
     logical = manifest["logical_document_id"]
-    revision_dir = root / ".octopus-kb" / "revisions" / revision
+    revision_dir = require_control_dir(root, "revisions", revision, create=False)
+    require_safe_inplace_leaf(root, "revisions", revision, "bindings.json")
+    require_safe_inplace_leaf(root, "activations", f"{logical}.jsonl")
+    for spec in manifest["parts"]:
+        require_safe_inplace_leaf(root, "revisions", revision, f"{int(spec['index']):04d}.md")
     _mkdir_durable(revision_dir)
     staged = {part["index"]: part for part in _staged_parts(root, logical, revision, )}
     bindings_parts = []
@@ -385,7 +395,8 @@ def _commit(
         "vault_id": manifest["vault_id"],
         "parts": bindings_parts,
     }
-    _write_fsync(revision_dir / "bindings.json", canonical_bytes(bindings) + b"\n", "revision-file")
+    bindings_path = require_safe_inplace_leaf(root, "revisions", revision, "bindings.json")
+    _write_fsync(bindings_path, canonical_bytes(bindings) + b"\n", "revision-file")
     _fsync_dir(revision_dir, "revision-dir")
 
     if attestation is not None:
@@ -419,7 +430,7 @@ def _commit(
             "vault_id": manifest["vault_id"],
             "authority": {"kind": "approval", "approval_id": approval["approval_id"]},
         }
-    record_path = root / ".octopus-kb" / "activations" / f"{logical}.jsonl"
+    record_path = require_safe_inplace_leaf(root, "activations", f"{logical}.jsonl")
     _mkdir_durable(record_path.parent)
     _append_fsync(record_path, canonical_bytes(record) + b"\n", "activation-record")
     _fsync_dir(record_path.parent, "activation-dir")
@@ -458,8 +469,9 @@ def revision_page_text(part: dict) -> str:
 def _render_page(root: Path, revision_dir: Path, part: dict) -> str:
     text = revision_page_text(part)
     filename = f"{int(part['index']):04d}.md"
-    _write_fsync(revision_dir / filename, text.encode("utf-8"), "revision-file")
-    return (revision_dir / filename).resolve().relative_to(root.resolve()).as_posix()
+    target = require_safe_inplace_leaf(root, "revisions", revision_dir.name, filename)
+    _write_fsync(target, text.encode("utf-8"), "revision-file")
+    return target.resolve().relative_to(root.resolve()).as_posix()
 
 
 def asset_reference(asset_id: str, digest: str) -> str:

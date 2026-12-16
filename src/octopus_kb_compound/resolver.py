@@ -434,17 +434,20 @@ def require_control_dir(
     *parts: str,
     create: bool = False,
     sync_parent: bool = False,
+    base_dir: str = MANAGED_DIR,
 ) -> Path:
-    """Validate that ``.octopus-kb`` and each component in ``parts`` is a real directory.
+    """Validate that ``base_dir`` (default ``.octopus-kb``) and each component in ``parts`` is a real directory.
 
-    Uses ``os.lstat`` on every component from ``.octopus-kb`` down, verifying none
+    Uses ``os.lstat`` on every component from ``base_dir`` down, verifying none
     is a symlink and each resolves strictly inside ``root``. Raises
     ``ValidateInputError("control_tree_unsafe:<rel> (control_dir_symlink:<rel>)")``
     on violation without mutating anything. When ``create=True``, creates missing
     components safely one by one.
     """
     vault_real = Path(root).resolve()
-    chain = (MANAGED_DIR, *parts)
+    chain = (base_dir, *parts) if base_dir else tuple(parts)
+    if not chain:
+        raise _control_symlink_error(MANAGED_DIR)
     cur = vault_real
     rel_parts: list[str] = []
 
@@ -482,16 +485,20 @@ def require_control_dir(
     return cur
 
 
-def require_safe_inplace_leaf(root: str | Path, *parts: str) -> Path:
-    """Validate an in-place/append leaf inside ``.octopus-kb`` via ``os.lstat``.
+def require_safe_inplace_leaf(
+    root: str | Path,
+    *parts: str,
+    base_dir: str = MANAGED_DIR,
+) -> Path:
+    """Validate an in-place/append leaf inside ``root / base_dir`` via ``os.lstat``.
 
     Refuses symlinks, non-regular files, and hard links (``st_nlink > 1``).
     """
     if not parts:
-        raise ValidateInputError(f"control_tree_unsafe:{MANAGED_DIR}")
-    parent = require_control_dir(root, *parts[:-1], create=False)
+        raise ValidateInputError(f"control_tree_unsafe:{base_dir or MANAGED_DIR}")
+    parent = require_control_dir(root, *parts[:-1], create=False, base_dir=base_dir)
     leaf_name = parts[-1]
-    rel = "/".join((MANAGED_DIR, *parts))
+    rel = "/".join((base_dir, *parts)) if base_dir else "/".join(parts)
     if not leaf_name or leaf_name in (".", "..") or "/" in leaf_name or "\\" in leaf_name or "\x00" in leaf_name:
         raise ValidateInputError(f"control_tree_unsafe:{rel}")
     leaf = parent / leaf_name
