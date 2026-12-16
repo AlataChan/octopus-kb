@@ -336,7 +336,7 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
 
 ## 7. Decisions (signed off 2026-12-14; the recommended option was chosen for all seven)
 
-**Resolved:** D1 freeze · D2 local images plus optional `asset_base_url` export rewrite · D3 `--keep-original` opt-in, hash and filename always recorded · D4 keep the fail-closed allowlist, fix docs and messages · D5 secrets always masked, PII logged only on loopback and masked on remote endpoints · D6 proposals write only to `wiki/**` · D7 a dry `validate` writes nothing · D8 (2026-12-15) a rolled-back proposal can be retried as a new numbered attempt.
+**Resolved:** D1 freeze · D2 local images plus optional `asset_base_url` export rewrite · D3 `--keep-original` opt-in, hash and filename always recorded · D4 keep the fail-closed allowlist, fix docs and messages · D5 secrets always masked, PII logged only on loopback and masked on remote endpoints · D6 proposals write only to `wiki/**` · D7 a dry `validate` writes nothing · D8 (2026-12-15) a rolled-back proposal can be retried as a new numbered attempt · D9 (2026-12-15) one open transaction per vault, conservative recovery.
 
 | # | Decision | Options | Recommendation (chosen) |
 |---|---|---|---|
@@ -348,6 +348,7 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
 | D6 | Where may proposal ops write? | `wiki/**` only · anything except `.octopus-kb/.git/.venv`, `raw/` and `AGENTS.md` · current behaviour | **`wiki/**` only** |
 | D7 | Side effects of a dry `validate` | Pure, with no inbox or rejection writes · current (writes decisions) | **Pure.** Decisions are recorded only with `--apply`. Contract change goes in the CHANGELOG. |
 | D8 | Can a rolled-back proposal be applied again? | New numbered attempt after full re-preflight · permanently blocked (current). Proposal IDs are content-addressed, so re-proposing an unchanged source gives the same blocked ID. | **New attempt** (chosen 2026-12-15). See A3. |
+| D9 | Concurrency and recovery model for v0.6.1 | per-race patching · one open transaction per vault with conservative recovery | **One open transaction per vault; recovery stops and keeps evidence on any doubt** (chosen 2026-12-15 after three FAIL reviews). B3/B7/S3 documented as known limitations for v0.6.2. |
 
 ## 8. Effort and sequencing summary
 
