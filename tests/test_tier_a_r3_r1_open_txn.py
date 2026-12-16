@@ -135,7 +135,7 @@ def test_new_sync_error_visible_dry_validate(tmp_path):
         assert mcp_res["cleanup_pending"] is True
         assert mcp_res["open_transaction"]["proposal_id"] == "p1"
 
-        assert cli.main(["validate", str(file), "--vault", str(v)]) == 1
+        assert cli.main(["validate", str(file), "--vault", str(v)]) == 2
         with pytest.raises(a.ValidateInputError, match=r"vault_has_open_transaction:p1"):
             a.apply_proposal(v, p)
 

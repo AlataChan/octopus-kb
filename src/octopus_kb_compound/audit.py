@@ -188,10 +188,11 @@ def _scan_audit_dir(
     """Scan and validate every audit JSON file in ``.octopus-kb/audit`` via ``os.scandir``."""
     audit_dir = require_control_dir(Path(vault), "audit", create=False)
     try:
-        with os.scandir(audit_dir) as it:
-            dir_entries = sorted(it, key=lambda item: item.name)
+        scanner = os.scandir(audit_dir)
     except FileNotFoundError:
         return []
+    with scanner as it:
+        dir_entries = sorted(it, key=lambda item: item.name)
 
     seen_names_cf: dict[str, str] = {}
     records: list[tuple[Path, str, int, bool, dict[str, Any]]] = []
@@ -360,7 +361,10 @@ def write_pending(
         oid = open_txn["proposal_id"]
         if open_txn.get("status") == "orphan":
             raise ValidateInputError(f"orphan_transaction:{oid}")
-        raise ValidateInputError(f"vault_has_open_transaction:{oid}")
+        raise ValidateInputError(
+            f"vault_has_open_transaction:{oid} "
+            f"(status={open_txn['status']}; run octopus-kb recover {oid} --vault {root} first)"
+        )
     existing = find_entry(root, proposal_id)
     if existing is not None:
         existing_data = _read_entry(existing)

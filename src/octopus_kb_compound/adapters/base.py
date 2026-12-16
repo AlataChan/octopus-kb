@@ -65,4 +65,10 @@ class KnowledgeStore(Protocol):
         prepared: PreparedWrite | None = None,
         staged_dir: Path | None = None,
     ) -> WriteReceipt:
+        """Internal write primitive called by the transaction layer (``txn.py``).
+
+        Direct callers of ``ObsidianStore.apply_ops`` bypass the transaction lock,
+        audit ledger, and single-open-transaction gate, and are outside the D9
+        crash-recovery guarantee.
+        """
         ...

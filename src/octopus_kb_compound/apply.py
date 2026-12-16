@@ -47,7 +47,7 @@ from octopus_kb_compound.resolver import (
 from octopus_kb_compound.txn import (
     ApplyResult,
     _path_write_boundary_error,
-    _read_json,
+    _read_audit_entry,
     _vault_apply_lock,
     audit_status_result,
     execute_apply_txn,
@@ -170,7 +170,7 @@ def validate_proposal_file(
     except OSError as exc:
         raise ValidateRuntimeError(str(exc)) from exc
     if existing_audit is not None:
-        entry = _read_json(existing_audit)
+        entry = _read_audit_entry(existing_audit)
         if entry.get("status") != "rolled_back" or entry.get("cleanup_pending"):
             return audit_status_result(root, existing_audit, entry, open_transaction=open_txn)
 
@@ -250,7 +250,7 @@ def _apply_locked(
         raise ValidateRuntimeError(str(exc)) from exc
     attempt_num = 1
     if existing_audit is not None:
-        entry = _read_json(existing_audit)
+        entry = _read_audit_entry(existing_audit)
         if entry.get("status") == "rolled_back":
             attempt_num = audit.entry_attempt(existing_audit) + 1
         else:

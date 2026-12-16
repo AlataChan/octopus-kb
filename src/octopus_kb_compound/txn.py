@@ -145,7 +145,7 @@ def require_no_open_transaction(root: Path) -> None:
             raise _orphan_txn_error(root, oid)
         raise ValidateInputError(
             f"vault_has_open_transaction:{oid} "
-            f"(status={open_txn['status']}; run kb recover {oid} first)"
+            f"(status={open_txn['status']}; run octopus-kb recover {oid} --vault {root} first)"
         )
 
 
@@ -1126,7 +1126,7 @@ def execute_apply_txn(
         raise ValidateRuntimeError(str(exc)) from exc
 
     # Post-commit cleanup: transition already succeeded; I/O failure reports applied + cleanup_pending=True.
-    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_json(audit_path), proposal_id)
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_audit_entry(audit_path), proposal_id)
     return ApplyResult(
         status="applied",
         verdict=verdict_final,
@@ -1247,7 +1247,7 @@ def recover_locked(
         if orphan_dir.exists():
             raise _orphan_txn_error(root, proposal_id)
         return ApplyResult(status="nothing_to_recover")
-    entry = _read_json(audit_path)
+    entry = _read_audit_entry(audit_path)
     status = entry.get("status")
     if status in ("applied", "rolled_back", "rolled_back_with_conflicts"):
         return reconcile_terminal_cleanup(root, audit_path, entry, proposal_id)
@@ -1425,7 +1425,7 @@ def recover_locked(
 
     # Post-rollback cleanup: transition already succeeded; I/O failure reports cleanup_pending=True.
     final_status = "rolled_back_with_conflicts" if conflicts else "rolled_back"
-    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_json(audit_path), proposal_id)
+    cleanup_pending = _run_terminal_cleanup(root, audit_path, _read_audit_entry(audit_path), proposal_id)
     return ApplyResult(
         status=final_status,
         audit_path=_rel(audit_path, root),
@@ -1547,6 +1547,16 @@ def _recorded_created_ident(
 
 def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_audit_entry(audit_path: Path) -> dict[str, Any]:
+    try:
+        data = _read_json(audit_path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidateRuntimeError(f"audit_unreadable:{audit_path.name}") from exc
+    if not isinstance(data, dict):
+        raise ValidateRuntimeError(f"audit_unreadable:{audit_path.name}")
+    return data
 
 
 def _rel(path: Path, root: Path) -> str:

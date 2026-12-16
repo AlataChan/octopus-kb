@@ -154,7 +154,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     inbox_parser = subparsers.add_parser("inbox", help="List, review, accept, or reject deferred proposals.")
     inbox_parser.add_argument("--vault", required=True, type=Path)
-    inbox_parser.add_argument("--list", action="store_true")
+    inbox_parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List deferred proposals (read-only exception: exits 0 even when an open transaction exists and includes an open_transaction field).",
+    )
     inbox_parser.add_argument("--review")
     inbox_parser.add_argument("--accept", action="store_true")
     inbox_parser.add_argument("--approval", type=Path)
@@ -697,9 +701,10 @@ _UNRESOLVED_RESULT_STATUSES = frozenset(
 
 
 def _apply_result_exit_code(result: dict) -> int:
+    if result.get("open_transaction") is not None:
+        return 2
     if (
         result.get("cleanup_pending")
-        or result.get("open_transaction") is not None
         or result.get("status") in _UNRESOLVED_RESULT_STATUSES
     ):
         return 1
