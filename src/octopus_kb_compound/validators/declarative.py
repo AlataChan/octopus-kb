@@ -15,10 +15,10 @@ from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import errno
 import jsonschema
 import yaml
 
-from octopus_kb_compound.filenames import cap_page_path
 from octopus_kb_compound.links import normalize_page_name
 from octopus_kb_compound.proposals import validate_proposal_dict
 from octopus_kb_compound.resolver import (
@@ -259,7 +259,6 @@ def _op_target_exists(proposal: dict[str, Any], vault: VaultState) -> bool:
         target = op.get("path")
         if not isinstance(target, str) or not target:
             continue
-        target = cap_page_path(target)
         key = _normalize_target_key(target)
         if key in seen_creates or key in existing_keys:
             return True
@@ -277,17 +276,17 @@ def _disk_target_exists(vault_root: Path, target: str) -> bool:
     if pure.is_absolute() or ".." in pure.parts or "." in pure.parts:
         return False
     candidate = vault_root.joinpath(*pure.parts)
-    if candidate.is_symlink() or candidate.exists():
-        return True
-    parent = candidate.parent
-    if parent.is_dir() and not parent.is_symlink():
-        want = unicodedata.normalize("NFC", candidate.name).casefold()
-        try:
+    try:
+        if candidate.is_symlink() or candidate.exists():
+            return True
+        parent = candidate.parent
+        if parent.is_dir() and not parent.is_symlink():
+            want = unicodedata.normalize("NFC", candidate.name).casefold()
             for child in parent.iterdir():
                 if unicodedata.normalize("NFC", child.name).casefold() == want:
                     return True
-        except OSError:
-            return False
+    except OSError:
+        return False
     return False
 
 
@@ -303,6 +302,10 @@ def _target_outside_vault(path: str, vault: VaultState | None = None) -> bool:
         except VaultRootError as exc:
             if exc.reason in ("outside_root", "symlink_in_path"):
                 return True
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                return False
+            raise
     return False
 
 
@@ -321,6 +324,10 @@ def _target_in_forbidden_area(path: str, vault: VaultState | None = None) -> boo
         except VaultRootError as exc:
             if exc.reason == "outside_wiki":
                 return True
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                return False
+            raise
     return False
 
 
@@ -329,8 +336,6 @@ def _op_targets(proposal: dict[str, Any]) -> list[str]:
     for op in _ops(proposal):
         target = op.get("path") or op.get("target_page")
         if isinstance(target, str):
-            if op.get("op") == "create_page":
-                target = cap_page_path(target)
             targets.append(target)
     return targets
 

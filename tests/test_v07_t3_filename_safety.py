@@ -83,18 +83,20 @@ def test_slug_and_ingest_filename_cap_for_300_byte_cjk_title(tmp_path: Path):
     assert len(long_url_slug.encode("utf-8")) <= 120
 
 
-def test_create_page_caps_300_byte_cjk_filename_in_propose_and_apply(tmp_path: Path):
+def test_create_page_never_rewrites_paths_and_refuses_over_255_byte_components(tmp_path: Path):
+    from octopus_kb_compound.apply import apply_proposal
+
     vault = _seed(tmp_path / "vault")
     (vault / "raw").mkdir(exist_ok=True)
     raw = vault / "raw" / "x.md"
     raw.write_text("# Long Source\n\nContent.\n", encoding="utf-8")
+    raw_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
 
     cjk_stem = "识" * 100
     assert len(cjk_stem.encode("utf-8")) == 300
-    expected_hash = hashlib.sha256(cjk_stem.encode("utf-8")).hexdigest()[:8]
     long_rel = f"wiki/concepts/{cjk_stem}.md"
 
-    # 1. Via propose_from_raw (stub transport)
+    # 1. propose_from_raw preserves the model's path verbatim (never rewrites apply-time paths)
     def stub_transport(method, url, headers, body, timeout):
         payload = {
             "created_at": "2026-12-16T00:00:00Z",
@@ -124,41 +126,93 @@ def test_create_page_caps_300_byte_cjk_filename_in_propose_and_apply(tmp_path: P
 
     prop_path = vault / proposed.path
     prop_data = json.loads(prop_path.read_text(encoding="utf-8"))
-    capped_rel = prop_data["operations"][0]["path"]
-    assert capped_rel.startswith("wiki/concepts/")
-    assert capped_rel.endswith(f"-{expected_hash}.md")
-    assert len(Path(capped_rel).name.encode("utf-8")) <= 120
+    assert prop_data["operations"][0]["path"] == long_rel
 
-    # Apply the proposed create_page
-    res = validate_proposal_file(prop_path, vault, apply=True)
-    assert res.status == "applied"
-    assert (vault / capped_rel).is_file()
+    # 2. Validation and apply refuse any component > 255 UTF-8 bytes as path_component_too_long:<path>
+    dry = validate_proposal_file(prop_path, vault, apply=False)
+    assert dry.status == "rejected_write_boundary"
+    assert dry.message == f"path_component_too_long:{long_rel}"
+    applied = validate_proposal_file(prop_path, vault, apply=True)
+    assert applied.status == "rejected_write_boundary"
+    assert applied.message == f"path_component_too_long:{long_rel}"
+    assert not (vault / "wiki" / "concepts").exists()
 
-    # 2. Direct validate/apply with uncapped 300-byte path maps to same capped path and detects existing target
-    direct_prop = _append_log_proposal("p-direct-cjk")
-    direct_prop["source"]["sha256"] = hashlib.sha256(raw.read_bytes()).hexdigest()
-    direct_prop["operations"] = [
+    # Overlong parent directory component (>255 ASCII bytes) also refuses cleanly without ENAMETOOLONG
+    long_dir_rel = f"wiki/{'d' * 260}/page.md"
+    dir_prop = _append_log_proposal("p-long-dir")
+    dir_prop["source"]["sha256"] = raw_sha
+    dir_prop["operations"] = [
         {
             "op": "create_page",
-            "path": long_rel,
+            "path": long_dir_rel,
             "frontmatter": {
-                "title": "Different Title",
+                "title": "Long Dir",
                 "type": "concept",
                 "role": "concept",
-                "lang": "zh",
+                "lang": "en",
                 "layer": "wiki",
-                "summary": "Should collide on capped path.",
+                "summary": "Overlong directory component.",
             },
-            "body": "# Collide\n",
+            "body": "# Long Dir\n",
             "rationale": "r",
             "confidence": 1.0,
             "source_span": {"path": "raw/x.md", "start_line": 1, "end_line": 1},
         }
     ]
-    direct_path = vault / ".octopus-kb" / "proposals" / "p-direct-cjk.json"
-    direct_path.write_text(json.dumps(direct_prop), encoding="utf-8")
-    dup_res = validate_proposal_file(direct_path, vault, apply=False)
-    assert dup_res.status == "rejected"
+    dir_res = apply_proposal(vault, dir_prop)
+    assert dir_res.status == "rejected_write_boundary"
+    assert dir_res.message == f"path_component_too_long:{long_dir_rel}"
+
+    # 3. 140-byte path (<=255 bytes) is NOT rewritten: create + add_alias/append_log pair acts on the exact path
+    for kind in ("alias", "append_log"):
+        pair_vault = _seed(tmp_path / f"pair-{kind}")
+        (pair_vault / "raw").mkdir(exist_ok=True)
+        (pair_vault / "raw" / "x.md").write_text("source\n", encoding="utf-8")
+        pair_rel = f"wiki/concepts/{'z' * 140}.md"
+        pair_prop = _append_log_proposal(f"p-pair-{kind}")
+        pair_prop["source"]["sha256"] = hashlib.sha256((pair_vault / "raw" / "x.md").read_bytes()).hexdigest()
+        create_op = {
+            "op": "create_page",
+            "path": pair_rel,
+            "frontmatter": {
+                "title": "Pair Topic",
+                "type": "concept",
+                "role": "concept",
+                "lang": "en",
+                "layer": "wiki",
+                "summary": "Pair summary.",
+            },
+            "body": "# Pair Topic\n",
+            "rationale": "r",
+            "confidence": 1.0,
+            "source_span": {"path": "raw/x.md", "start_line": 1, "end_line": 1},
+        }
+        second_op = (
+            {
+                "op": "add_alias",
+                "target_page": pair_rel,
+                "alias": "pair-alias",
+                "rationale": "known",
+                "confidence": 0.95,
+            }
+            if kind == "alias"
+            else dict(pair_prop["operations"][0], path=pair_rel)
+        )
+        pair_prop["operations"] = [create_op, second_op]
+        pair_res = apply_proposal(pair_vault, pair_prop)
+        assert pair_res.status == "applied", (kind, pair_res)
+        created_files = list((pair_vault / "wiki" / "concepts").iterdir())
+        assert [f.name for f in created_files] == [f"{'z' * 140}.md"]
+        text = (pair_vault / pair_rel).read_text(encoding="utf-8")
+        assert ("pair-alias" if kind == "alias" else "hello") in text
+
+        # Re-submitting the same pair against the now-existing 140-byte file MUST reject without modifying it
+        before_bytes = (pair_vault / pair_rel).read_bytes()
+        dup_prop = dict(pair_prop, id=f"p-dup-{kind}")
+        dup_res = apply_proposal(pair_vault, dup_prop)
+        assert dup_res.status == "rejected", (kind, dup_res)
+        assert (pair_vault / pair_rel).read_bytes() == before_bytes
+        assert len(list((pair_vault / "wiki" / "concepts").iterdir())) == 1
 
 
 def test_ingest_file_size_limit_from_config_and_default_64_mib(tmp_path: Path, monkeypatch, capsys):

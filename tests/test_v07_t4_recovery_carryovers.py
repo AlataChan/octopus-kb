@@ -189,3 +189,56 @@ def test_t4_sf3_absent_attempt_field_remains_compatible_and_non_matching_rows_ig
         res = a.recover_proposal("p1", v2)
         assert res.status == "rolled_back"
         assert (v2 / "wiki" / "LOG.md").read_bytes() == before
+
+
+@pytest.mark.parametrize("layout", ["scoped", "legacy"])
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_k4_terminal_cleanup_validates_all_matching_log_rows_regardless_of_order(
+    tmp_path: Path,
+    layout: str,
+    invalid_first: bool,
+    capsys,
+):
+    from unittest.mock import patch
+
+    from octopus_kb_compound import txn
+    from tests.test_apply import _append_log_proposal
+
+    if layout == "scoped":
+        v = _seed(tmp_path / f"{layout}-{invalid_first}")
+        k = v / ".octopus-kb"
+        with patch.object(txn, "_delete_txn_storage", side_effect=OSError("interruption")):
+            res = a.apply_proposal(v, _append_log_proposal())
+            assert res.cleanup_pending
+        txn_dir = k / "txn" / "p1.a1"
+        assert (txn_dir / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    else:
+        v, k, a1_path, _, _ = _seed_legacy_pending_a1(tmp_path / f"{layout}-{invalid_first}")
+        a1_data = json.loads(a1_path.read_text(encoding="utf-8"))
+        a1_data["status"] = "applied"
+        a1_data["cleanup_pending"] = True
+        a1_path.write_text(json.dumps(a1_data), encoding="utf-8")
+        (k / "apply-log.jsonl").write_text(
+            json.dumps({"proposal_id": "p1", "outcome": "applied", "attempt": 1}) + "\n",
+            encoding="utf-8",
+        )
+        txn_dir = k / "txn" / "p1"
+        assert txn_dir.is_dir()
+
+    log_path = k / "apply-log.jsonl"
+    valid_bytes = log_path.read_bytes()
+    valid_row = json.loads(valid_bytes.decode("utf-8").splitlines()[0])
+    bad_bytes = (json.dumps(dict(valid_row, attempt="1")) + "\n").encode("utf-8")
+    log_path.write_bytes(bad_bytes + valid_bytes if invalid_first else valid_bytes + bad_bytes)
+
+    snap_before = _snap_vault(v)
+    with pytest.raises(a.ValidateRuntimeError, match=r"apply_log_invalid_attempt:p1"):
+        a.recover_proposal("p1", v)
+    assert _snap_vault(v) == snap_before
+
+    rc = cli_main(["recover", "--vault", str(v), "--", "p1"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "apply_log_invalid_attempt:p1" in captured.err
+    assert txn_dir.is_dir()
+    assert _snap_vault(v) == snap_before

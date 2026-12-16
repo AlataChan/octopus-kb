@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ from octopus_kb_compound.ckr.operations import (
     CreatePageOp,
     operations_from_proposal,
 )
-from octopus_kb_compound.filenames import cap_page_path
+from octopus_kb_compound.filenames import has_overlong_path_component
 from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lineage import (
     assess_lineage,
@@ -687,9 +688,17 @@ def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
         target = _op_target(op)
         if not target:
             continue
-        err = _path_write_boundary_error(vault, target)
+        overlong = has_overlong_path_component(target)
+        try:
+            err = _path_write_boundary_error(vault, target)
+        except OSError as exc:
+            if overlong and exc.errno == errno.ENAMETOOLONG:
+                return f"path_component_too_long:{target}"
+            raise
         if err is not None:
             return err
+        if overlong:
+            return f"path_component_too_long:{target}"
         if not is_canonical_rel_path(target):
             return f"noncanonical_path:{target}"
         targets.append(target)
@@ -703,8 +712,6 @@ def _op_target(op: dict[str, Any]) -> str | None:
     target = op.get("path") or op.get("target_page")
     if not isinstance(target, str):
         return None
-    if op.get("op") == "create_page":
-        return cap_page_path(target)
     return target
 
 
@@ -819,7 +826,7 @@ def _prepared_append_missing_target(
     created_locators: set[str] = set()
     for op in ops:
         if isinstance(op, CreatePageOp):
-            created_locators.add(cap_page_path(op.page.storage.locator))
+            created_locators.add(op.page.storage.locator)
             continue
         if isinstance(op, AppendLogOp):
             rel_path = op.target.locator
@@ -840,7 +847,7 @@ def _target_existence_error(root: Path, proposal: dict[str, Any]) -> str | None:
         if kind == "create_page":
             path = op.get("path")
             if isinstance(path, str) and path:
-                created_keys.add(_normalize_target_key(cap_page_path(path)))
+                created_keys.add(_normalize_target_key(path))
             continue
         if kind in ("add_alias", "append_log"):
             target = _op_target(op)

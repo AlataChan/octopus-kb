@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 from octopus_kb_compound.ckr.models import CanonicalPage, CanonicalRef, SourceSpan, StorageRef
-from octopus_kb_compound.filenames import cap_page_path
 from octopus_kb_compound.links import normalize_page_name
 
 
@@ -129,7 +128,7 @@ def operations_from_proposal(proposal: dict[str, Any], *, adapter: str = "obsidi
             frontmatter = deepcopy(op.get("frontmatter", {}))
             title = str(frontmatter.get("title") or "")
             kind = str(frontmatter.get("role") or frontmatter.get("type") or "page")
-            path = cap_page_path(str(op["path"]))
+            path = str(op["path"])
             page = CanonicalPage(
                 ref=CanonicalRef(
                     id=_canonical_id(frontmatter, path),

@@ -6,6 +6,18 @@ import hashlib
 from pathlib import PurePosixPath
 
 MAX_FILENAME_BYTES = 120
+MAX_PATH_COMPONENT_BYTES = 255
+
+
+def has_overlong_path_component(
+    rel_path: str,
+    *,
+    max_bytes: int = MAX_PATH_COMPONENT_BYTES,
+) -> bool:
+    """Return True if any path component in ``rel_path`` exceeds ``max_bytes`` UTF-8 bytes."""
+    if not rel_path:
+        return False
+    return any(len(part.encode("utf-8")) > max_bytes for part in PurePosixPath(rel_path).parts)
 
 
 def cap_utf8_slug(slug: str, *, max_bytes: int = MAX_FILENAME_BYTES) -> str:

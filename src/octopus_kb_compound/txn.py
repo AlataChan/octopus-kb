@@ -1217,16 +1217,17 @@ def _apply_log_has_record(
     attempt: object,
     outcome: str,
 ) -> bool:
+    found = False
     for item in read_apply_log(root):
         if item.get("proposal_id") != proposal_id or item.get("outcome") != outcome:
             continue
         if outcome == "applied":
             logged_att = _applied_log_row_attempt(item, proposal_id)
             if logged_att == attempt:
-                return True
+                found = True
         elif item.get("attempt") == attempt:
-            return True
-    return False
+            found = True
+    return found
 
 
 def _cleanup_conflicting_txn_dir(
@@ -1402,6 +1403,13 @@ def _run_terminal_cleanup(
                 conflicting_paths=conflicting_paths,
             )
 
+        if status == "applied":
+            attempt_val = entry.get("attempt")
+            has_applied_log = _apply_log_has_record(root, proposal_id, attempt_val, "applied")
+        else:
+            attempt_val = None
+            has_applied_log = False
+
         # B7 minimal mitigation: re-fsync key durability barriers before dropping evidence.
         meta_dir = root / ".octopus-kb"
         if meta_dir.is_dir() and not meta_dir.is_symlink():
@@ -1413,8 +1421,7 @@ def _run_terminal_cleanup(
                 fsync_dir(ctrl_dir)
 
         if status == "applied":
-            attempt_val = entry.get("attempt")
-            if not _apply_log_has_record(root, proposal_id, attempt_val, "applied"):
+            if not has_applied_log:
                 record_apply(
                     root,
                     proposal_id,

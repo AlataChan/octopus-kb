@@ -47,7 +47,6 @@ from octopus_kb_compound.resolver import (
     vault_relative,
 )
 from octopus_kb_compound.frontmatter import parse_document
-from octopus_kb_compound.filenames import cap_page_path
 from octopus_kb_compound.lineage import (
     PartBindingError,
     managed_source,
@@ -334,13 +333,6 @@ def _stamp_proposal(
         "prompt_version": f"prompts/propose.md@sha256:{prompt_sha}",
     }
     proposal["status"] = "pending"
-    ops = proposal.get("operations")
-    if isinstance(ops, list):
-        for op in ops:
-            if isinstance(op, dict) and op.get("op") == "create_page":
-                raw_path = op.get("path")
-                if isinstance(raw_path, str) and raw_path:
-                    op["path"] = cap_page_path(raw_path)
 
 
 _PART_DIGEST_RE = re.compile(r"[0-9a-f]{64}")

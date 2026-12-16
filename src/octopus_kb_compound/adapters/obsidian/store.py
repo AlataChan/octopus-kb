@@ -21,7 +21,6 @@ from octopus_kb_compound.adapters.obsidian.paths import (
 )
 from octopus_kb_compound.ckr.models import CanonicalPage, CanonicalRef, StorageRef
 from octopus_kb_compound.ckr.operations import AddAliasOp, AppendLogOp, CanonicalOp, CreatePageOp
-from octopus_kb_compound.filenames import cap_page_path
 from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.links import build_page_link_index, normalize_page_name
 from octopus_kb_compound.models import PageRecord, VaultProfile
@@ -146,7 +145,7 @@ class ObsidianStore:
 
             if isinstance(op, CreatePageOp):
                 storage = require_obsidian_storage_ref(op.page.storage)
-                rel_path = cap_page_path(storage.locator)
+                rel_path = storage.locator
                 dest = contained_destination(self.root, rel_path)
                 key = _normalize_target_key(rel_path)
                 if key in seen_create_keys or key in planned_keys:
@@ -214,7 +213,7 @@ class ObsidianStore:
         created_paths = {ref.locator for ref in prepared.created}
         for op in ops:
             if isinstance(op, CreatePageOp):
-                created_paths.add(cap_page_path(require_obsidian_storage_ref(op.page.storage).locator))
+                created_paths.add(require_obsidian_storage_ref(op.page.storage).locator)
 
         for rel_path, content in prepared.content_by_path.items():
             destination = resolved_destinations[rel_path]
