@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "octopus-kb/cli/lookup",
+  "type": "object",
+  "required": ["term", "canonical", "aliases", "ambiguous", "collisions", "next"],
+  "additionalProperties": false,
+  "properties": {
+    "term": {"type": "string"},
+    "canonical": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["path", "title"],
+          "additionalProperties": false,
+            "properties": {
+            "path": {"type": "string"},
+            "title": {"type": "string"},
+            "source_of_truth": {"type": ["string", "null"]},
+            "provenance": {"$ref": "#/$defs/provenance"}
+          }
+        }
+      ]
+    },
+    "aliases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["text", "resolves_to"],
+        "additionalProperties": false,
+        "properties": {
+          "text": {"type": "string"},
+          "resolves_to": {"type": "string"}
+        }
+      }
+    },
+    "ambiguous": {"type": "boolean"},
+    "collisions": {"type": "array", "items": {"type": "string"}},
+    "next": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ledger_status", "revision_id", "logical_document_id", "access_label"],
+      "properties": {
+        "ledger_status": {"type": "string"},
+        "revision_id": {"type": ["string", "null"]},
+        "logical_document_id": {"type": ["string", "null"]},
+        "access_label": {"type": ["string", "null"]},
+        "authority": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "approval_id"],
+              "properties": {
+                "kind": {"const": "approval"},
+                "approval_id": {"type": ["string", "null"]}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "attestation_id", "key_id"],
+              "properties": {
+                "kind": {"const": "attestation"},
+                "attestation_id": {"type": ["string", "null"]},
+                "key_id": {"type": ["string", "null"]}
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

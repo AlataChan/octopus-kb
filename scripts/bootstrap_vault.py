@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _write_if_missing(root / "AGENTS.md", _agents_text(args.schema, args.index))
     _write_if_missing(root / ".octopus-kb.yml", _profile_text())
+    _write_if_missing(root / "wiki" / "INDEX.md", _index_text())
     _write_if_missing(root / "wiki" / "LOG.md", _log_text())
     return 0
 
@@ -50,7 +51,7 @@ def _agents_text(schema: str, index: str) -> str:
             "type: meta",
             "lang: en",
             "role: schema",
-            "layer: system",
+            "layer: wiki",
             "tags:",
             "  - AI/Wiki",
             "summary: |",
@@ -79,6 +80,29 @@ def _profile_text() -> str:
     lines.extend(f"  - {pattern}" for pattern in DEFAULT_EXCLUDES)
     lines.append("")
     return "\n".join(lines)
+
+
+def _index_text() -> str:
+    return "\n".join(
+        [
+            "---",
+            'title: "INDEX"',
+            "type: meta",
+            "lang: en",
+            "role: index",
+            "layer: wiki",
+            "tags:",
+            "  - AI/Wiki",
+            "summary: |",
+            "  Navigation hub for concept, entity, comparison, and timeline pages.",
+            "---",
+            "",
+            "# INDEX",
+            "",
+            "- [[LOG]]",
+            "",
+        ]
+    )
 
 
 def _log_text() -> str:

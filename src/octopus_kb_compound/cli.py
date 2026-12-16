@@ -37,7 +37,13 @@ from octopus_kb_compound.propose import (
     propose_from_raw,
 )
 import octopus_kb_compound.retrieve as retrieve_mod
-from octopus_kb_compound.resolver import VaultRootError, configured_vaults, require_inside, resolve_vault
+from octopus_kb_compound.resolver import (
+    VaultRootError,
+    configured_vaults,
+    contained_leaf,
+    require_inside,
+    resolve_vault,
+)
 from octopus_kb_compound.retrieve import build_retrieval_bundle
 from octopus_kb_compound.schema import validate_frontmatter
 from octopus_kb_compound.summary import render_summary, summarize_vault
@@ -223,13 +229,12 @@ def _main(argv: list[str] | None = None) -> int:
         rc = _validate_vault_dir(args.vault)
         if rc is not None:
             return rc
-        rc = _validate_page_file(args.page)
-        if rc is not None:
-            return rc
-        require_inside(args.vault, args.page)
+        page_rel = _resolve_page_in_vault(args.page, args.vault)
+        if page_rel is None:
+            return 2
         profile = load_vault_profile(args.vault)
         pages = ObsidianStore(args.vault, profile).list_page_records()
-        target_page = load_page(args.page, root=args.vault)
+        target_page = load_page(args.vault / page_rel, root=args.vault)
         suggestions = suggest_links(target_page.body, pages, current_title=target_page.title)
         for suggestion in suggestions:
             print(f"{suggestion.target_title}\t{suggestion.anchor_text}\t{suggestion.reason}")
@@ -350,11 +355,11 @@ def _main(argv: list[str] | None = None) -> int:
         rc = _validate_vault_dir(args.vault)
         if rc is not None:
             return rc
-        rc = _validate_page_file(args.page)
-        if rc is not None:
-            return rc
+        page_rel = _resolve_page_in_vault(args.page, args.vault)
+        if page_rel is None:
+            return 2
 
-        print(render_plan(plan_maintenance(args.page, args.vault)))
+        print(render_plan(plan_maintenance(page_rel, args.vault)))
         return 0
 
     if args.command == "inspect-vault":
@@ -637,12 +642,14 @@ def _relative_path_for_output(path: Path, root: Path) -> str:
 
 def _resolve_page_in_vault(page: Path, vault: Path) -> str | None:
     vault_root = vault.resolve()
-    page_path = page.resolve() if page.is_absolute() else (vault / page).resolve()
-    if not page_path.is_relative_to(vault_root):
-        print("outside_root", file=sys.stderr)
-        return None
-    if not page_path.exists():
-        print(f"Page does not exist: {page}", file=sys.stderr)
+    candidate = page if page.is_absolute() else vault / page
+    try:
+        page_path = contained_leaf(vault_root, candidate)
+    except VaultRootError as exc:
+        if exc.reason == "not_found":
+            print(f"not_found: Page does not exist: {page}", file=sys.stderr)
+        else:
+            print(exc.reason, file=sys.stderr)
         return None
     if not page_path.is_file():
         print(f"Page is not a file: {page}", file=sys.stderr)
