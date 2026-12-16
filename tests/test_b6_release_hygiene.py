@@ -20,15 +20,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = REPO_ROOT / "src" / "octopus_kb_compound"
 
 
-def test_pyproject_version_is_0_6_1():
+def test_pyproject_version_is_0_6_2():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.6.1"
+    assert data["project"]["version"] == "0.6.2"
 
 
 def test_package_exposes_version_from_metadata():
     assert hasattr(octopus_kb_compound, "__version__")
     assert "__version__" in octopus_kb_compound.__all__
-    assert octopus_kb_compound.__version__ == "0.6.1"
+    assert octopus_kb_compound.__version__ == "0.6.2"
 
 
 def test_cli_version_flag_outputs_version_and_exits_0(capsys):
@@ -76,11 +76,29 @@ def test_llm_and_ingest_user_agent_derived_from_version_and_no_hardcoded_0_6(mon
     assert hardcoded == [], f"hardcoded 0.6 version strings found in: {hardcoded}"
 
 
-def test_changelog_has_unreleased_0_6_1_contract_changes_milestones_and_gov_auth():
+def test_changelog_has_0_6_2_unreleased_and_0_6_1_contract_changes():
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.6.1] - Unreleased" in changelog
+    assert "## [0.6.2] - Unreleased" in changelog
+    assert "## [0.6.1] - 2026-12-16" in changelog
+    assert "Documented limitations planned for v0.6.2" not in changelog
 
-    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    sec_062 = changelog.split("## [0.6.2] - Unreleased", 1)[1].split("## [0.6.1]", 1)[0]
+    for needle in (
+        "V1",
+        "orphan_transaction:<id>.a<N>",
+        "legacy_txn_ambiguous:<id>",
+        "V2",
+        "apply_log_torn",
+        "V3",
+        "unexpected_txn_entry:<name>",
+        "V4",
+        "no planned fix",
+        "B3",
+        "B7",
+    ):
+        assert needle in sec_062, f"CHANGELOG [0.6.2] missing {needle!r}"
+
+    sec_061 = changelog.split("## [0.6.1]", 1)[1].split("## [0.6.0]", 1)[0]
     for needle in (
         "Phase 1c",
         "Phase 2a",
@@ -93,6 +111,7 @@ def test_changelog_has_unreleased_0_6_1_contract_changes_milestones_and_gov_auth
         "proposal ID",
         "Gov-auth",
         "issued_at",
+        "no planned fix",
     ):
         assert needle in sec_061, f"CHANGELOG [0.6.1] missing {needle!r}"
 
