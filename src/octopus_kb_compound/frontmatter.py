@@ -1,99 +1,96 @@
 from __future__ import annotations
 
 import textwrap
+from typing import Any
+
+import yaml
 
 from octopus_kb_compound.models import PageMeta
+from octopus_kb_compound.yamlcodec import dump_frontmatter_styled, load_frontmatter
 
 
 class FrontmatterError(ValueError):
     pass
 
 
-def _quote(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+_PLAIN_PAGE_META_KEYS = frozenset({"type", "lang", "role", "layer"})
 
 
 def render_frontmatter(meta: PageMeta) -> str:
-    lines = ["---"]
-    lines.append(f'title: "{_quote(meta.title)}"')
-    lines.append(f"type: {meta.page_type}")
-    lines.append(f"lang: {meta.lang}")
-
+    data: dict[str, Any] = {
+        "title": meta.title,
+        "type": meta.page_type,
+        "lang": meta.lang,
+    }
     if meta.role:
-        lines.append(f"role: {meta.role}")
+        data["role"] = meta.role
     if meta.layer:
-        lines.append(f"layer: {meta.layer}")
+        data["layer"] = meta.layer
     if meta.canonical_name:
-        lines.append(f'canonical_name: "{_quote(meta.canonical_name)}"')
+        data["canonical_name"] = meta.canonical_name
     if meta.status:
-        lines.append(f'status: "{_quote(meta.status)}"')
+        data["status"] = meta.status
     if meta.source_of_truth:
-        lines.append(f'source_of_truth: "{_quote(meta.source_of_truth)}"')
+        data["source_of_truth"] = meta.source_of_truth
     if meta.workflow:
-        lines.append("workflow:")
-        for item in meta.workflow:
-            lines.append(f'  - "{_quote(item)}"')
+        data["workflow"] = list(meta.workflow)
     if meta.authors:
-        lines.append("authors:")
-        for author in meta.authors:
-            lines.append(f'  - "{_quote(author)}"')
+        data["authors"] = list(meta.authors)
     if meta.aliases:
-        lines.append("aliases:")
-        for alias in meta.aliases:
-            lines.append(f'  - "{_quote(alias)}"')
+        data["aliases"] = list(meta.aliases)
     if meta.related_entities:
-        lines.append("related_entities:")
-        for entity in meta.related_entities:
-            lines.append(f'  - "{_quote(entity)}"')
+        data["related_entities"] = list(meta.related_entities)
     if meta.changelog:
-        lines.append("changelog:")
-        for entry in meta.changelog:
-            lines.append(f'  - "{_quote(entry)}"')
+        data["changelog"] = list(meta.changelog)
     if meta.publisher:
-        lines.append(f'publisher: "{_quote(meta.publisher)}"')
+        data["publisher"] = meta.publisher
     if meta.published:
-        lines.append(f'published: "{_quote(meta.published)}"')
-    if meta.tags:
-        lines.append("tags:")
-        for tag in meta.tags:
-            lines.append(f'  - "{_quote(tag)}"')
-    else:
-        lines.append("tags: []")
+        data["published"] = meta.published
+    data["tags"] = list(meta.tags) if meta.tags else []
     if meta.source_url:
-        lines.append(f'source_url: "{_quote(meta.source_url)}"')
+        data["source_url"] = meta.source_url
     if meta.source_file:
-        lines.append(f'source_file: "{_quote(meta.source_file)}"')
+        data["source_file"] = meta.source_file
     if meta.source_sha256:
-        lines.append(f'source_sha256: "{_quote(meta.source_sha256)}"')
+        data["source_sha256"] = meta.source_sha256
     if meta.original_format:
-        lines.append(f'original_format: "{_quote(meta.original_format)}"')
+        data["original_format"] = meta.original_format
     if meta.ingest_method:
-        lines.append(f'ingest_method: "{_quote(meta.ingest_method)}"')
+        data["ingest_method"] = meta.ingest_method
     if meta.images_dropped is not None:
         if isinstance(meta.images_dropped, bool):
-            lines.append(f'images_dropped: "{_quote(str(meta.images_dropped))}"')
+            data["images_dropped"] = str(meta.images_dropped)
         elif isinstance(meta.images_dropped, int):
-            lines.append(f"images_dropped: {meta.images_dropped}")
+            data["images_dropped"] = meta.images_dropped
         else:
-            lines.append(f'images_dropped: "{_quote(str(meta.images_dropped))}"')
+            data["images_dropped"] = str(meta.images_dropped)
     if meta.fetched_at:
-        lines.append(f'fetched_at: "{_quote(meta.fetched_at)}"')
+        data["fetched_at"] = meta.fetched_at
     if meta.converted_at:
-        lines.append(f'converted_at: "{_quote(meta.converted_at)}"')
+        data["converted_at"] = meta.converted_at
+
+    literal_keys: frozenset[str] = frozenset()
     if meta.summary is not None:
         summary = meta.summary.strip()
         if summary:
-            lines.append("summary: |")
-            for wrapped in textwrap.wrap(summary, width=72):
-                lines.append(f"  {wrapped}")
+            wrapped = "\n".join(textwrap.wrap(summary, width=72)) + "\n"
+            data["summary"] = wrapped
+            literal_keys = frozenset({"summary"})
         else:
-            lines.append('summary: ""')
-    lines.append("---")
-    return "\n".join(lines)
+            data["summary"] = ""
+
+    payload = dump_frontmatter_styled(
+        data,
+        quote_strings=True,
+        plain_keys=_PLAIN_PAGE_META_KEYS,
+        literal_keys=literal_keys,
+    )
+    return f"---\n{payload}---"
 
 
 def parse_document(raw: str, *, strict: bool = False) -> tuple[dict, str]:
-    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = raw[1:] if raw.startswith("\ufeff") else raw
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.startswith("---\n"):
         return {}, raw
 
@@ -111,67 +108,13 @@ def parse_document(raw: str, *, strict: bool = False) -> tuple[dict, str]:
             raise FrontmatterError("frontmatter opened but never closed")
         return {}, raw
 
-    frontmatter = _parse_frontmatter_lines(fm_lines)
+    try:
+        fm_text = ("\n".join(fm_lines) + "\n") if fm_lines else ""
+        frontmatter = load_frontmatter(fm_text)
+    except (yaml.YAMLError, ValueError) as exc:
+        if strict:
+            raise FrontmatterError(f"invalid frontmatter: {exc}") from exc
+        return {}, raw
+
     body = "\n".join(lines[end + 1 :])
     return frontmatter, body
-
-
-def _parse_frontmatter_lines(lines: list[str]) -> dict:
-    data: dict[str, object] = {}
-    current_key: str | None = None
-    current_list: list[str] | None = None
-    in_block = False
-    block_lines: list[str] = []
-
-    for line in lines:
-        if in_block:
-            if line.startswith("  "):
-                block_lines.append(line[2:])
-                continue
-            data[current_key or "summary"] = "\n".join(block_lines).strip()
-            in_block = False
-            block_lines = []
-            current_key = None
-
-        if current_list is not None:
-            if line.startswith("  - "):
-                current_list.append(_strip_value(line[4:]))
-                continue
-            data[current_key or ""] = current_list
-            current_key = None
-            current_list = None
-
-        if ":" not in line:
-            continue
-
-        key, value = line.split(":", 1)
-        key = key.strip()
-        value = value.strip()
-        if value == "|":
-            current_key = key
-            in_block = True
-            continue
-        if value == "":
-            current_key = key
-            current_list = []
-            continue
-        if value == "[]":
-            data[key] = []
-            current_key = None
-            continue
-        data[key] = _strip_value(value)
-
-    if current_list is not None and current_key is not None:
-        data[current_key] = current_list
-    if in_block and current_key is not None:
-        data[current_key] = "\n".join(block_lines).strip()
-    return data
-
-
-def _strip_value(value: str) -> str:
-    value = value.strip()
-    if value.startswith('"') and value.endswith('"'):
-        return value[1:-1].replace("\\\\", "\\").replace('\\"', '"')
-    if value.startswith("'") and value.endswith("'"):
-        return value[1:-1].replace("''", "'")
-    return value

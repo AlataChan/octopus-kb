@@ -35,6 +35,7 @@ from octopus_kb_compound.resolver import (
     stat_stamp,
     vault_relative,
 )
+from octopus_kb_compound.yamlcodec import dump_frontmatter, has_yaml_comments, load_frontmatter
 
 
 class FrontmatterNotRoundTrippableError(ValueError):
@@ -246,46 +247,6 @@ class ObsidianStore:
         )
 
 
-class _UniqueKeyBaseLoader(yaml.BaseLoader):
-    """PyYAML BaseLoader subclass that rejects duplicate or unhashable mapping keys."""
-
-    def construct_mapping(self, node, deep: bool = False):
-        if not isinstance(node, yaml.MappingNode):
-            raise yaml.constructor.ConstructorError(
-                None,
-                None,
-                f"expected a mapping node, but found {node.id}",
-                node.start_mark,
-            )
-        mapping: dict = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                hash(key)
-            except TypeError as exc:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found unacceptable key (unhashable)",
-                    key_node.start_mark,
-                ) from exc
-            if key in mapping:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {key!r}",
-                    key_node.start_mark,
-                )
-            mapping[key] = self.construct_object(value_node, deep=deep)
-        return mapping
-
-
-_UniqueKeyBaseLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _UniqueKeyBaseLoader.construct_mapping,
-)
-
-
 def read_utf8_raw(path: Path) -> str:
     """Read UTF-8 text without universal-newline translation so CRLF is preserved."""
     try:
@@ -315,66 +276,33 @@ def _split_frontmatter_raw(text: str) -> tuple[str, str]:
         pos = nl + 1
 
 
-def _has_yaml_comments(fm_text: str) -> bool:
-    block_indent: int | None = None
-    for line in fm_text.splitlines():
-        if block_indent is not None:
-            if line == "" or (len(line) - len(line.lstrip(" ")) > block_indent):
-                continue
-            block_indent = None
-
-        stripped = line.lstrip(" ")
-        if not stripped:
-            continue
-        if stripped.startswith("#"):
-            return True
-
-        in_single = False
-        in_double = False
-        escaped = False
-        for idx, ch in enumerate(line):
-            if in_double:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                continue
-            if in_single:
-                if ch == "'":
-                    in_single = False
-                continue
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
-                return True
-
-        if ":" in line:
-            _, rest = line.split(":", 1)
-            val = rest.strip()
-            if val and val[0] in ("|", ">"):
-                block_indent = len(line) - len(stripped)
-    return False
+def _typed_equal(left: object, right: object) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if list(left.keys()) != list(right.keys()):
+            return False
+        return all(_typed_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _typed_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
 
 
 def safe_add_alias_render(original: str, alias: str) -> str:
-    """Render an add_alias update and verify round-trip fidelity via PyYAML BaseLoader."""
-    if original.startswith("\ufeff"):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    """Render an add_alias update through yamlcodec while refusing YAML comments."""
+    has_bom = original.startswith("\ufeff")
+    raw_text = original[1:] if has_bom else original
 
-    orig_fm_text, orig_body = _split_frontmatter_raw(original)
-    if _has_yaml_comments(orig_fm_text):
+    orig_fm_text, orig_body = _split_frontmatter_raw(raw_text)
+    if has_yaml_comments(orig_fm_text):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     try:
-        orig_fm = yaml.load(orig_fm_text, Loader=_UniqueKeyBaseLoader)
-    except yaml.YAMLError as exc:
+        orig_fm = load_frontmatter(orig_fm_text)
+    except (yaml.YAMLError, ValueError) as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
-    if not isinstance(orig_fm, dict):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     orig_aliases = orig_fm.get("aliases")
     if orig_aliases is None:
@@ -385,81 +313,30 @@ def safe_add_alias_render(original: str, alias: str) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
     expected_aliases = list(old_aliases) if alias in old_aliases else [*old_aliases, alias]
 
-    parsed_fm, _ = parse_document(original)
-    for key, orig_val in orig_fm.items():
-        if (
-            isinstance(orig_val, str)
-            and orig_val.endswith("\n")
-            and isinstance(parsed_fm.get(key), str)
-            and parsed_fm[key] + "\n" == orig_val
-        ):
-            parsed_fm[key] = orig_val
+    updated_fm = dict(orig_fm)
+    updated_fm["aliases"] = list(expected_aliases)
 
-    aliases = parsed_fm.get("aliases")
-    if not isinstance(aliases, list):
-        aliases = []
-    if alias not in aliases:
-        aliases.append(alias)
-    parsed_fm["aliases"] = aliases
+    prefix = "\ufeff" if has_bom else ""
+    candidate = f"{prefix}---\n{dump_frontmatter(updated_fm)}---\n{orig_body}"
 
-    candidate = f"---\n{_render_yaml_floor(parsed_fm)}---\n{orig_body}"
-
-    cand_fm_text, cand_body = _split_frontmatter_raw(candidate)
+    cand_raw = candidate[1:] if has_bom else candidate
+    cand_fm_text, cand_body = _split_frontmatter_raw(cand_raw)
     try:
-        cand_fm = yaml.load(cand_fm_text, Loader=_UniqueKeyBaseLoader)
-    except yaml.YAMLError as exc:
+        cand_fm = load_frontmatter(cand_fm_text)
+    except (yaml.YAMLError, ValueError) as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
-    if not isinstance(cand_fm, dict):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     if cand_body.encode("utf-8") != orig_body.encode("utf-8"):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
-    if cand_fm.get("aliases") != expected_aliases:
+    if not _typed_equal(cand_fm.get("aliases"), expected_aliases):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     orig_other = {k: v for k, v in orig_fm.items() if k != "aliases"}
     cand_other = {k: v for k, v in cand_fm.items() if k != "aliases"}
-    if cand_other != orig_other:
+    if not _typed_equal(cand_other, orig_other):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     return candidate
-
-
-def _render_page(frontmatter: dict, body: str) -> str:
-    payload = _render_yaml_floor(frontmatter)
-    if body and not body.endswith("\n"):
-        body += "\n"
-    return f"---\n{payload}---\n{body}"
-
-
-def _render_yaml_floor(frontmatter: dict) -> str:
-    lines: list[str] = []
-    for key, value in frontmatter.items():
-        if value is None:
-            continue
-        if isinstance(value, list):
-            if not value:
-                lines.append(f"{key}: []")
-            else:
-                lines.append(f"{key}:")
-                for item in value:
-                    lines.append(f"  - {_quote_scalar(item)}")
-            continue
-        text = str(value)
-        if "\n" in text:
-            body_text = text[:-1] if text.endswith("\n") else text
-            lines.append(f"{key}: |")
-            for subline in body_text.split("\n"):
-                lines.append(f"  {subline}" if subline else "")
-            continue
-        lines.append(f"{key}: {_quote_scalar(text)}")
-    return "\n".join(lines) + "\n"
-
-
-def _quote_scalar(value) -> str:
-    text = str(value)
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
 
 
 _HARDLINK_FALLBACK_ERRNOS = frozenset(
