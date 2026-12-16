@@ -94,6 +94,43 @@ _AUTH_SCHEME_RE = re.compile(
 _SECRET_RES = (_PRIVATE_KEY_RE, _API_KEY_RE, _GITHUB_TOKEN_RE, _AWS_KEY_RE, _AUTH_SCHEME_RE)
 
 
+_URL_RE = re.compile(r"https?://(?:\?<redacted>|[^\s\"'<>])+", re.IGNORECASE)
+
+
+def sanitize_endpoint(endpoint: str) -> str:
+    """Return ``scheme://host[:port]/path`` without userinfo and with query redacted."""
+    text = str(endpoint or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlparse(text)
+        port = parsed.port
+    except ValueError:
+        return "<redacted-endpoint>"
+    host = parsed.hostname
+    if not parsed.scheme or not host:
+        return "<redacted-endpoint>"
+    host_display = f"[{host}]" if ":" in host else host
+    netloc = f"{host_display}:{port}" if port is not None else host_display
+    query = "?<redacted>" if parsed.query else ""
+    return f"{parsed.scheme}://{netloc}{parsed.path}{query}"
+
+
+def sanitize_diagnostic(text: str, *, max_chars: int | None = None) -> str:
+    """Sanitize URLs and redact secrets/PII in diagnostic text."""
+    def _replace_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        stripped = raw.rstrip("),.;")
+        suffix = raw[len(stripped):]
+        return sanitize_endpoint(stripped) + suffix
+
+    cleaned = _URL_RE.sub(_replace_url, str(text or ""))
+    cleaned, _ = scan_text(cleaned, "enforce")
+    if max_chars is not None:
+        cleaned = " ".join(cleaned.split())[:max_chars]
+    return cleaned
+
+
 class PolicyError(ValueError):
     """Invalid model policy configuration."""
 
@@ -232,11 +269,7 @@ class Policy:
         accounting = entry.get("accounting")
         if not isinstance(accounting, dict) or not accounting or accounting.get("byte_bounded") is not True:
             return Decision(False, "accounting_unavailable", "accounting_unavailable")
-        default_mode = (
-            "observe"
-            if _is_loopback_endpoint(str(entry.get("base_url") or endpoint))
-            else "enforce"
-        )
+        default_mode = "observe" if _is_loopback_endpoint(endpoint) else "enforce"
         explicit_mode = _validate_text_f4_mode(entry.get("text_f4"), allow_none=True)
         mode = default_mode if explicit_mode is None else explicit_mode
         redacted: list[str] = []
@@ -248,13 +281,10 @@ class Policy:
         return Decision(True, "allowed", hits=hits, texts=tuple(redacted), accounting=dict(accounting))
 
     def _entry(self, endpoint: str, model: str, endpoint_name: str | None) -> dict | None:
-        if endpoint_name is not None:
-            for entry in self.endpoints:
-                if entry.get("name") == endpoint_name:
-                    return entry
-            return None
         wanted = endpoint.rstrip("/")
         for entry in self.endpoints:
+            if endpoint_name is not None and entry.get("name") != endpoint_name:
+                continue
             if str(entry.get("base_url", "")).rstrip("/") == wanted and entry.get("model") == model:
                 return entry
         return None

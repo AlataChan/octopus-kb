@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel
 
 from octopus_kb_compound import __version__
+from octopus_kb_compound.controls import sanitize_diagnostic, sanitize_endpoint
 
 
 _sleep = time.sleep
@@ -52,8 +53,16 @@ class LLMInvalidOutputError(LLMError):
 class _NonJsonBody:
     """Marker returned by transport when an HTTP response body is not a JSON object."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, content_type: str = "") -> None:
         self.text = text
+        self.content_type = content_type
+
+
+def _extract_content_type(raw: str) -> str:
+    media_type = str(raw or "").split(";", 1)[0].strip()
+    if not media_type:
+        return ""
+    return sanitize_diagnostic(media_type, max_chars=64)
 
 
 Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, Any]]
@@ -64,12 +73,13 @@ def _default_transport() -> Transport:
         if method.upper() != "POST":
             raise ValueError(f"Unsupported method: {method}")
         response = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+        content_type = _extract_content_type(response.headers.get("content-type", ""))
         try:
             payload = response.json()
         except ValueError:
-            return response.status_code, _NonJsonBody(response.text)
+            return response.status_code, _NonJsonBody(response.text, content_type=content_type)
         if not isinstance(payload, dict):
-            return response.status_code, _NonJsonBody(response.text)
+            return response.status_code, _NonJsonBody(response.text, content_type=content_type)
         return response.status_code, payload
 
     return _call
@@ -138,18 +148,26 @@ class ChatClient:
             try:
                 status, response_json = self._transport(method, url, headers, body, self.timeout)
             except httpx.HTTPError as exc:
-                last_error = exc
+                safe_url = sanitize_endpoint(url)
+                detail = sanitize_diagnostic(str(exc), max_chars=200)
+                err_msg = f"LLM request to {safe_url} failed ({type(exc).__name__})"
+                if detail:
+                    err_msg = f"{err_msg}: {detail}"
+                last_error = LLMNetworkError(err_msg)
                 if attempt == attempts - 1:
-                    raise LLMNetworkError(str(exc)) from exc
+                    raise last_error from exc
                 _sleep(_retry_delay(attempt))
                 continue
             except json.JSONDecodeError as exc:
-                raise LLMError(f"LLM returned non-JSON response: {exc}") from exc
+                detail = sanitize_diagnostic(str(exc), max_chars=200)
+                raise LLMError(f"LLM returned non-JSON response: {detail}") from exc
 
             if isinstance(response_json, _NonJsonBody) or not isinstance(response_json, dict):
                 raw_text = response_json.text if isinstance(response_json, _NonJsonBody) else str(response_json)
-                snippet = " ".join(raw_text.split())[:200]
-                msg = f"LLM HTTP {status} returned non-JSON response"
+                content_type = response_json.content_type if isinstance(response_json, _NonJsonBody) else ""
+                snippet = sanitize_diagnostic(raw_text, max_chars=200)
+                ct_part = f" ({content_type})" if content_type else ""
+                msg = f"LLM HTTP {status}{ct_part} returned non-JSON response"
                 if snippet:
                     msg = f"{msg}: {snippet}"
                 if status >= 500:
@@ -204,10 +222,13 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
 def _error_message(response_json: dict, status: int) -> str:
     error = response_json.get("error")
     if isinstance(error, dict):
-        return str(error.get("message") or error)
-    if error:
-        return str(error)
-    return f"LLM request failed with HTTP {status}"
+        raw = str(error.get("message") or error)
+    elif error:
+        raw = str(error)
+    else:
+        return f"LLM request failed with HTTP {status}"
+    sanitized = sanitize_diagnostic(raw, max_chars=200)
+    return sanitized or f"LLM request failed with HTTP {status}"
 
 
 def _retry_delay(attempt: int) -> float:

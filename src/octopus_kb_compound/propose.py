@@ -22,6 +22,8 @@ from octopus_kb_compound.controls import (
     load_budget,
     load_policy,
     request_digest,
+    sanitize_diagnostic,
+    sanitize_endpoint,
 )
 from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
@@ -378,7 +380,11 @@ def _request_proposal_json(
         _write_rejection(
             vault,
             "llm_non_json",
-            {"reason": "llm_non_json", "last_output": last_output, "attempts": 2},
+            {
+                "reason": "llm_non_json",
+                "last_output": sanitize_diagnostic(last_output, max_chars=200),
+                "attempts": 2,
+            },
         )
         raise ProposeRuntimeError("LLM returned non-JSON output")
     raise ProposeRuntimeError("LLM returned non-JSON output")
@@ -500,9 +506,10 @@ def _controlled_send(
             raise
         budget.settle(reservation, _observed_usage(response, reservation))
         if response.model != model:
-            snippet = _allowlist_snippet(profile_name, endpoint, response.model)
+            safe_endpoint = sanitize_endpoint(endpoint)
+            snippet = _allowlist_snippet(profile_name, safe_endpoint, response.model)
             raise LLMError(
-                f"served_model_mismatch: profile '{profile_name}' ({endpoint}) requested model "
+                f"served_model_mismatch: profile '{profile_name}' ({safe_endpoint}) requested model "
                 f"'{model}', but the provider served '{response.model}'. "
                 f"To allow the served model, update the profile's model to '{response.model}' "
                 f"and allowlist it via OCTOPUS_KB_MODEL_POLICY='{snippet}'"
@@ -573,11 +580,12 @@ def _observed_usage(response, reserved: Reservation) -> Reservation | None:
 
 
 def _allowlist_snippet(profile_name: str, endpoint: str, model: str) -> str:
+    safe_endpoint = sanitize_endpoint(endpoint).rstrip("/")
     doc = {
         "endpoints": [
             {
                 "name": profile_name,
-                "base_url": endpoint.rstrip("/"),
+                "base_url": safe_endpoint,
                 "model": model,
                 "accounting": {
                     "byte_bounded": True,
@@ -599,15 +607,16 @@ def _policy_denial_message(
     endpoint: str,
     model: str,
 ) -> str:
-    snippet = _allowlist_snippet(profile_name, endpoint, model)
+    safe_endpoint = sanitize_endpoint(endpoint)
+    snippet = _allowlist_snippet(profile_name, safe_endpoint, model)
     if disposition == "accounting_unavailable":
         return (
-            f"accounting_unavailable: profile '{profile_name}' ({endpoint} / {model}) "
+            f"accounting_unavailable: profile '{profile_name}' ({safe_endpoint} / {model}) "
             f"is missing byte-bounded accounting in OCTOPUS_KB_MODEL_POLICY. "
             f"To allow this pair, set OCTOPUS_KB_MODEL_POLICY='{snippet}'"
         )
     return (
-        f"policy_denied: profile '{profile_name}' ({endpoint} / {model}) "
+        f"policy_denied: profile '{profile_name}' ({safe_endpoint} / {model}) "
         f"is not allowlisted in OCTOPUS_KB_MODEL_POLICY. "
         f"To allow this pair, set OCTOPUS_KB_MODEL_POLICY='{snippet}'"
     )
@@ -633,8 +642,10 @@ def _defer(
         "source": {"kind": "propose", "path": source_path},
         "status": "deferred",
     }
-    if diagnostic:
-        payload["diagnostic"] = diagnostic
+    safe_diagnostic = sanitize_diagnostic(diagnostic) if diagnostic else None
+    safe_message = sanitize_diagnostic(message) if message else None
+    if safe_diagnostic:
+        payload["diagnostic"] = safe_diagnostic
     target = directory / f"{proposal_id}.json"
     atomic_write_bytes(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     fsync_dir(directory)
@@ -642,7 +653,7 @@ def _defer(
         reason,
         measured_size,
         target.relative_to(vault.resolve()).as_posix(),
-        message=message,
+        message=safe_message,
     )
 
 
