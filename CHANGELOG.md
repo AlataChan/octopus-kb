@@ -8,6 +8,16 @@
 - **Unified wikilink parser & path-first resolution (`links.py`, T2):** Added `WikiLink` and `parse_wikilinks` with Markdown fenced (`` ``` `` / `~~~`) and inline code stripping across all consumers (`lint`, `suggest-links`, `neighbors`, `impact`, `retrieve`, `export`, `lookup`, and `store`). Explicit vault-relative path targets resolve first, with title/alias resolution applied only when unambiguous (fixing R11.1–4). `#heading`/`^block` fragments resolve the page part only (with `[[#h]]`/`[[#^b]]` treated as same-page anchors); non-`.md` embeds (`![[x.png]]`) are checked by vault-relative path or unique basename in the vault, otherwise reporting `BROKEN_LINK` as a missing embed. `normalize_page_name` preserves `+` and `#` so `C++`, `C#`, and `C` stay distinct without collision. `suggest-links` applies ASCII word boundaries only on ASCII word edges so aliases match inside running CJK text.
 - **Filename safety & `ingest-file` size limit (T3):** Generated slugs and filenames (ingest titles, URL slugs, and `create_page` paths) are capped at **120 UTF-8 bytes**, truncating on a character boundary with `-<sha256[:8]>` when truncated while leaving short names unchanged. `ingest-file` reads `ingest.max_file_bytes` from `.octopus-kb/config.toml` (default **64 MiB** / `67108864` bytes) and refuses larger files before conversion with `ingest_file_too_large:<bytes>><limit>`.
 
+### Fixed
+
+- **Legacy recovery superseding & apply-log attempt validation (v0.6.2 carry-overs, T4):**
+  - Pending legacy recovery now refuses without modifying the vault (`legacy_txn_superseded:<id>@a<N>`) whenever any later attempt's audit for the same proposal ID is already visible and closed (`applied`, `rolled_back`, or `rolled_back_with_conflicts`). (Simultaneous `pending` + `applied` audits continue to refuse at history validation with `audit_history_conflict:<id>`.)
+  - Matching `applied` rows in `.octopus-kb/apply-log.jsonl` whose `attempt` field is present but not a positive integer (e.g., string, float, zero, negative, `null`, or boolean) now refuse without modifying the vault (`apply_log_invalid_attempt:<id>`). Historical rows with an absent `attempt` field remain compatible and count as attempt `1`.
+
+### Known limitations
+
+- **Incomplete synced replicas without local later evidence:** Finish syncing all replicas before recovering an older vault. While visible later closed attempts (`legacy_txn_superseded:<id>@a<N>`) and malformed `attempt` fields on matching `applied` log rows (`apply_log_invalid_attempt:<id>`) are now refused in v0.7.0, recovery still judges only the evidence present locally: if both later audits and the `apply-log.jsonl` entry are missing (`missing`, `empty`, or `lagging` log), an older `pending` legacy audit can still roll that page back (the displaced bytes remain in `.octopus-kb/legacy-quarantine/<id>.<n>/new/`). See [docs/recovery.md](docs/recovery.md).
+
 ## [0.6.2] - 2026-12-16
 
 ### Fixed

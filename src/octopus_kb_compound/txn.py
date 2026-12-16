@@ -15,7 +15,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from octopus_kb_compound import audit
 from octopus_kb_compound.adapters.base import PreparedWrite
@@ -229,32 +229,82 @@ def _legacy_txn_evidence_missing_error(root: Path, proposal_id: str) -> Validate
     )
 
 
-def _legacy_txn_superseded_error(root: Path, proposal_id: str, attempt: int) -> ValidateInputError:
+def _legacy_txn_superseded_error(
+    root: Path,
+    proposal_id: str,
+    attempt: int,
+    *,
+    detail: str | None = None,
+) -> ValidateInputError:
     q_hint = _quarantine_hint(root, proposal_id)
+    reason = (
+        detail
+        if detail is not None
+        else f"apply-log.jsonl already records {proposal_id} attempt {attempt} as applied in {root}"
+    )
     return ValidateInputError(
         f"legacy_txn_superseded:{proposal_id}@a{attempt} "
-        f"(apply-log.jsonl already records {proposal_id} attempt {attempt} as applied in {root}; "
-        f"let replicas finish syncing, then recover again{q_hint}; see {_RECOVERY_GUIDE})"
+        f"({reason}; let replicas finish syncing, then recover again{q_hint}; see {_RECOVERY_GUIDE})"
     )
 
 
-def _check_legacy_txn_not_superseded(root: Path, proposal_id: str, attempt_num: int) -> None:
-    """Refuse pending legacy bare-folder recovery when ``apply-log.jsonl`` already records an applied attempt >= ``attempt_num``."""
-    superseding: int | None = None
+def _applied_log_row_attempt(item: dict[str, Any], proposal_id: str) -> int:
+    """Return the validated positive-integer attempt for a matching ``applied`` log row.
+
+    An absent ``attempt`` field stays compatible with historical logs (attempt 1).
+    A present field that is not a positive integer refuses with ``apply_log_invalid_attempt:<id>``.
+    """
+    if "attempt" not in item:
+        return 1
+    raw_att = item["attempt"]
+    if isinstance(raw_att, bool) or not isinstance(raw_att, int) or raw_att <= 0:
+        raise ValidateRuntimeError(f"apply_log_invalid_attempt:{proposal_id}")
+    return raw_att
+
+
+def _check_legacy_txn_not_superseded(
+    root: Path,
+    proposal_id: str,
+    attempt_num: int,
+    attempts_map: Mapping[int, tuple[Path, dict[str, Any]]] | None = None,
+) -> None:
+    """Refuse pending legacy recovery when a later closed audit or applied log supersedes it."""
+    later_closed_att: int | None = None
+    later_closed_status: str | None = None
+    if attempts_map is not None:
+        for att, (_, data) in sorted(attempts_map.items()):
+            if att <= attempt_num:
+                continue
+            att_status = data.get("status")
+            if (
+                att_status in ("applied", "rolled_back", "rolled_back_with_conflicts")
+                and not bool(data.get("cleanup_pending", False))
+            ):
+                later_closed_att = att
+                later_closed_status = str(att_status)
+
+    superseding_log: int | None = None
     for item in read_apply_log(root):
         if item.get("proposal_id") != proposal_id or item.get("outcome") != "applied":
             continue
-        raw_att = item.get("attempt")
-        if raw_att is None:
-            logged_att = 1
-        elif isinstance(raw_att, int) and not isinstance(raw_att, bool):
-            logged_att = raw_att
-        else:
-            continue
-        if logged_att >= attempt_num and (superseding is None or logged_att > superseding):
-            superseding = logged_att
-    if superseding is not None:
-        raise _legacy_txn_superseded_error(root, proposal_id, superseding)
+        logged_att = _applied_log_row_attempt(item, proposal_id)
+        if logged_att >= attempt_num and (superseding_log is None or logged_att > superseding_log):
+            superseding_log = logged_att
+
+    if later_closed_att is not None and (
+        superseding_log is None or later_closed_att >= superseding_log
+    ):
+        raise _legacy_txn_superseded_error(
+            root,
+            proposal_id,
+            later_closed_att,
+            detail=(
+                f"later attempt {later_closed_att} for {proposal_id} is already visible "
+                f"and closed ({later_closed_status}) in {root}"
+            ),
+        )
+    if superseding_log is not None:
+        raise _legacy_txn_superseded_error(root, proposal_id, superseding_log)
 
 
 def _fsync_legacy_quarantine_parents(root: Path) -> None:
@@ -1167,12 +1217,16 @@ def _apply_log_has_record(
     attempt: object,
     outcome: str,
 ) -> bool:
-    return any(
-        item.get("proposal_id") == proposal_id
-        and item.get("outcome") == outcome
-        and item.get("attempt") == attempt
-        for item in read_apply_log(root)
-    )
+    for item in read_apply_log(root):
+        if item.get("proposal_id") != proposal_id or item.get("outcome") != outcome:
+            continue
+        if outcome == "applied":
+            logged_att = _applied_log_row_attempt(item, proposal_id)
+            if logged_att == attempt:
+                return True
+        elif item.get("attempt") == attempt:
+            return True
+    return False
 
 
 def _cleanup_conflicting_txn_dir(
@@ -1779,8 +1833,9 @@ def recover_locked(
     verified_backups: dict[str, bytes] = {}
     preflight_conflicts: set[str] = set()
     try:
+        if is_legacy_bare_txn or is_legacy_dir:
+            _check_legacy_txn_not_superseded(root, proposal_id, attempt_num, attempts_map)
         if is_legacy_bare_txn:
-            _check_legacy_txn_not_superseded(root, proposal_id, attempt_num)
             _verify_legacy_txn_ownership(
                 root,
                 txn_dir,
