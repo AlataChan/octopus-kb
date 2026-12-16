@@ -38,7 +38,7 @@ def _load(path: Path) -> dict:
 def _conflict_fixture(tmp_path: Path):
     v, k, p = _start(tmp_path)
     f = _fail(v, p)
-    tree = k / "txn" / "p1"
+    tree = k / "txn" / "p1.a1"
     (v / "wiki" / "LOG.md").write_bytes(b"editor")
     with patch.object(txn, "_cleanup_rollback_txn_dir", side_effect=OSError("pause cleanup")):
         r = a.recover_proposal("p1", v)
@@ -87,7 +87,7 @@ def test_second_proposal_refused_while_first_pending_then_applies_after_recover(
     assert dry.open_transaction is not None
     assert dry.open_transaction["proposal_id"] == "p1"
     assert dry.open_transaction["status"] == "pending"
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
     assert _load(k / "audit" / "p1.a1.json")["status"] == "pending"
 
     # inbox --list reports the open transaction without acting on it

@@ -30,7 +30,6 @@ from octopus_kb_compound.lineage import record_apply
 from octopus_kb_compound.proposals import (
     ValidateInputError,
     ValidateRuntimeError,
-    safe_proposal_id,
 )
 from octopus_kb_compound.resolver import (
     VaultRootError,
@@ -125,11 +124,19 @@ def audit_status_result(
     )
 
 
-def _orphan_txn_error(root: Path, proposal_id: str) -> ValidateInputError:
+def _orphan_txn_error(root: Path, txn_name: str) -> ValidateInputError:
     return ValidateInputError(
-        f"orphan_transaction:{proposal_id} "
-        f"(unexplained .octopus-kb/txn/{proposal_id} without matching audit record in {root}; "
+        f"orphan_transaction:{txn_name} "
+        f"(unexplained .octopus-kb/txn/{txn_name} without matching audit record in {root}; "
         f"inspect backup/new evidence before restoring its audit record or archiving it manually)"
+    )
+
+
+def _legacy_txn_ambiguous_error(root: Path, proposal_id: str) -> ValidateInputError:
+    return ValidateInputError(
+        f"legacy_txn_ambiguous:{proposal_id} "
+        f"(legacy .octopus-kb/txn/{proposal_id} cannot be uniquely matched to a single "
+        f"non-terminal audit record in {root}; inspect backup/new evidence and archive it manually)"
     )
 
 
@@ -145,6 +152,8 @@ def require_no_open_transaction(root: Path) -> None:
         oid = open_txn["proposal_id"]
         if open_txn.get("status") == "orphan":
             raise _orphan_txn_error(root, oid)
+        if open_txn.get("status") == "legacy_txn_ambiguous":
+            raise _legacy_txn_ambiguous_error(root, oid)
         raise ValidateInputError(
             f"vault_has_open_transaction:{oid} "
             f"(status={open_txn['status']}; run {audit.format_recover_cmd(root, oid)} first)"
@@ -580,7 +589,8 @@ def assert_deletable(
     expected_kind = "staging" if is_legacy_dir else "txn"
     if len(txn_parts) != 3 or txn_parts[0] != ".octopus-kb" or txn_parts[1] != expected_kind:
         raise ValidateInputError(f"invalid_staging_path: {txn_dir}")
-    safe_proposal_id(txn_parts[2])
+    if not audit.is_valid_txn_folder_name(txn_parts[2], allow_attempt=not is_legacy_dir):
+        raise ValidateInputError(f"invalid_staging_path: {txn_dir}")
 
     norm_modified, norm_created, _, protected_cf = _normalize_ledger_paths(
         ledger_modified, ledger_created, conflicting_paths
@@ -884,10 +894,12 @@ def _cleanup_rollback_txn_dir(
     modified: list[str],
     created: list[str],
     conflicting_paths: set[str],
+    txn_dir: Path | None = None,
 ) -> None:
     """Clean up staging/txn files after rollback, retaining backups for conflicting paths."""
-    kind = "staging" if is_legacy_dir else "txn"
-    txn_dir = root / ".octopus-kb" / kind / proposal_id
+    if txn_dir is None:
+        kind = "staging" if is_legacy_dir else "txn"
+        txn_dir = root / ".octopus-kb" / kind / proposal_id
     if conflicting_paths:
         if txn_dir.is_dir():
             _cleanup_conflicting_txn_dir(
@@ -906,7 +918,7 @@ def _run_terminal_cleanup(
     proposal_id: str,
 ) -> bool:
     """Validate terminal audit + paths and execute cleanup; return ``cleanup_pending``."""
-    audit._validate_audit_record(audit_path, entry)
+    _, attempt_num, _, _ = audit._validate_audit_record(audit_path, entry)
     status = str(entry.get("status"))
     if status not in ("applied", "rolled_back", "rolled_back_with_conflicts"):
         raise ValidateRuntimeError(f"audit_malformed:{audit_path.name}")
@@ -924,7 +936,9 @@ def _run_terminal_cleanup(
         if status == "rolled_back_with_conflicts"
         else set()
     )
-    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(root, proposal_id, entry.get("staging_path"))
+    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(
+        root, proposal_id, entry.get("staging_path"), attempt_num=attempt_num
+    )
     norm_modified, norm_created, _, _ = _validate_recovery_paths(
         root, txn_dir, modified, created, conflicting_paths=conflicting_paths
     )
@@ -963,6 +977,7 @@ def _run_terminal_cleanup(
                 modified=norm_modified,
                 created=norm_created,
                 conflicting_paths=conflicting_paths,
+                txn_dir=txn_dir,
             )
         audit.mark_cleanup_done(audit_path)
     except (ValidateInputError, ValidateRuntimeError):
@@ -1013,11 +1028,12 @@ def execute_apply_txn(
     written_new: list[str] = []
     pending_published = False
     try:
+        txn_name = audit.txn_dir_name(proposal_id, attempt_num)
         txn_root = require_control_dir(root, "txn", create=True, sync_parent=True)
-        check_casefold_dir_collision(txn_root, proposal_id)
-        txn_dir = require_control_dir(root, "txn", proposal_id, create=False)
+        check_casefold_dir_collision(txn_root, txn_name)
+        txn_dir = require_control_dir(root, "txn", txn_name, create=False)
         if txn_dir.exists():
-            raise _orphan_txn_error(root, proposal_id)
+            raise _orphan_txn_error(root, txn_name)
 
         preflight_prepared = prepared is not None
         if prepared is None:
@@ -1060,11 +1076,11 @@ def execute_apply_txn(
         try:
             os.mkdir(txn_dir)
         except FileExistsError as exc:
-            raise _orphan_txn_error(root, proposal_id) from exc
+            raise _orphan_txn_error(root, txn_name) from exc
         owned_txn_dir = txn_dir
         fsync_dir(txn_root)
-        backup_dir = require_control_dir(root, "txn", proposal_id, "backup", create=True, sync_parent=True)
-        new_dir = require_control_dir(root, "txn", proposal_id, "new", create=True, sync_parent=True)
+        backup_dir = require_control_dir(root, "txn", txn_name, "backup", create=True, sync_parent=True)
+        new_dir = require_control_dir(root, "txn", txn_name, "new", create=True, sync_parent=True)
 
         file_hashes: dict[str, dict[str, str | None]] = {}
         for rel_path, content in prepared.content_by_path.items():
@@ -1241,6 +1257,52 @@ def _preflight_created_paths(
     return plan
 
 
+def _check_orphan_or_ambiguous_txn_for_proposal(
+    root: Path,
+    proposal_id: str,
+    attempts_map: dict[int, tuple[Path, dict[str, Any]]],
+) -> None:
+    """Refuse if ``.octopus-kb/txn/`` has an orphan attempt folder or ambiguous legacy folder for ``proposal_id``."""
+    txn_root = require_control_dir(root, "txn", create=False)
+    try:
+        scanner = os.scandir(txn_root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValidateRuntimeError(str(exc)) from exc
+    with scanner as it:
+        entries = sorted(it, key=lambda item: item.name)
+
+    want_cf = proposal_id.casefold()
+    audit_tuples = {
+        att: (p, str(d["status"]), bool(d.get("cleanup_pending", False)), d)
+        for att, (p, d) in attempts_map.items()
+    }
+    for entry in entries:
+        name = entry.name
+        est = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(est.st_mode):
+            raise ValidateInputError(
+                f"control_tree_unsafe:.octopus-kb/txn/{name} "
+                f"(control_dir_symlink:.octopus-kb/txn/{name})"
+            )
+        kind, base_id, att = audit.parse_txn_dir_name(name)
+        if kind in ("attempt", "attempt_casefold") and base_id.casefold() == want_cf:
+            if base_id != proposal_id or kind == "attempt_casefold":
+                raise ValidateInputError("proposal_id_casefold_collision")
+            assert att is not None
+            rec = attempts_map.get(att)
+            if rec is None or rec[1].get("staging_path") != f".octopus-kb/txn/{name}":
+                raise _orphan_txn_error(root, name)
+        elif kind == "legacy" and base_id.casefold() == want_cf:
+            if base_id != proposal_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            if not attempts_map:
+                raise _orphan_txn_error(root, proposal_id)
+            if not audit._legacy_txn_owner_ok(proposal_id, audit_tuples):
+                raise _legacy_txn_ambiguous_error(root, proposal_id)
+
+
 def recover_locked(
     root: Path,
     proposal_id: str,
@@ -1249,26 +1311,28 @@ def recover_locked(
 ) -> ApplyResult:
     """Recover a pending proposal transaction per-path under the vault lock."""
     try:
+        attempts_map = audit.proposal_audit_attempts(root, proposal_id)
         audit_path = audit.find_entry(root, proposal_id)
     except (ValidateInputError, ValidateRuntimeError):
         raise
     except OSError as exc:
         raise ValidateRuntimeError(str(exc)) from exc
     if audit_path is None:
-        txn_root = require_control_dir(root, "txn", create=False)
-        check_casefold_dir_collision(txn_root, proposal_id)
-        orphan_dir = require_control_dir(root, "txn", proposal_id, create=False)
-        if orphan_dir.exists():
-            raise _orphan_txn_error(root, proposal_id)
+        _check_orphan_or_ambiguous_txn_for_proposal(root, proposal_id, attempts_map)
         return ApplyResult(status="nothing_to_recover")
     entry = _read_audit_entry(audit_path)
     status = entry.get("status")
     if status in ("applied", "rolled_back", "rolled_back_with_conflicts"):
+        if not entry.get("cleanup_pending"):
+            _check_orphan_or_ambiguous_txn_for_proposal(root, proposal_id, attempts_map)
         return reconcile_terminal_cleanup(root, audit_path, entry, proposal_id)
     if status != "pending":
         return ApplyResult(status="nothing_to_recover", audit_path=_rel(audit_path, root))
 
-    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(root, proposal_id, entry.get("staging_path"))
+    attempt_num = audit.entry_attempt(audit_path)
+    txn_dir, is_legacy_dir = _resolve_recovery_txn_dir(
+        root, proposal_id, entry.get("staging_path"), attempt_num=attempt_num
+    )
     backup = txn_dir / "backup"
 
     modified = entry.get("modified", [])
@@ -1458,23 +1522,48 @@ def _path_write_boundary_error(vault: Path, target: str) -> str | None:
     return None
 
 
-def _resolve_recovery_txn_dir(root: Path, proposal_id: str, raw_staging: object) -> tuple[Path, bool]:
-    expected_txn = f".octopus-kb/txn/{proposal_id}"
-    expected_legacy = f".octopus-kb/staging/{proposal_id}"
-    if raw_staging == expected_legacy:
+def _resolve_recovery_txn_dir(
+    root: Path,
+    proposal_id: str,
+    raw_staging: object,
+    *,
+    attempt_num: int | None = None,
+) -> tuple[Path, bool]:
+    expected_attempt_txn = (
+        f".octopus-kb/txn/{audit.txn_dir_name(proposal_id, attempt_num)}"
+        if attempt_num is not None
+        else None
+    )
+    expected_legacy_txn = f".octopus-kb/txn/{proposal_id}"
+    expected_legacy_staging = f".octopus-kb/staging/{proposal_id}"
+    if raw_staging == expected_legacy_staging:
         is_legacy = True
         kind = "staging"
-    elif raw_staging == expected_txn:
+        folder = proposal_id
+    elif expected_attempt_txn is not None and raw_staging == expected_attempt_txn:
         is_legacy = False
         kind = "txn"
+        folder = audit.txn_dir_name(proposal_id, attempt_num)
+    elif raw_staging == expected_legacy_txn:
+        attempts_map = audit.proposal_audit_attempts(root, proposal_id)
+        non_terminal = [
+            att
+            for att, (_, data) in attempts_map.items()
+            if data.get("status") == "pending" or bool(data.get("cleanup_pending", False))
+        ]
+        if len(non_terminal) != 1 or (attempt_num is not None and non_terminal[0] != attempt_num):
+            raise _legacy_txn_ambiguous_error(root, proposal_id)
+        is_legacy = False
+        kind = "txn"
+        folder = proposal_id
     else:
         raise ValidateInputError(f"invalid_staging_path: {raw_staging!r}")
 
     base = require_control_dir(root, kind, create=False)
-    check_casefold_dir_collision(base, proposal_id)
-    txn_dir = require_control_dir(root, kind, proposal_id, create=False)
-    backup_dir = require_control_dir(root, kind, proposal_id, "backup", create=False)
-    new_dir = require_control_dir(root, kind, proposal_id, "new", create=False)
+    check_casefold_dir_collision(base, folder)
+    txn_dir = require_control_dir(root, kind, folder, create=False)
+    backup_dir = require_control_dir(root, kind, folder, "backup", create=False)
+    new_dir = require_control_dir(root, kind, folder, "new", create=False)
     if is_legacy:
         vault_real = root.resolve()
         if backup_dir.exists():

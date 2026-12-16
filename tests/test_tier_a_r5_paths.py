@@ -37,7 +37,7 @@ def _load(path: Path) -> dict:
 def _conflict_fixture(tmp_path: Path):
     v, k, p = _start(tmp_path)
     f = _fail(v, p)
-    tree = k / "txn" / "p1"
+    tree = k / "txn" / "p1.a1"
     (v / "wiki" / "LOG.md").write_bytes(b"editor")
     with patch.object(txn, "_cleanup_rollback_txn_dir", side_effect=OSError("pause cleanup")):
         r = a.recover_proposal("p1", v)
@@ -153,7 +153,7 @@ def test_ledger_canonical_alias_refuses_and_keeps_evidence(tmp_path):
     """F3: two ledger entries collapsing to the same canonical path refuse with ledger_alias and keep evidence."""
     v, k, p = _start(tmp_path)
     f = _fail(v, p)
-    backup = k / "txn" / "p1" / "backup" / "wiki" / "LOG.md"
+    backup = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     before_backup = backup.read_bytes()
 
     j = _load(f)

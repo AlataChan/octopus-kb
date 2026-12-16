@@ -55,7 +55,7 @@ def test_prepare_gap(tmp_path):
 
     # Editor bytes must survive untouched and backup must match the prepared pre-image
     assert dest.read_bytes() == b"editor saved after preparing\n"
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     entry = audit.find_entry(v, "p1")
     assert entry is not None
     assert json.loads(entry.read_text(encoding="utf-8"))["status"] == "pending"
@@ -86,7 +86,7 @@ def test_deleted_after_prepare(tmp_path):
     data = json.loads(entry.read_text(encoding="utf-8"))
     assert "wiki/LOG.md" in data["modified"]
     assert data["file_hashes"]["wiki/LOG.md"]["before_sha256"] is not None
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == initial
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == initial
 
 
 # --- M3: Guarded primitives + Rule (b) ordering ---
@@ -112,7 +112,7 @@ def test_recovery_edit_during_temp_sync(tmp_path):
     assert res.status == "rolled_back_with_conflicts"
     assert any(c["path"] == "wiki/LOG.md" for c in res.conflicts)
     assert dest.read_bytes() == b"new user edit"
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
 
 
 def test_recovery_rename_during_read(tmp_path):

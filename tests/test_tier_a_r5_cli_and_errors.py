@@ -139,7 +139,7 @@ def test_terminal_audit_reread_eio_wrapped_as_runtime_error_on_recover_and_apply
     assert rc == 1
     assert "audit_unreadable:p1.a1.json" in err
     assert _load(f).get("cleanup_pending") is True
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     done = a.recover_proposal("p1", v)
     assert done.status == "already_rolled_back" and done.cleanup_pending is False
 
@@ -160,6 +160,6 @@ def test_terminal_audit_reread_eio_wrapped_as_runtime_error_on_recover_and_apply
     assert "audit_unreadable:p1.a1.json" in err2
     f2 = audit.find_entry(v2, "p1")
     assert f2 is not None and _load(f2).get("cleanup_pending") is True
-    assert (k2 / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k2 / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     done2 = a.recover_proposal("p1", v2)
     assert done2.status == "already_applied" and done2.cleanup_pending is False

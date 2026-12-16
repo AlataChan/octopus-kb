@@ -132,6 +132,8 @@ def review_inbox(
         oid = open_txn["proposal_id"]
         if open_txn.get("status") == "orphan":
             msg = f"orphan_transaction:{oid}"
+        elif open_txn.get("status") == "legacy_txn_ambiguous":
+            msg = f"legacy_txn_ambiguous:{oid}"
         else:
             msg = (
                 f"vault_has_open_transaction:{oid} "

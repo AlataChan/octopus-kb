@@ -74,7 +74,7 @@ def test_inplace_save_before_final_comparison(tmp_path, phase):
                 a.apply_proposal(v, p)
             assert saved
             assert dest.read_bytes() == new
-            assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == old
+            assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == old
             assert _load(audit.find_entry(v, "p1"))["status"] == "pending"
         else:
             res = a.recover_proposal("p1", v)
@@ -83,7 +83,7 @@ def test_inplace_save_before_final_comparison(tmp_path, phase):
             assert any(c["path"] == dest.relative_to(v).as_posix() for c in res.conflicts)
             assert dest.exists() and dest.read_bytes() == new
             if phase == "restore":
-                assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+                assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
 
 
 def test_prepare_ops_snapshot_detects_inplace_save(tmp_path):
@@ -172,14 +172,14 @@ def test_persistent_apply_log_sync_failure(tmp_path):
         retry = a.recover_proposal("p1", v)
         assert retry.status == "already_applied"
         assert retry.cleanup_pending is True
-        assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+        assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
         assert _load(audit.find_entry(v, "p1")).get("cleanup_pending") is True
     assert len(hits) >= 2
 
     done = a.recover_proposal("p1", v)
     assert done.status == "already_applied"
     assert done.cleanup_pending is False
-    assert not (k / "txn" / "p1").exists()
+    assert not (k / "txn" / "p1.a1").exists()
 
 
 def test_persistent_root_sync_failure(tmp_path):

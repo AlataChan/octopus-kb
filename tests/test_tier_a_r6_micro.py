@@ -190,7 +190,7 @@ def test_m2_legacy_cleanup_validates_both_subtrees_before_deleting(tmp_path, has
     data = _load(f)
     tree = k / "staging" / "p1"
     tree.parent.mkdir(parents=True, exist_ok=True)
-    (k / "txn" / "p1").rename(tree)
+    (k / "txn" / "p1.a1").rename(tree)
     data["staging_path"] = ".octopus-kb/staging/p1"
     f.unlink()
     if hashless:

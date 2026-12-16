@@ -107,15 +107,15 @@ def test_deep_symlink_cleanup(tmp_path):
     v, k, p = _start(tmp_path)
     f = _fail_mark_applied(v, p)
     applied_log = (v / "wiki" / "LOG.md").read_bytes()
-    (k / "txn" / "p1" / "new" / "extra").symlink_to(v / "raw")
+    (k / "txn" / "p1.a1" / "new" / "extra").symlink_to(v / "raw")
 
-    with pytest.raises(a.ValidateInputError, match=r"control_tree_unsafe:\.octopus-kb/txn/p1/new/extra"):
+    with pytest.raises(a.ValidateInputError, match=r"control_tree_unsafe:\.octopus-kb/txn/p1\.a1/new/extra"):
         a.recover_proposal("p1", v)
 
     # Refusal happened BEFORE touching pages or audit status
     assert json.loads(f.read_text(encoding="utf-8"))["status"] == "pending"
     assert (v / "wiki" / "LOG.md").read_bytes() == applied_log
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
 
 def test_control_tree_allows_envelope_hardlinks_in_revisions_and_staging(tmp_path):

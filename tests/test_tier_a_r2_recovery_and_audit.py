@@ -69,8 +69,8 @@ def test_partial_commit(tmp_path):
     assert entry["status"] == "rolled_back_with_conflicts"
     assert any(c["path"] == "wiki/INDEX.md" for c in entry["conflicts"])
     # Backup for conflicting path is kept for the user; non-conflicting backup removed
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "INDEX.md").read_bytes() == before_second
-    assert not (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").exists()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "INDEX.md").read_bytes() == before_second
+    assert not (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").exists()
 
 
 def test_create_before_inode_record(tmp_path):
@@ -126,18 +126,18 @@ def test_retry_after_directory_eio(tmp_path):
         with pytest.raises(a.ValidateRuntimeError):
             a.recover_proposal("p1", v)
         assert _state(f) == "pending"
-        assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+        assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
         # Retrying while EIO persists MUST still attempt wiki/ fsync and fail closed
         with pytest.raises(a.ValidateRuntimeError):
             a.recover_proposal("p1", v)
         assert _state(f) == "pending"
-        assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+        assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
         assert len(called) >= 2
 
     # Once I/O recovers, recovery completes and removes backups
     assert a.recover_proposal("p1", v).status == "rolled_back"
-    assert not (k / "txn" / "p1").exists()
+    assert not (k / "txn" / "p1.a1").exists()
 
 
 def test_root_sync(tmp_path):
@@ -183,7 +183,7 @@ def test_final_audit_sync_error(tmp_path, rollback):
             a.recover_proposal("p1", v)
 
     # Backup evidence preserved until reconciliation succeeds
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
     # Once audit dir fsync works again, retry reconciles cleanup and clears cleanup_pending
     res = a.recover_proposal("p1", v)
@@ -192,7 +192,7 @@ def test_final_audit_sync_error(tmp_path, rollback):
         assert a.recover_proposal("p1", v).status == "already_rolled_back"
     else:
         assert res.status == "already_applied"
-    assert not (k / "txn" / "p1").exists()
+    assert not (k / "txn" / "p1.a1").exists()
     data = json.loads(f.read_text(encoding="utf-8"))
     assert not data.get("cleanup_pending")
 
@@ -207,7 +207,7 @@ def test_post_commit_cleanup_sync_failure(tmp_path):
             stat.S_ISDIR(st.st_mode)
             and (k / "txn").is_dir()
             and st.st_ino == (k / "txn").stat().st_ino
-            and not (k / "txn" / "p1").exists()
+            and not (k / "txn" / "p1.a1").exists()
         ):
             raise OSError(errno.EIO, "cleanup failure")
         return real_fsync(fd)
@@ -235,7 +235,7 @@ def test_post_commit_cleanup_sync_failure(tmp_path):
 def test_glob_read_error(tmp_path):
     v, k, p = _start(tmp_path)
     f = _fail(v, p)
-    backup = k / "txn" / "p1" / "backup" / "wiki" / "LOG.md"
+    backup = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     old_backup = backup.read_bytes()
     real_scandir = os.scandir
     errors: list[bool] = []
@@ -265,7 +265,7 @@ def test_uppercase_suffix(tmp_path):
     f = _fail(v, p)
     upper = f.with_suffix(".JSON")
     f.rename(upper)
-    before_backup = (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes()
+    before_backup = (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes()
 
     found = audit.find_entry(v, "p1")
     assert found is not None
@@ -273,7 +273,7 @@ def test_uppercase_suffix(tmp_path):
 
     with pytest.raises(a.ValidateInputError, match="vault_has_open_transaction:p1"):
         a.apply_proposal(v, p)
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == before_backup
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == before_backup
 
 
 def test_missing_modified(tmp_path):
@@ -285,7 +285,7 @@ def test_missing_modified(tmp_path):
 
     with pytest.raises(a.ValidateRuntimeError, match="audit_malformed"):
         a.recover_proposal("p1", v)
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
 
 def test_pending_skipped_by_newer_record(tmp_path):
@@ -301,7 +301,7 @@ def test_pending_skipped_by_newer_record(tmp_path):
         a.apply_proposal(v, p)
     assert _state(f) == "pending"
     assert (v / "wiki" / "LOG.md").read_bytes().count(b"hello") == 1
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
     # Inconsistent history: pending + applied refuses with audit_history_conflict
     d_applied = dict(d, status="applied")

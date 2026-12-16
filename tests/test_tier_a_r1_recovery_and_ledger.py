@@ -126,7 +126,7 @@ def test_before_corrupt_backup(tmp_path):
     v, k, p = _start(tmp_path / "before_commit")
     original = (v / "wiki" / "LOG.md").read_bytes()
     _fail(v, p, (store.ObsidianStore, "apply_ops"))
-    (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
+    (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
 
     res = a.recover_proposal("p1", v)
     assert res.status == "rolled_back"
@@ -136,7 +136,7 @@ def test_before_corrupt_backup(tmp_path):
     v2, k2, p2 = _start(tmp_path / "after_commit")
     _fail(v2, p2, (audit, "mark_applied"))
     after_bytes = (v2 / "wiki" / "LOG.md").read_bytes()
-    (k2 / "txn" / "p1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
+    (k2 / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
 
     refused = a.recover_proposal("p1", v2)
     assert refused.status == "recovery_refused"
@@ -176,7 +176,7 @@ def test_concurrent_recovery_edit(tmp_path):
     assert res.status == "rolled_back_with_conflicts"
     assert any(c["path"] == "wiki/LOG.md" for c in res.conflicts)
     assert target.read_bytes() == b"edited during recovery"
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
     assert json.loads(audit.find_entry(v, "p1").read_text(encoding="utf-8"))["status"] == "rolled_back_with_conflicts"
 
 
@@ -273,7 +273,7 @@ def test_legacy_no_backup(tmp_path):
 def test_casefold_id_collision(tmp_path):
     v, k, p = _start(tmp_path)
     _fail(v, p, (audit, "mark_applied"))
-    backup = k / "txn" / "p1" / "backup" / "wiki" / "LOG.md"
+    backup = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     before = backup.read_bytes()
 
     p["id"] = "P1"
@@ -297,7 +297,7 @@ def test_malformed_structured_audit(tmp_path):
     with pytest.raises(a.ValidateRuntimeError, match="audit_malformed"):
         a.recover_proposal("p1", v)
 
-    before = k / "txn" / "p1" / "backup" / "wiki" / "LOG.md"
+    before = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     old = before.read_bytes()
     with pytest.raises(a.ValidateRuntimeError, match="audit_malformed"):
         a.apply_proposal(v, p)

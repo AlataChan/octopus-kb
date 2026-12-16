@@ -469,7 +469,7 @@ def test_apply_writes_txn_path_and_file_hashes_used_by_recovery(tmp_path):
     assert audit_file is not None
     entry = json.loads(audit_file.read_text(encoding="utf-8"))
     assert entry["status"] == "pending"
-    assert entry["staging_path"] == ".octopus-kb/txn/p-e2e-hashes"
+    assert entry["staging_path"] == ".octopus-kb/txn/p-e2e-hashes.a1"
     after_bytes = (vault / "wiki" / "LOG.md").read_bytes()
     assert entry["file_hashes"]["wiki/LOG.md"]["before_sha256"] == hashlib.sha256(log_before).hexdigest()
     assert entry["file_hashes"]["wiki/LOG.md"]["after_sha256"] == hashlib.sha256(after_bytes).hexdigest()
@@ -481,7 +481,7 @@ def test_apply_writes_txn_path_and_file_hashes_used_by_recovery(tmp_path):
     assert conflict_res.status == "rolled_back_with_conflicts"
     assert any(c["path"] == "wiki/LOG.md" for c in conflict_res.conflicts)
     assert (vault / "wiki" / "LOG.md").read_bytes() == user_edited
-    assert (vault / ".octopus-kb" / "txn" / "p-e2e-hashes" / "backup" / "wiki" / "LOG.md").read_bytes() == log_before
+    assert (vault / ".octopus-kb" / "txn" / "p-e2e-hashes.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == log_before
 
     # Control: unedited crashed apply cleanly rolls back and removes txn
     vault2 = _seed_with_raw(tmp_path, "txn_e2e_clean")
@@ -494,4 +494,4 @@ def test_apply_writes_txn_path_and_file_hashes_used_by_recovery(tmp_path):
     ok = recover_proposal("p-e2e-clean", vault2)
     assert ok.status == "rolled_back"
     assert (vault2 / "wiki" / "LOG.md").read_bytes() == log_before2
-    assert not (vault2 / ".octopus-kb" / "txn" / "p-e2e-clean").exists()
+    assert not (vault2 / ".octopus-kb" / "txn" / "p-e2e-clean.a1").exists()

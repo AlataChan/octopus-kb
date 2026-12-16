@@ -47,7 +47,7 @@ def test_stale_ordinary_edit(tmp_path):
     entry_path = audit.find_entry(v, "p1")
     assert entry_path is not None
     assert json.loads(entry_path.read_text(encoding="utf-8"))["status"] == "pending"
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
 
 @pytest.mark.xfail(reason="out of threat model: hostile concurrent directory swap")
