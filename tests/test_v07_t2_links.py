@@ -453,3 +453,47 @@ def test_s8_embeds_checked_with_any_characters_and_fragments_use_original_offset
 
     link_tr = parse_wikilinks("[[İstanbul.md#Overview]]")[0]
     assert link_tr.target == "İstanbul.md" and link_tr.heading == "Overview" and link_tr.block is None
+
+
+def test_nit_suggest_links_prefers_longest_overlapping_match_and_strips_quoted_fences():
+    from octopus_kb_compound.links import parse_wikilinks
+
+    def _pg(path: str, title: str) -> PageRecord:
+        return PageRecord(
+            path=path,
+            title=title,
+            body="",
+            frontmatter={
+                "title": title,
+                "role": "entity",
+                "summary": "summary",
+                "type": "entity",
+                "layer": "wiki",
+                "lang": "en",
+            },
+        )
+
+    pages = [_pg(f"wiki/{t}.md", t) for t in ("南京", "C", "C++", "C#")]
+
+    # C++ and C# suppress overlapping shorter C match
+    cpp_hits = suggest_links("C++", pages)
+    assert [h.target_title for h in cpp_hits] == ["C++"]
+
+    cs_hits = suggest_links("C#", pages)
+    assert [h.target_title for h in cs_hits] == ["C#"]
+
+    # Non-overlapping C alongside C++ and C# still suggests all three in document order
+    mixed_hits = suggest_links("Compare C++ with C and C#.", pages)
+    assert [h.target_title for h in mixed_hits] == ["C++", "C", "C#"]
+
+    # Advisory CJK match retains ASCII-edge rule
+    cjk_hits = suggest_links("南京市", pages)
+    assert [h.target_title for h in cjk_hits] == ["南京"]
+
+    # Tilde and backtick fences inside blockquotes are stripped
+    assert parse_wikilinks("> ~~~\n> [[Example]]\n> ~~~\n") == []
+    assert parse_wikilinks("> ```python\n> [[Example]]\n> ```\n") == []
+    assert parse_wikilinks("> > ~~~\n> > [[Nested]]\n> > ~~~\n") == []
+    # Leaving a blockquote closes an unclosed quoted fence
+    after = parse_wikilinks("> ~~~\n> [[Inside]]\n\n[[Outside]]\n")
+    assert [link.target for link in after] == ["Outside"]

@@ -20,8 +20,27 @@ class WikiLink:
     span: tuple[int, int] = (0, 0)
 
 
+def _strip_blockquote_prefix(line: str) -> tuple[int, str]:
+    """Strip leading CommonMark blockquote markers (``^ {0,3}> ?``), returning ``(depth, rest)``."""
+    depth = 0
+    pos = 0
+    n = len(line)
+    while pos < n:
+        spaces = 0
+        while pos + spaces < n and line[pos + spaces] == " " and spaces < 3:
+            spaces += 1
+        if pos + spaces < n and line[pos + spaces] == ">":
+            depth += 1
+            pos += spaces + 1
+            if pos < n and line[pos] == " ":
+                pos += 1
+            continue
+        break
+    return depth, line[pos:]
+
+
 def mask_markdown_code(text: str) -> str:
-    """Replace fenced code blocks (``` / ~~~) and inline code spans with spaces.
+    """Replace fenced code blocks (``` / ~~~, including in blockquotes) and inline code spans with spaces.
 
     Preserves string length and line breaks so parsed spans index directly into ``text``.
     """
@@ -29,14 +48,21 @@ def mask_markdown_code(text: str) -> str:
     length = len(chars)
     fence_char: str | None = None
     fence_len = 0
+    fence_depth = 0
 
     line_start = 0
     while line_start < length:
         nl = text.find("\n", line_start)
         line_end = length if nl == -1 else nl
         line = text[line_start:line_end]
-        stripped_leading = line.lstrip(" ")
-        leading_spaces = len(line) - len(stripped_leading)
+        quote_depth, content = _strip_blockquote_prefix(line)
+        stripped_leading = content.lstrip(" ")
+        leading_spaces = len(content) - len(stripped_leading)
+
+        if fence_char is not None and quote_depth < fence_depth:
+            fence_char = None
+            fence_len = 0
+            fence_depth = 0
 
         if fence_char is None:
             if leading_spaces <= 3 and stripped_leading:
@@ -49,6 +75,7 @@ def mask_markdown_code(text: str) -> str:
                     if run >= 3 and (ch == "~" or "`" not in rest):
                         fence_char = ch
                         fence_len = run
+                        fence_depth = quote_depth
                         for idx in range(line_start, line_end):
                             if chars[idx] != "\r":
                                 chars[idx] = " "
@@ -56,13 +83,18 @@ def mask_markdown_code(text: str) -> str:
             for idx in range(line_start, line_end):
                 if chars[idx] != "\r":
                     chars[idx] = " "
-            if leading_spaces <= 3 and stripped_leading.startswith(fence_char * fence_len):
+            if (
+                quote_depth == fence_depth
+                and leading_spaces <= 3
+                and stripped_leading.startswith(fence_char * fence_len)
+            ):
                 run = 0
                 while run < len(stripped_leading) and stripped_leading[run] == fence_char:
                     run += 1
                 if stripped_leading[run:].strip(" \t\r") == "":
                     fence_char = None
                     fence_len = 0
+                    fence_depth = 0
 
         if nl == -1:
             break
@@ -362,17 +394,16 @@ def suggest_links(
 
     current_key = normalize_page_name(current_title or "")
     searchable = _mask_wikilink_spans(mask_markdown_code(body), parsed_links).casefold()
-    hits: list[tuple[int, LinkSuggestion]] = []
-    seen_paths: set[str] = set()
+    candidates: list[tuple[int, int, int, int, PageRecord, str]] = []
 
-    for page in pages:
+    for page_idx, page in enumerate(pages):
         if current_path is not None and page.path == current_path:
             continue
         if current_path is None and current_key and normalize_page_name(page.title) == current_key:
             continue
         if page.path in existing_paths:
             continue
-        for alias in _page_aliases(page):
+        for alias_idx, alias in enumerate(_page_aliases(page)):
             alias_cf = alias.casefold()
             if not alias_cf:
                 continue
@@ -385,22 +416,34 @@ def suggest_links(
             prefix = r"(?<![A-Za-z0-9_])" if _is_ascii_word(alias_cf[0]) else ""
             suffix = r"(?![A-Za-z0-9_])" if _is_ascii_word(alias_cf[-1]) else ""
             pattern = f"{prefix}{re.escape(alias_cf)}{suffix}"
-            match = re.search(pattern, searchable)
-            if not match:
-                continue
-            if page.path in seen_paths:
-                continue
-            seen_paths.add(page.path)
-            hits.append(
-                (
-                    match.start(),
-                    LinkSuggestion(
-                        target_title=page.title,
-                        anchor_text=alias,
-                        reason=f"Matched canonical title or alias: {alias}",
-                    ),
+            for match in re.finditer(pattern, searchable):
+                candidates.append(
+                    (match.start(), match.end(), page_idx, alias_idx, page, alias)
                 )
+
+    # Prefer longer overlapping matches (e.g., C++ suppresses C) before earlier position.
+    candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2], item[3]))
+    occupied: list[tuple[int, int]] = []
+    seen_paths: set[str] = set()
+    hits: list[tuple[int, LinkSuggestion]] = []
+
+    for start, end, _page_idx, _alias_idx, page, alias in candidates:
+        if page.path in seen_paths:
+            continue
+        if any(start < occ_end and end > occ_start for occ_start, occ_end in occupied):
+            continue
+        occupied.append((start, end))
+        seen_paths.add(page.path)
+        hits.append(
+            (
+                start,
+                LinkSuggestion(
+                    target_title=page.title,
+                    anchor_text=alias,
+                    reason=f"Matched canonical title or alias: {alias}",
+                ),
             )
+        )
 
     hits.sort(key=lambda item: item[0])
     return [suggestion for _, suggestion in hits[:max_suggestions]]

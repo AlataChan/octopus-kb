@@ -27,24 +27,7 @@ def cap_utf8_slug(slug: str, *, max_bytes: int = MAX_FILENAME_BYTES) -> str:
     Longer slugs are truncated on a Unicode character boundary and suffixed
     with ``-<8 hex of sha256(full slug)>``.
     """
-    encoded = slug.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return slug
-    digest = hashlib.sha256(encoded).hexdigest()[:8]
-    suffix = f"-{digest}"
-    budget = max_bytes - len(suffix)
-    if budget <= 0:
-        return digest[:max_bytes]
-    prefix_chars: list[str] = []
-    used = 0
-    for ch in slug:
-        ch_len = len(ch.encode("utf-8"))
-        if used + ch_len > budget:
-            break
-        prefix_chars.append(ch)
-        used += ch_len
-    prefix = "".join(prefix_chars).rstrip("-")
-    return f"{prefix}{suffix}" if prefix else digest
+    return _cap_with_hash_source(slug, hash_source=slug, max_bytes=max_bytes)
 
 
 def cap_filename(
