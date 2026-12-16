@@ -83,7 +83,7 @@ def test_c10_changelog_documents_best_effort_redaction_rules_boundary_and_known_
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert controls.scan_text(changelog, "enforce") == (changelog, 0)
 
-    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    sec_061 = changelog.split("## [0.6.1]", 1)[1].split("## [0.6.0]", 1)[0]
     low = sec_061.lower()
     assert "best-effort" in low
     assert "pattern-based" in low

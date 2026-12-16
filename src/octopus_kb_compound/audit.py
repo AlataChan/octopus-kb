@@ -16,16 +16,25 @@ import re
 import shlex
 import stat
 import tempfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError, safe_proposal_id
-from octopus_kb_compound.resolver import fsync_dir, normalize_rel_path, require_control_dir
+from octopus_kb_compound.resolver import (
+    fsync_dir,
+    normalize_rel_path,
+    require_control_dir,
+    unexpected_txn_entry_error,
+)
 
 
 _NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.[jJ][sS][oO][nN]$")
 _LEGACY_AUDIT_RE = re.compile(r"^(\d{14})-([A-Za-z0-9_-]{1,128})\.[jJ][sS][oO][nN]$")
+_ATTEMPT_TXN_DIR_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)$")
+_ATTEMPT_TXN_DIR_CI_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.[aA]([1-9][0-9]*)$")
+_OS_METADATA_FILENAMES_CF = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VALID_AUDIT_STATUSES = frozenset(
     {"pending", "applied", "rolled_back", "rolled_back_with_conflicts"}
@@ -51,6 +60,50 @@ def format_recover_cmd(vault: Path | str, proposal_id: str) -> str:
 def is_legacy_filename(audit_path: Path | str) -> bool:
     """Return True iff ``audit_path`` has a legacy ``<14-digit-timestamp>-<id>.json`` name."""
     return bool(_LEGACY_AUDIT_RE.fullmatch(Path(audit_path).name))
+
+
+def txn_dir_name(proposal_id: str, attempt: int) -> str:
+    """Return the attempt-scoped transaction folder name ``<id>.a<N>``."""
+    proposal_id = safe_proposal_id(proposal_id)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise ValidateInputError(f"invalid_attempt:{attempt!r}")
+    return f"{proposal_id}.a{attempt}"
+
+
+def parse_txn_dir_name(name: str) -> tuple[str, str, int | None]:
+    """Classify a ``.octopus-kb/txn/<name>`` directory name.
+
+    Returns ``("attempt", proposal_id, attempt_num)`` for ``<id>.a<N>``,
+    ``("attempt_casefold", proposal_id, attempt_num)`` for ``<id>.A<N>``,
+    ``("legacy", proposal_id, None)`` for a valid bare ``<id>``, or
+    ``("unknown", name, None)`` for any other directory name.
+    """
+    match = _ATTEMPT_TXN_DIR_RE.fullmatch(name)
+    if match is not None:
+        return "attempt", match.group(1), int(match.group(2))
+    ci_match = _ATTEMPT_TXN_DIR_CI_RE.fullmatch(name)
+    if ci_match is not None:
+        return "attempt_casefold", ci_match.group(1), int(ci_match.group(2))
+    try:
+        safe_proposal_id(name)
+    except ValidateInputError:
+        return "unknown", name, None
+    return "legacy", name, None
+
+
+def is_valid_txn_folder_name(name: str, *, allow_attempt: bool = True) -> bool:
+    """Return True iff ``name`` is a safe txn folder name (``<id>.a<N>`` or legacy ``<id>``)."""
+    kind, _, _ = parse_txn_dir_name(name)
+    if kind == "legacy":
+        return True
+    return allow_attempt and kind == "attempt"
+
+
+def is_os_metadata_file(name: str, st_mode: int) -> bool:
+    """Return True iff an entry directly under ``txn/`` is a known OS metadata regular file."""
+    if not stat.S_ISREG(st_mode):
+        return False
+    return name.casefold() in _OS_METADATA_FILENAMES_CF or name.startswith("._")
 
 
 def _is_sha256(value: object) -> bool:
@@ -234,10 +287,10 @@ def _scan_audit_dir(
 
 def _validate_proposal_history(
     proposal_id: str,
-    attempts: dict[int, tuple[Path, str]],
+    attempts: dict[int, tuple[Path, str, bool]],
 ) -> Path:
-    pending_attempts = [att for att, (_, st) in attempts.items() if st == "pending"]
-    applied_attempts = [att for att, (_, st) in attempts.items() if st == "applied"]
+    pending_attempts = [att for att, (_, st, _) in attempts.items() if st == "pending"]
+    applied_attempts = [att for att, (_, st, _) in attempts.items() if st == "applied"]
     if len(pending_attempts) > 1 or len(applied_attempts) > 1:
         raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
     if pending_attempts and applied_attempts:
@@ -246,18 +299,90 @@ def _validate_proposal_history(
         raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
     if pending_attempts:
         return attempts[pending_attempts[0]][0]
+    cleanup_attempts = [att for att, (_, _, cp) in attempts.items() if cp]
+    if cleanup_attempts:
+        return attempts[min(cleanup_attempts)][0]
     return attempts[max(attempts)][0]
+
+
+def proposal_audit_attempts(
+    vault: Path | str,
+    proposal_id: str,
+) -> dict[int, tuple[Path, dict[str, Any]]]:
+    """Return all validated audit attempts ``{attempt_num: (path, data)}`` for ``proposal_id``."""
+    proposal_id = safe_proposal_id(proposal_id)
+    records = _scan_audit_dir(vault)
+    want_cf = proposal_id.casefold()
+    matches: dict[int, tuple[Path, dict[str, Any]]] = {}
+    history: dict[int, tuple[Path, str, bool]] = {}
+
+    for path, record_id, attempt_num, _, data in records:
+        if record_id.casefold() == want_cf:
+            if record_id != proposal_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            if attempt_num in matches:
+                raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
+            matches[attempt_num] = (path, data)
+            history[attempt_num] = (path, str(data["status"]), bool(data.get("cleanup_pending", False)))
+
+    if matches:
+        _validate_proposal_history(proposal_id, history)
+    return matches
+
+
+def resolve_legacy_txn_owner(
+    proposal_id: str,
+    attempts: Mapping[int, tuple[Path, dict[str, Any]]],
+) -> tuple[str, int | None]:
+    """Single ownership decision for a legacy bare ``.octopus-kb/txn/<proposal_id>/`` folder.
+
+    Returns:
+      - ``("orphan", None)`` when no audit exists for ``proposal_id``.
+      - ``("owned", attempt_num)`` when exactly one non-terminal (``pending`` or
+        ``cleanup_pending``) audit exists and its ``staging_path`` is
+        ``.octopus-kb/txn/<proposal_id>``.
+      - ``("retained_conflict", latest_attempt)`` when no non-terminal audit exists
+        and the latest audit is a completed ``rolled_back_with_conflicts`` whose
+        ``staging_path`` is ``.octopus-kb/txn/<proposal_id>``.
+      - ``("ambiguous", None)`` in all other cases.
+    """
+    if not attempts:
+        return "orphan", None
+    expected_staging = f".octopus-kb/txn/{proposal_id}"
+    non_terminal = [
+        (att, data)
+        for att, (_, data) in sorted(attempts.items())
+        if data.get("status") == "pending" or bool(data.get("cleanup_pending", False))
+    ]
+    if len(non_terminal) == 1:
+        att, data = non_terminal[0]
+        if data.get("staging_path") == expected_staging:
+            return "owned", att
+        return "ambiguous", None
+    if non_terminal:
+        return "ambiguous", None
+    # Completed v0.6.1 rolled_back_with_conflicts deliberately retains its conflict backup in txn/<id>/.
+    latest_att = max(attempts)
+    _, latest_data = attempts[latest_att]
+    if (
+        latest_data.get("status") == "rolled_back_with_conflicts"
+        and not bool(latest_data.get("cleanup_pending", False))
+        and latest_data.get("staging_path") == expected_staging
+    ):
+        return "retained_conflict", latest_att
+    return "ambiguous", None
 
 
 def find_open_transaction(
     vault: Path | str,
     *,
     ignore_orphan_id: str | None = None,
+    ignore_orphan_txn: str | None = None,
 ) -> dict[str, Any] | None:
     """Return the vault's open transaction (any ``pending`` or ``cleanup_pending`` attempt), if any."""
     records = _scan_audit_dir(vault)
     seen_ids_cf: dict[str, str] = {}
-    by_proposal: dict[str, dict[int, tuple[Path, str]]] = {}
+    by_proposal: dict[str, dict[int, tuple[Path, str, bool, dict[str, Any]]]] = {}
     open_records: list[tuple[int, str, int, Path, dict[str, Any]]] = []
 
     for path, record_id, attempt_num, _, data in records:
@@ -271,15 +396,18 @@ def find_open_transaction(
         if attempt_num in attempts:
             raise ValidateRuntimeError(f"audit_history_conflict:{record_id}")
         status = str(data["status"])
-        attempts[attempt_num] = (path, status)
-
         cleanup_pending = bool(data.get("cleanup_pending", False))
+        attempts[attempt_num] = (path, status, cleanup_pending, data)
+
         if status == "pending" or cleanup_pending:
             priority = 0 if status == "pending" else 1
             open_records.append((priority, record_id, attempt_num, path, data))
 
     for pid, attempts in by_proposal.items():
-        _validate_proposal_history(pid, attempts)
+        _validate_proposal_history(
+            pid,
+            {att: (p, st, cp) for att, (p, st, cp, _) in attempts.items()},
+        )
 
     txn_dir = require_control_dir(Path(vault), "txn", create=False)
     try:
@@ -289,6 +417,9 @@ def find_open_transaction(
     else:
         with txn_scanner as it:
             txn_entries = sorted(it, key=lambda item: item.name)
+
+    seen_txn_cf: dict[str, str] = {}
+    seen_txn_base_cf: dict[str, str] = {}
     for entry in txn_entries:
         name = entry.name
         est = entry.stat(follow_symlinks=False)
@@ -297,11 +428,74 @@ def find_open_transaction(
                 f"control_tree_unsafe:.octopus-kb/txn/{name} "
                 f"(control_dir_symlink:.octopus-kb/txn/{name})"
             )
+        if not stat.S_ISDIR(est.st_mode):
+            if is_os_metadata_file(name, est.st_mode):
+                continue
+            raise unexpected_txn_entry_error(name)
         name_cf = name.casefold()
+        if name_cf in seen_txn_cf:
+            raise ValidateInputError("proposal_id_casefold_collision")
+        seen_txn_cf[name_cf] = name
+
+        kind, base_id, att = parse_txn_dir_name(name)
+        if kind in ("attempt", "attempt_casefold"):
+            base_cf = base_id.casefold()
+            prev_id = seen_ids_cf.get(base_cf)
+            if prev_id is not None and prev_id != base_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            prev_base = seen_txn_base_cf.get(base_cf)
+            if prev_base is not None and prev_base != base_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            seen_txn_base_cf[base_cf] = base_id
+            if kind == "attempt_casefold":
+                if base_cf in seen_ids_cf:
+                    raise ValidateInputError("proposal_id_casefold_collision")
+                if name != ignore_orphan_txn and name != ignore_orphan_id:
+                    open_records.append(
+                        (2, name, 0, Path(entry.path), {"status": "orphan", "cleanup_pending": True})
+                    )
+                continue
+            assert att is not None
+            audit_rec = by_proposal.get(base_id, {}).get(att)
+            if audit_rec is None or audit_rec[3].get("staging_path") != f".octopus-kb/txn/{name}":
+                if name != ignore_orphan_txn and name != ignore_orphan_id:
+                    open_records.append(
+                        (2, name, att, Path(entry.path), {"status": "orphan", "cleanup_pending": True})
+                    )
+            continue
+
+        if kind == "legacy":
+            base_cf = base_id.casefold()
+            prev_id = seen_ids_cf.get(base_cf)
+            if prev_id is not None and prev_id != base_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            prev_base = seen_txn_base_cf.get(base_cf)
+            if prev_base is not None and prev_base != base_id:
+                raise ValidateInputError("proposal_id_casefold_collision")
+            seen_txn_base_cf[base_cf] = base_id
+
+            attempts_map = {
+                att: (p, data) for att, (p, _, _, data) in by_proposal.get(base_id, {}).items()
+            }
+            decision, _ = resolve_legacy_txn_owner(base_id, attempts_map)
+            if decision == "orphan":
+                if name != ignore_orphan_txn and name != ignore_orphan_id:
+                    open_records.append(
+                        (2, name, 0, Path(entry.path), {"status": "orphan", "cleanup_pending": True})
+                    )
+                continue
+            if decision in ("owned", "retained_conflict"):
+                continue
+            open_records.append(
+                (-1, name, 0, Path(entry.path), {"status": "legacy_txn_ambiguous", "cleanup_pending": True})
+            )
+            continue
+
+        # Unknown directory name under txn/
         prev_id = seen_ids_cf.get(name_cf)
         if prev_id is not None and prev_id != name:
             raise ValidateInputError("proposal_id_casefold_collision")
-        if name not in by_proposal and name != ignore_orphan_id:
+        if name != ignore_orphan_txn and name != ignore_orphan_id:
             open_records.append(
                 (2, name, 0, Path(entry.path), {"status": "orphan", "cleanup_pending": True})
             )
@@ -313,8 +507,17 @@ def find_open_transaction(
     if data["status"] == "orphan":
         return {
             "proposal_id": record_id,
-            "attempt": None,
+            "attempt": attempt_num or None,
             "status": "orphan",
+            "cleanup_pending": True,
+            "audit_path": None,
+            "txn_path": f".octopus-kb/txn/{record_id}",
+        }
+    if data["status"] == "legacy_txn_ambiguous":
+        return {
+            "proposal_id": record_id,
+            "attempt": None,
+            "status": "legacy_txn_ambiguous",
             "cleanup_pending": True,
             "audit_path": None,
             "txn_path": f".octopus-kb/txn/{record_id}",
@@ -333,7 +536,7 @@ def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
     proposal_id = safe_proposal_id(proposal_id)
     records = _scan_audit_dir(vault)
     want_cf = proposal_id.casefold()
-    matches: dict[int, tuple[Path, str]] = {}
+    matches: dict[int, tuple[Path, str, bool]] = {}
 
     for path, record_id, attempt_num, _, data in records:
         if record_id.casefold() == want_cf:
@@ -341,7 +544,7 @@ def find_entry(vault: Path | str, proposal_id: str) -> Path | None:
                 raise ValidateInputError("proposal_id_casefold_collision")
             if attempt_num in matches:
                 raise ValidateRuntimeError(f"audit_history_conflict:{proposal_id}")
-            matches[attempt_num] = (path, str(data["status"]))
+            matches[attempt_num] = (path, str(data["status"]), bool(data.get("cleanup_pending", False)))
 
     if not matches:
         return None
@@ -362,11 +565,14 @@ def write_pending(
     proposal_id = safe_proposal_id(proposal_id)
     root = Path(vault)
     audit_dir = require_control_dir(root, "audit", create=True, sync_parent=True)
-    open_txn = find_open_transaction(root, ignore_orphan_id=proposal_id)
+    ignore_txn = txn_dir_name(proposal_id, attempt) if attempt is not None else None
+    open_txn = find_open_transaction(root, ignore_orphan_txn=ignore_txn)
     if open_txn is not None:
         oid = open_txn["proposal_id"]
         if open_txn.get("status") == "orphan":
-            raise ValidateInputError(f"orphan_transaction:{oid}")
+            raise ValidateInputError(f"orphan_transaction:{oid} (see docs/recovery.md)")
+        if open_txn.get("status") == "legacy_txn_ambiguous":
+            raise ValidateInputError(f"legacy_txn_ambiguous:{oid} (see docs/recovery.md)")
         raise ValidateInputError(
             f"vault_has_open_transaction:{oid} "
             f"(status={open_txn['status']}; run {format_recover_cmd(root, oid)} first)"

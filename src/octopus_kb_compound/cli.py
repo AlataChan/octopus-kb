@@ -258,6 +258,7 @@ def _main(argv: list[str] | None = None) -> int:
                 args.vault / "raw",
                 lang=args.lang,
                 tags=_parse_tags(args.tags),
+                vault=args.vault,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
@@ -284,6 +285,7 @@ def _main(argv: list[str] | None = None) -> int:
                 args.vault / "raw",
                 lang=args.lang,
                 tags=_parse_tags(args.tags),
+                vault=args.vault,
             )
         except OptionalDependencyMissing as exc:
             print(str(exc), file=sys.stderr)
@@ -316,7 +318,11 @@ def _main(argv: list[str] | None = None) -> int:
         parts = json.loads(args.parts.read_text(encoding="utf-8"))
         approval = json.loads(args.approval.read_text(encoding="utf-8")) if args.approval else None
         attestation = json.loads(args.attestation.read_text(encoding="utf-8")) if args.attestation else None
-        result = ingest_envelope(args.vault_id, manifest, parts, approval, attestation)
+        try:
+            result = ingest_envelope(args.vault_id, manifest, parts, approval, attestation)
+        except ValidateInputError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         print(json.dumps(result, ensure_ascii=False))
         return 0
 

@@ -40,7 +40,7 @@ def _conflict_fixture(tmp_path: Path, *, legacy: bool = False):
     if legacy:
         p["operations"].append(dict(p["operations"][0], path="wiki/INDEX.md", entry="second"))
     f = _fail(v, p)
-    tree = k / "txn" / "p1"
+    tree = k / "txn" / "p1.a1"
     if legacy:
         old = k / "staging" / "p1"
         old.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +155,7 @@ def test_preflight_open_eio(tmp_path):
     first = v / "wiki" / "INDEX.md"
     first_after = first.read_bytes()
     second_after = second.read_bytes()
-    (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
+    (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
 
     real_open = os.open
     hit: list[bool] = []
@@ -184,7 +184,7 @@ def test_changed_to_after_during_preflight(tmp_path):
     first = v / "wiki" / "INDEX.md"
     second_after = second.read_bytes()
     second.write_bytes(b"editor")
-    (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
+    (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").write_bytes(b"corrupt")
 
     real = txn._preflight_used_backups
 
@@ -201,7 +201,7 @@ def test_changed_to_after_during_preflight(tmp_path):
     assert _load(f)["status"] == "rolled_back_with_conflicts"
     assert first.read_bytes() == b"# Index\n"
     assert second.read_bytes() == second_after
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"corrupt"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"corrupt"
 
 
 def test_cooperating_cleanup_during_prelock_scan(tmp_path):
@@ -236,7 +236,7 @@ def test_cooperating_cleanup_during_prelock_scan(tmp_path):
     def vanish_during_walk(path="."):
         if (
             not isinstance(path, int)
-            and Path(path) == k2 / "txn" / "p1"
+            and Path(path) == k2 / "txn" / "p1.a1"
             and threading.current_thread() is threading.main_thread()
             and not walk_done
         ):

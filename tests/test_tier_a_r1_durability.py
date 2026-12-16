@@ -76,7 +76,7 @@ def test_fsync_errors(tmp_path):
     entry_path = audit.find_entry(v2, "p1")
     assert entry_path is not None
     assert json.loads(entry_path.read_text(encoding="utf-8"))["status"] == "pending"
-    assert (k2 / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k2 / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
 
     # 3. Recovery dir fsync EIO keeps backup intact and leaves audit pending
     fd_paths.clear()
@@ -87,7 +87,7 @@ def test_fsync_errors(tmp_path):
     ):
         a.recover_proposal("p1", v2)
 
-    assert (k2 / "txn" / "p1" / "backup" / "wiki" / "LOG.md").is_file()
+    assert (k2 / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").is_file()
     assert json.loads(entry_path.read_text(encoding="utf-8"))["status"] == "pending"
 
     # Once I/O recovers, recovery succeeds and restores original bytes

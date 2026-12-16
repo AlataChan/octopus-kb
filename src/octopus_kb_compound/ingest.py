@@ -3,8 +3,10 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import ipaddress
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 import urllib.error
 import urllib.request
@@ -13,6 +15,9 @@ from urllib.parse import urlparse
 from octopus_kb_compound import __version__
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.models import PageMeta
+from octopus_kb_compound.proposals import ValidateInputError
+from octopus_kb_compound.resolver import MANAGED_DIR, require_control_dir, require_safe_inplace_leaf
+from octopus_kb_compound.txn import guarded_replace
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _TRUNCATED_DATA_IMAGE_RE = re.compile(
@@ -110,8 +115,12 @@ def generate_raw_page(
     *,
     lang: str = "zh",
     tags: list[str] | None = None,
+    vault: Path | None = None,
 ) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
+    if vault is not None and not vault_root.exists() and not vault_root.is_symlink():
+        vault_root.mkdir(parents=True, exist_ok=True)
+    require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
     title = metadata.get("title") or _extract_title(body) or _slug_from_url(metadata.get("source_url", "source"))
     meta = PageMeta(
@@ -132,10 +141,20 @@ def generate_raw_page(
         converted_at=metadata.get("converted_at"),
     )
 
-    path = _resolve_unique_path(dest_dir, _slugify(title))
+    path = _resolve_unique_path(
+        vault_root.joinpath(*rel_parts), _slugify(title), vault=vault_root
+    )
     rendered_body = body.rstrip()
     content = f"{render_frontmatter(meta)}\n{rendered_body}\n" if rendered_body else f"{render_frontmatter(meta)}\n"
-    path.write_text(content, encoding="utf-8")
+    outcome = guarded_replace(
+        path,
+        None,
+        content.encode("utf-8"),
+        temp_prefix=".okb-",
+        create_mode=0o666,
+    )
+    if not outcome.ok:
+        raise ValidateInputError(f"ingest_destination_conflict:{path.name}:{outcome.reason}")
     return path
 
 
@@ -212,16 +231,117 @@ def _now_iso() -> str:
     return datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
-def _resolve_unique_path(dest_dir: Path, slug: str) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
+def _is_real_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode)
 
-    candidate = dest_dir / f"{slug}.md"
+
+def _is_real_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+
+
+def _is_vault_marker_dir(candidate: Path) -> bool:
+    if not _is_real_dir(candidate):
+        return False
+    return (
+        _is_real_dir(candidate / MANAGED_DIR)
+        or _is_real_dir(candidate / "wiki")
+        or _is_real_file(candidate / ".octopus-kb.yml")
+        or _is_real_file(candidate / ".octopus-kb.yaml")
+    )
+
+
+def _ingest_vault_required_error(raw_dest: Path) -> ValidateInputError:
+    return ValidateInputError(
+        f"ingest_vault_required:{raw_dest} "
+        f"(pass an explicit vault root, e.g. "
+        f"generate_raw_page(body, metadata, dest_dir, vault=vault_root))"
+    )
+
+
+def _resolve_dest_parts(dest_dir: Path, vault: Path | None) -> tuple[Path, tuple[str, ...]]:
+    raw_dest = Path(dest_dir)
+    if vault is not None:
+        vault_path = Path(vault)
+        vault_real = vault_path.resolve()
+        candidates = [raw_dest]
+        if not raw_dest.is_absolute():
+            candidates.append(Path(os.getcwd()) / raw_dest)
+        for cand in candidates:
+            for base in (vault_path, vault_real):
+                try:
+                    rel = cand.relative_to(base)
+                except ValueError:
+                    continue
+                parts = rel.parts
+                if parts and not any(part in ("", ".", "..") for part in parts):
+                    return vault_real, parts
+        raise ValidateInputError(f"control_tree_unsafe:{raw_dest}")
+    if not raw_dest.name or raw_dest.name in (".", "..") or ".." in raw_dest.parts:
+        raise _ingest_vault_required_error(raw_dest)
+    abs_dest = raw_dest if raw_dest.is_absolute() else Path(os.getcwd()) / raw_dest
+    # Without vault=, accept ONLY a lexical <vault>/raw destination where <vault>,
+    # <vault>/raw, and either <vault>/.octopus-kb/ or <vault>/wiki/ are real directories.
+    if abs_dest.name != "raw":
+        raise _ingest_vault_required_error(raw_dest)
+    parent = abs_dest.parent
+    if parent == abs_dest:
+        raise _ingest_vault_required_error(raw_dest)
+    for anc in parent.parents:
+        try:
+            rel_from_anc = abs_dest.relative_to(anc).parts
+        except ValueError:
+            continue
+        if not rel_from_anc:
+            continue
+        if rel_from_anc[0].casefold() == "raw" or _is_vault_marker_dir(anc):
+            raise _ingest_vault_required_error(raw_dest)
+    if not _is_real_dir(parent) or not _is_real_dir(abs_dest):
+        raise _ingest_vault_required_error(raw_dest)
+    if not (_is_real_dir(parent / MANAGED_DIR) or _is_real_dir(parent / "wiki")):
+        raise _ingest_vault_required_error(raw_dest)
+    return parent.resolve(), ("raw",)
+
+
+def _resolve_unique_path(dest_dir: Path, slug: str, *, vault: Path | None = None) -> Path:
+    if vault is None:
+        raw_dest = Path(dest_dir)
+        abs_dest = raw_dest if raw_dest.is_absolute() else Path(os.getcwd()) / raw_dest
+        if (
+            abs_dest.name
+            and abs_dest.name not in (".", "..")
+            and ".." not in raw_dest.parts
+            and abs_dest.parent != abs_dest
+            and _is_real_dir(abs_dest)
+            and _is_real_dir(abs_dest.parent)
+        ):
+            vault_root, rel_parts = abs_dest.parent.resolve(), (abs_dest.name,)
+            require_control_dir(vault_root, create=False, base_dir=rel_parts[0])
+        else:
+            vault_root, rel_parts = _resolve_dest_parts(dest_dir, None)
+            require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
+    else:
+        vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
+        if not vault_root.exists() and not vault_root.is_symlink():
+            vault_root.mkdir(parents=True, exist_ok=True)
+        require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
+
+    candidate = require_safe_inplace_leaf(vault_root, *rel_parts[1:], f"{slug}.md", base_dir=rel_parts[0])
     if not candidate.exists():
         return candidate
 
     index = 2
     while True:
-        candidate = dest_dir / f"{slug}-{index}.md"
+        candidate = require_safe_inplace_leaf(
+            vault_root, *rel_parts[1:], f"{slug}-{index}.md", base_dir=rel_parts[0]
+        )
         if not candidate.exists():
             return candidate
         index += 1

@@ -25,7 +25,7 @@ def test_readme_documents_credential_free_endpoints_and_managed_source_authority
 
 def test_changelog_documents_credential_free_endpoints_and_round2_hardening():
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    sec_061 = changelog.split("## [0.6.1]", 1)[1].split("## [0.6.0]", 1)[0]
     assert "Credential-free endpoints" in sec_061
     assert "userinfo" in sec_061
     assert "safe_diag" in sec_061

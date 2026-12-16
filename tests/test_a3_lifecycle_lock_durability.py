@@ -261,7 +261,7 @@ def test_f4_durability_fsync_order_before_and_after_commit(tmp_path):
     before_commit = [label for kind, label in events[:commit_idx] if kind == "fsync"]
     after_commit = [label for kind, label in events[commit_idx + 1 :] if kind == "fsync"]
 
-    txn_dir = (vault / ".octopus-kb" / "txn" / "p-fsync").resolve().as_posix()
+    txn_dir = (vault / ".octopus-kb" / "txn" / "p-fsync.a1").resolve().as_posix()
     audit_dir = (vault / ".octopus-kb" / "audit").resolve().as_posix()
     wiki_dir = (vault / "wiki").resolve().as_posix()
 

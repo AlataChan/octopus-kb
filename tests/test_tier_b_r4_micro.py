@@ -480,7 +480,7 @@ def test_docs_query_name_rules_and_v07_known_limitations():
         assert "arbitrary query-credential detection" in text
 
     # CHANGELOG documents C5 decoded response bytes and all four v0.7 known limitations
-    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    sec_061 = changelog.split("## [0.6.1]", 1)[1].split("## [0.6.0]", 1)[0]
     assert "decoded response bytes" in sec_061
     assert "from raw wire bytes before parsing" not in sec_061
     v07_block = sec_061.split("**Documented limitations planned for v0.7:**", 1)[1].split(

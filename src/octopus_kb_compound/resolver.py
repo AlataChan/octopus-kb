@@ -23,7 +23,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from octopus_kb_compound.proposals import ValidateInputError
+from typing import Any
+
+from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError
 
 
 MANAGED_DIR = ".octopus-kb"
@@ -39,8 +41,9 @@ _CONTROL_WRITE_NAMESPACES = (
     "proposals",
     "interpretations",
     "part-propose",
+    "legacy-quarantine",
 )
-_CONTROL_INPLACE_NAMESPACES = frozenset({"locks", "lineage"})
+_CONTROL_INPLACE_NAMESPACES = frozenset({"locks", "lineage", "legacy-quarantine"})
 
 
 class VaultRootError(Exception):
@@ -424,7 +427,19 @@ def fsync_dir(directory: Path) -> None:
 
 
 def _control_symlink_error(rel: str) -> ValidateInputError:
+    if rel == f"{MANAGED_DIR}/legacy-quarantine" or rel.startswith(f"{MANAGED_DIR}/legacy-quarantine/"):
+        return ValidateInputError(
+            f"control_tree_unsafe:{rel} (control_dir_symlink:{rel}; see docs/recovery.md)"
+        )
     return ValidateInputError(f"control_tree_unsafe:{rel} (control_dir_symlink:{rel})")
+
+
+def unexpected_txn_entry_error(name: str) -> ValidateInputError:
+    """Return a clear error for an unexpected non-directory entry directly under ``txn/``."""
+    return ValidateInputError(
+        f"unexpected_txn_entry:{name} "
+        f"(unexpected non-directory entry {MANAGED_DIR}/txn/{name}; inspect and remove it before retrying)"
+    )
 
 
 def require_control_dir(
@@ -432,17 +447,20 @@ def require_control_dir(
     *parts: str,
     create: bool = False,
     sync_parent: bool = False,
+    base_dir: str = MANAGED_DIR,
 ) -> Path:
-    """Validate that ``.octopus-kb`` and each component in ``parts`` is a real directory.
+    """Validate that ``base_dir`` (default ``.octopus-kb``) and each component in ``parts`` is a real directory.
 
-    Uses ``os.lstat`` on every component from ``.octopus-kb`` down, verifying none
+    Uses ``os.lstat`` on every component from ``base_dir`` down, verifying none
     is a symlink and each resolves strictly inside ``root``. Raises
     ``ValidateInputError("control_tree_unsafe:<rel> (control_dir_symlink:<rel>)")``
     on violation without mutating anything. When ``create=True``, creates missing
     components safely one by one.
     """
     vault_real = Path(root).resolve()
-    chain = (MANAGED_DIR, *parts)
+    chain = (base_dir, *parts) if base_dir else tuple(parts)
+    if not chain:
+        raise _control_symlink_error(MANAGED_DIR)
     cur = vault_real
     rel_parts: list[str] = []
 
@@ -480,16 +498,20 @@ def require_control_dir(
     return cur
 
 
-def require_safe_inplace_leaf(root: str | Path, *parts: str) -> Path:
-    """Validate an in-place/append leaf inside ``.octopus-kb`` via ``os.lstat``.
+def require_safe_inplace_leaf(
+    root: str | Path,
+    *parts: str,
+    base_dir: str = MANAGED_DIR,
+) -> Path:
+    """Validate an in-place/append leaf inside ``root / base_dir`` via ``os.lstat``.
 
     Refuses symlinks, non-regular files, and hard links (``st_nlink > 1``).
     """
     if not parts:
-        raise ValidateInputError(f"control_tree_unsafe:{MANAGED_DIR}")
-    parent = require_control_dir(root, *parts[:-1], create=False)
+        raise ValidateInputError(f"control_tree_unsafe:{base_dir or MANAGED_DIR}")
+    parent = require_control_dir(root, *parts[:-1], create=False, base_dir=base_dir)
     leaf_name = parts[-1]
-    rel = "/".join((MANAGED_DIR, *parts))
+    rel = "/".join((base_dir, *parts)) if base_dir else "/".join(parts)
     if not leaf_name or leaf_name in (".", "..") or "/" in leaf_name or "\\" in leaf_name or "\x00" in leaf_name:
         raise ValidateInputError(f"control_tree_unsafe:{rel}")
     leaf = parent / leaf_name
@@ -504,6 +526,54 @@ def require_safe_inplace_leaf(root: str | Path, *parts: str) -> Path:
     if st.st_nlink > 1:
         raise ValidateInputError(f"control_tree_unsafe:{rel}:hardlink")
     return leaf
+
+
+class ApplyLogIOError(ValidateRuntimeError):
+    """I/O failure reading or appending ``.octopus-kb/apply-log.jsonl``."""
+
+
+def read_apply_log(root: str | Path) -> list[dict[str, Any]]:
+    """Read and strictly validate ``.octopus-kb/apply-log.jsonl`` at the byte level.
+
+    Requires LF line endings (a lone CR or CRLF is torn), valid UTF-8, and one
+    JSON object per line. Raises ``ValidateRuntimeError("apply_log_torn")`` on
+    malformed content, ``ApplyLogIOError`` (a ``ValidateRuntimeError``) on I/O
+    errors, and ``ValidateInputError`` on symlink or hard-link violations.
+    """
+    try:
+        log_path = require_safe_inplace_leaf(root, "apply-log.jsonl")
+        raw = log_path.read_bytes()
+    except FileNotFoundError:
+        return []
+    except ValidateInputError:
+        raise
+    except OSError as exc:
+        raise ApplyLogIOError(str(exc)) from exc
+
+    if not raw:
+        return []
+    if not raw.endswith(b"\n"):
+        raise ValidateRuntimeError("apply_log_torn")
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    records: list[dict[str, Any]] = []
+    for raw_line in raw[:-1].split(b"\n"):
+        if not raw_line or b"\r" in raw_line:
+            raise ValidateRuntimeError("apply_log_torn")
+        try:
+            text = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidateRuntimeError("apply_log_torn") from exc
+        try:
+            item = json.loads(text, parse_constant=_reject_constant)
+        except (ValueError, RecursionError) as exc:
+            raise ValidateRuntimeError("apply_log_torn") from exc
+        if not isinstance(item, dict):
+            raise ValidateRuntimeError("apply_log_torn")
+        records.append(item)
+    return records
 
 
 def append_safe_inplace_line(root: str | Path, leaf_name: str, text: str) -> Path:
@@ -546,10 +616,11 @@ def check_control_tree(root: str | Path) -> None:
     """Verify integrity of every writable ``.octopus-kb`` namespace using ``lstat``.
 
     Walks txn, audit, inbox, rejections, deferred, locks, lineage, proposals,
-    interpretations, part-propose, and the leaf ``apply-log.jsonl`` without
-    following links. Leaves ``revisions/``, ``staging/``, and ``activations/``
-    untouched because they hold frozen envelope evidence. Restarts once if a
-    cooperating process removes a directory during an unlocked walk.
+    interpretations, part-propose, legacy-quarantine, and the leaf
+    ``apply-log.jsonl`` without following links. Leaves ``revisions/``,
+    ``staging/``, and ``activations/`` untouched because they hold frozen
+    envelope evidence. Restarts once if a cooperating process removes a
+    directory during an unlocked walk.
     """
     vault_real = Path(root).resolve()
     meta = vault_real / MANAGED_DIR
@@ -599,10 +670,20 @@ def check_control_tree(root: str | Path) -> None:
                                     ns == "interpretations" and entry.name == ".lock"
                                 ):
                                     if est.st_nlink > 1:
+                                        if ns == "legacy-quarantine":
+                                            raise ValidateInputError(
+                                                f"control_tree_unsafe:{rel}:hardlink (see docs/recovery.md)"
+                                            )
                                         raise ValidateInputError(
                                             f"control_tree_unsafe:{rel}:hardlink"
                                         )
                             else:
+                                if ns == "txn" and current == ns_path:
+                                    raise unexpected_txn_entry_error(entry.name)
+                                if ns == "legacy-quarantine":
+                                    raise ValidateInputError(
+                                        f"control_tree_unsafe:{rel} (see docs/recovery.md)"
+                                    )
                                 raise ValidateInputError(f"control_tree_unsafe:{rel}")
             return
         except FileNotFoundError:

@@ -44,7 +44,7 @@ def _eio():
 def test_tree_membership_refuses_unlisted_entry_and_orphan(tmp_path, kind):
     """Inverted F1: unlisted file inside txn tree is never deleted; orphan txn refuses apply and recover."""
     v, k, p = _start(tmp_path)
-    tree = k / "txn" / "p1"
+    tree = k / "txn" / ("p1" if kind == "orphan" else "p1.a1")
     f: Path | None = None
     if kind == "recover":
         f = _fail(v, p)
@@ -79,14 +79,14 @@ def test_unlisted_directory_in_txn_tree_refuses_cleanup(tmp_path):
     """F1: an extra directory that is not an ancestor of any ledger path blocks tree deletion."""
     v, k, p = _start(tmp_path)
     f = _fail(v, p)
-    extra_dir = k / "txn" / "p1" / "backup" / "wiki" / "extra_dir"
+    extra_dir = k / "txn" / "p1.a1" / "backup" / "wiki" / "extra_dir"
     extra_dir.mkdir(parents=True)
 
     with pytest.raises(a.ValidateInputError, match=r"unlisted_txn_entry:.*extra_dir"):
         a.recover_proposal("p1", v)
 
     assert extra_dir.is_dir()
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     assert _load(f).get("cleanup_pending") is True
 
 
@@ -94,21 +94,21 @@ def test_orphan_after_audit_missing_from_sync_refuses_and_preserves_backup(tmp_p
     """Inverted F1: txn/<id>/ without matching audit record blocks apply and recover without deleting backup."""
     v, k, p = _start(tmp_path)
     f = _fail(v, p)
-    backup = k / "txn" / "p1" / "backup" / "wiki" / "LOG.md"
+    backup = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     old_backup = backup.read_bytes()
     assert old_backup == b"# Log\n"
     f.rename(tmp_path / "unsynced.json")
 
     open_txn = audit.find_open_transaction(v)
     assert open_txn is not None
-    assert open_txn["proposal_id"] == "p1"
+    assert open_txn["proposal_id"] == "p1.a1"
     assert open_txn["status"] == "orphan"
 
-    with pytest.raises(a.ValidateInputError, match=r"orphan_transaction:p1"):
+    with pytest.raises(a.ValidateInputError, match=r"orphan_transaction:p1\.a1"):
         a.apply_proposal(v, p)
-    with pytest.raises(a.ValidateInputError, match=r"orphan_transaction:p1"):
+    with pytest.raises(a.ValidateInputError, match=r"orphan_transaction:p1\.a1"):
         a.apply_proposal(v, dict(p, id="p2"))
-    with pytest.raises(a.ValidateInputError, match=r"orphan_transaction:p1"):
+    with pytest.raises(a.ValidateInputError, match=r"orphan_transaction:p1\.a1"):
         a.recover_proposal("p1", v)
 
     assert backup.read_bytes() == old_backup
@@ -121,7 +121,7 @@ def test_conflict_scan_order_enumerates_before_deleting_anything(tmp_path):
     p["operations"].append(dict(p["operations"][0], path="wiki/INDEX.md", entry="second"))
     f = _fail(v, p)
     (v / "wiki" / "LOG.md").write_bytes(b"edit")
-    tree = k / "txn" / "p1"
+    tree = k / "txn" / "p1.a1"
     real = txn._walk_tree_scandir
 
     def read_error(root):
@@ -152,17 +152,17 @@ def test_applied_log_read_error_fails_closed_without_duplicating_or_deleting(tmp
     with patch.object(txn, "_delete_validated_tree", side_effect=OSError("cleanup paused")):
         assert a.apply_proposal(v, p).cleanup_pending is True
     assert len(log.read_text(encoding="utf-8").splitlines()) == 1
-    backup = k / "txn" / "p1" / "backup" / "wiki" / "LOG.md"
+    backup = k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md"
     assert backup.read_bytes() == b"# Log\n"
 
-    real = Path.read_text
+    real = Path.read_bytes
 
     def broken(self, *args, **kwargs):
         if self == log:
             _eio()
         return real(self, *args, **kwargs)
 
-    with patch.object(Path, "read_text", broken):
+    with patch.object(Path, "read_bytes", broken):
         r = a.recover_proposal("p1", v)
 
     assert r.cleanup_pending is True
@@ -173,7 +173,7 @@ def test_applied_log_read_error_fails_closed_without_duplicating_or_deleting(tmp
     # Retry after EIO clears succeeds without duplicating the apply-log line
     done = a.recover_proposal("p1", v)
     assert done.cleanup_pending is False
-    assert not (k / "txn" / "p1").exists()
+    assert not (k / "txn" / "p1.a1").exists()
     assert len(log.read_text(encoding="utf-8").splitlines()) == 1
 
 
@@ -197,7 +197,7 @@ def test_torn_or_undecodable_apply_log_refuses_with_apply_log_torn(tmp_path, cor
         a.recover_proposal("p1", v)
 
     assert log.read_bytes() == corrupt_bytes
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     assert _load(audit.find_entry(v, "p1")).get("cleanup_pending") is True
 
 
@@ -234,7 +234,7 @@ def test_created_open_eio_fails_in_preflight_before_any_mutation(tmp_path):
         a.recover_proposal("p1", v)
 
     assert _load(f)["status"] == "pending"
-    assert (k / "txn" / "p1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
+    assert (k / "txn" / "p1.a1" / "backup" / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
     assert log.read_bytes() == log_after
     assert dest.exists()
 

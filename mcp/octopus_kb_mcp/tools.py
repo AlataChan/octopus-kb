@@ -91,6 +91,7 @@ def ingest(
         root / "raw",
         lang=lang,
         tags=tags or [],
+        vault=root,
     )
     return {"path": path.relative_to(root).as_posix()}
 

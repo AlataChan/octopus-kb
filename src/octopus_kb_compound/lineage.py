@@ -347,17 +347,10 @@ def record_apply(
     *,
     attempt: int | None = None,
 ) -> None:
-    from octopus_kb_compound.proposals import ValidateRuntimeError
-    from octopus_kb_compound.resolver import require_safe_inplace_leaf
+    from octopus_kb_compound.resolver import ApplyLogIOError, read_apply_log
 
     proposal_id = safe_proposal_id(proposal_id)
-    log_path = require_safe_inplace_leaf(root, "apply-log.jsonl")
-    try:
-        existing = log_path.read_bytes()
-    except FileNotFoundError:
-        existing = b""
-    if existing and not existing.endswith(b"\n"):
-        raise ValidateRuntimeError("apply_log_torn")
+    read_apply_log(root)
     record: dict[str, object] = {
         "proposal_id": proposal_id,
         "authority": authority,
@@ -366,7 +359,10 @@ def record_apply(
     if attempt is not None:
         record["attempt"] = attempt
     line = json.dumps(record, sort_keys=True)
-    append_safe_inplace_line(root, "apply-log.jsonl", line + "\n")
+    try:
+        append_safe_inplace_line(root, "apply-log.jsonl", line + "\n")
+    except OSError as exc:
+        raise ApplyLogIOError(str(exc)) from exc
 
 
 def _from_revision_page(root: Path, relpath: str) -> dict | None:

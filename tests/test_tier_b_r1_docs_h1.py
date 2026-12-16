@@ -63,7 +63,7 @@ def test_readme_prompt_location_served_model_default_managed_approval_and_layout
 
 def test_changelog_documents_v07_deferred_nits():
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    sec_061 = changelog.split("## [0.6.1] - Unreleased", 1)[1].split("## [0.6.0]", 1)[0]
+    sec_061 = changelog.split("## [0.6.1]", 1)[1].split("## [0.6.0]", 1)[0]
     assert "v0.7" in sec_061
     assert "padding" in sec_061
     assert "outside_root" in sec_061

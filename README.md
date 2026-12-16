@@ -99,7 +99,7 @@ raw source ──propose──▶ .proposals/<id>.json
 |---|---|
 | `octopus-kb propose <raw.md> --vault <v> [--profile name] [--json]` | LLM proposes structured diff; provenance (SHA + prompt version) computed locally, never trusted from model |
 | `octopus-kb validate <proposal.json> --vault <v> [--apply] [--json]` | Run rule chain; with `--apply`, stage + atomic-commit + audit entry |
-| `octopus-kb recover <proposal_id> --vault <v>` | Roll back an apply interrupted mid-commit (uses pending-audit marker) |
+| `octopus-kb recover --vault <v> -- <proposal_id>` | Roll back an apply interrupted mid-commit (uses pending-audit marker); see [docs/recovery.md](docs/recovery.md) for manual recovery |
 | `octopus-kb inbox --vault <v> --list [--json]` | List deferred proposals |
 | `octopus-kb inbox --vault <v> --review <id> [--accept \| --reject --reason "…"] [--json]` | Human triage: accept re-runs chain with override; hard rejects still block |
 
@@ -328,6 +328,7 @@ See `CHANGELOG.md` and `docs/roadmap.md` for details.
 - `docs/roadmap.md` — release-by-release roadmap
 - `docs/architecture.md` — operating model and layer boundaries
 - `docs/validators.md` — rule chain primitives reference
+- [docs/recovery.md](docs/recovery.md) — manual transaction recovery, legacy/orphan refusals, and `legacy-quarantine/` procedure
 - `docs/benchmarks/v1.md` — v1 deterministic benchmark
 - `docs/hooks/claude-code-pretooluse.md` — grep-guard hook install
 - `docs/production-vault.md` — adopt the framework in an existing vault

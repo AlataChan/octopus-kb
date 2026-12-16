@@ -336,7 +336,7 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
 
 ## 7. Decisions (signed off 2026-12-14; the recommended option was chosen for all seven)
 
-**Resolved:** D1 freeze · D2 local images plus optional `asset_base_url` export rewrite · D3 `--keep-original` opt-in, hash and filename always recorded · D4 keep the fail-closed allowlist, fix docs and messages · D5 secrets always masked, PII logged only on loopback and masked on remote endpoints · D6 proposals write only to `wiki/**` · D7 a dry `validate` writes nothing · D8 (2026-12-15) a rolled-back proposal can be retried as a new numbered attempt · D9 (2026-12-15) one open transaction per vault, conservative recovery.
+**Resolved:** D1 freeze · D2 local images plus optional `asset_base_url` export rewrite · D3 `--keep-original` opt-in, hash and filename always recorded · D4 keep the fail-closed allowlist, fix docs and messages · D5 secrets always masked, PII logged only on loopback and masked on remote endpoints · D6 proposals write only to `wiki/**` · D7 a dry `validate` writes nothing · D8 (2026-12-15) a rolled-back proposal can be retried as a new numbered attempt · D9 (2026-12-15) one open transaction per vault, conservative recovery · D10 (2026-12-16) v0.6.2 safety release before v0.7, with a narrow envelope link-refusal exception.
 
 | # | Decision | Options | Recommendation (chosen) |
 |---|---|---|---|
@@ -349,6 +349,7 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
 | D7 | Side effects of a dry `validate` | Pure, with no inbox or rejection writes · current (writes decisions) | **Pure.** Decisions are recorded only with `--apply`. Contract change goes in the CHANGELOG. |
 | D8 | Can a rolled-back proposal be applied again? | New numbered attempt after full re-preflight · permanently blocked (current). Proposal IDs are content-addressed, so re-proposing an unchanged source gives the same blocked ID. | **New attempt** (chosen 2026-12-15). See A3. |
 | D9 | Concurrency and recovery model for v0.6.1 | per-race patching · one open transaction per vault with conservative recovery | **One open transaction per vault; recovery stops and keeps evidence on any doubt** (chosen 2026-12-15 after three FAIL reviews). B3/B7/S3 documented as known limitations for v0.6.2. |
+| D10 | When to address the v0.6.1 deferred safety items, and whether envelope write paths may refuse pre-planted links | fold into v0.7 · leave documented · **v0.6.2 first** · keep envelope frozen | **v0.6.2 first, before v0.7** (chosen 2026-12-16): attempt-scoped transaction folders, one apply-log reader, distinct reporting of stray files under `txn/`, and link refusal for ingest and envelope writes. A narrow §9.4 exception lets `envelope.py` refuse links and hard links on its write paths only (`revisions/`, `activations/`, `staging/` and the `active/` pointer temporary file). B3 and B7 stay documented as filesystem limits. |
 
 ## 8. Effort and sequencing summary
 
@@ -370,6 +371,7 @@ Total: about 11.5–13.5 engineer-days across all three releases (including the 
    - `lineage.py`: ID check (A1) and attempt-aware `record_apply` (A3)
    - `controls.py`: phone regex, secret patterns and default policy (B3)
    - `approvals.py`: strict `_b64decode` (Gov-b64)
+   - `envelope.py`: link and hard-link refusal on its write paths only, namely `revisions/`, `activations/`, `staging/` and the `active/` pointer's temporary file (D10, v0.6.2)
    
    Pinned contract digests (`tests/fixtures/phase1c/DIGESTS.json`, phase2a verification vectors) must not change.
 
