@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import sys
 import time
+import traceback
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -14,7 +17,9 @@ from pydantic import BaseModel, ValidationError
 from octopus_kb_compound import __version__
 from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
-    contains_active_secret,
+    ActiveSecretLeakError,
+    active_secrets,
+    assert_no_active_secret,
     endpoint_credential_error,
     format_validation_error,
     is_valid_served_model,
@@ -176,8 +181,22 @@ def _sanitize_log_arg(arg: Any) -> Any:
     return safe_diag(arg, limit=200)
 
 
+def _format_exc_info(exc_info: Any) -> str:
+    if isinstance(exc_info, BaseException):
+        ei = (type(exc_info), exc_info, exc_info.__traceback__)
+    elif exc_info is True:
+        ei = sys.exc_info()
+    elif isinstance(exc_info, tuple) and len(exc_info) == 3:
+        ei = exc_info
+    else:
+        return safe_diag(exc_info, limit=None)
+    if ei[0] is None:
+        return ""
+    return "".join(traceback.format_exception(*ei)).rstrip("\n")
+
+
 class _HTTPLogFilter(logging.Filter):
-    """Rewrite httpx/httpcore log messages and args through the diagnostic boundary."""
+    """Rewrite httpx/httpcore log messages, args, and exception fields through the diagnostic boundary."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
@@ -190,6 +209,15 @@ class _HTTPLogFilter(logging.Filter):
             record.args = {k: _sanitize_log_arg(v) for k, v in record.args.items()}
         elif record.args is not None:
             record.args = _sanitize_log_arg(record.args)
+        if record.exc_text:
+            record.exc_text = safe_diag(record.exc_text, limit=None)
+        if record.exc_info:
+            if not record.exc_text:
+                formatted_exc = _format_exc_info(record.exc_info)
+                record.exc_text = safe_diag(formatted_exc, limit=None) if formatted_exc else None
+            record.exc_info = None
+        if record.stack_info:
+            record.stack_info = safe_diag(record.stack_info, limit=None)
         return True
 
 
@@ -270,6 +298,29 @@ def _request_secrets(headers: dict[str, str], api_key: str | None) -> tuple[str,
     return tuple(vals)
 
 
+def _scrub_message_content(value: Any, pattern: re.Pattern[str]) -> Any:
+    if isinstance(value, str):
+        return pattern.sub("[REDACTED_SECRET]", value)
+    if isinstance(value, list):
+        return [_scrub_message_content(item, pattern) for item in value]
+    if isinstance(value, dict):
+        return {k: _scrub_message_content(v, pattern) for k, v in value.items()}
+    return value
+
+
+def _scrub_messages(messages: list[dict], known: tuple[str, ...]) -> list[dict]:
+    if not known:
+        return [dict(msg) for msg in messages]
+    pattern = re.compile("|".join(map(re.escape, known)))
+    out: list[dict] = []
+    for msg in messages:
+        copied = dict(msg)
+        if "content" in copied:
+            copied["content"] = _scrub_message_content(copied["content"], pattern)
+        out.append(copied)
+    return out
+
+
 class ChatClient:
     def __init__(
         self,
@@ -295,15 +346,6 @@ class ChatClient:
         self._transport = transport or _default_transport()
 
     def chat(self, req: ChatRequest, *, retries: int | None = None) -> ChatResponse:
-        body: dict[str, Any] = {
-            "model": self.default_model,
-            "messages": req.messages,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
-        }
-        if req.json_object:
-            body["response_format"] = {"type": "json_object"}
-
         headers = {
             "Content-Type": "application/json",
             "User-Agent": f"octopus-kb/{__version__}",
@@ -312,6 +354,15 @@ class ChatClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         with secret_scope(_request_secrets(headers, self.api_key)):
+            known = active_secrets()
+            body: dict[str, Any] = {
+                "model": self.default_model,
+                "messages": _scrub_messages(req.messages, known),
+                "temperature": req.temperature,
+                "max_tokens": req.max_tokens,
+            }
+            if req.json_object:
+                body["response_format"] = {"type": "json_object"}
             response = self._send_with_retries(
                 "POST",
                 _completion_url(self.base_url),
@@ -320,7 +371,17 @@ class ChatClient:
                 self.max_retries if retries is None else retries,
             )
             parsed = _parse_response(response, self.default_model)
-            if contains_active_secret(parsed.content):
+            decoded_json: object = None
+            invalid_json = False
+            if req.json_object or known:
+                try:
+                    decoded_json = json.loads(parsed.content)
+                except (ValueError, RecursionError):
+                    if req.json_object:
+                        invalid_json = True
+            try:
+                assert_no_active_secret(parsed.content, decoded_json)
+            except ActiveSecretLeakError:
                 raw_bytes = parsed.content.encode("utf-8")
                 raise LLMCredentialLeakError(
                     "model_output_contains_credential: model response contained an active credential",
@@ -328,18 +389,15 @@ class ChatClient:
                     body_length=len(raw_bytes),
                     body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
                 ) from None
-            if req.json_object:
-                try:
-                    json.loads(parsed.content)
-                except json.JSONDecodeError:
-                    raw_bytes = parsed.content.encode("utf-8")
-                    raise LLMInvalidOutputError(
-                        "Model response was not valid JSON",
-                        status_code=200,
-                        content_type="application/json",
-                        body_length=len(raw_bytes),
-                        body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
-                    ) from None
+            if invalid_json:
+                raw_bytes = parsed.content.encode("utf-8")
+                raise LLMInvalidOutputError(
+                    "Model response was not valid JSON",
+                    status_code=200,
+                    content_type="application/json",
+                    body_length=len(raw_bytes),
+                    body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                ) from None
             return parsed
 
     def _send_with_retries(
@@ -462,15 +520,16 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
     if not isinstance(raw_content, str):
         raise LLMError(f"LLM returned non-string content ({type(raw_content).__name__})")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    raw_model = data.get("model")
-    if raw_model is None or raw_model == "":
+    if "model" not in data:
         served_model = default_model
-    elif is_valid_served_model(raw_model):
-        served_model = raw_model
     else:
-        raise LLMError(
-            f"served_model_invalid: provider returned invalid model identifier ({INVALID_SERVED_MODEL})"
-        ) from None
+        raw_model = data["model"]
+        if is_valid_served_model(raw_model):
+            served_model = raw_model
+        else:
+            raise LLMError(
+                f"served_model_invalid: provider returned invalid model identifier ({INVALID_SERVED_MODEL})"
+            ) from None
     try:
         return ChatResponse(
             content=raw_content,

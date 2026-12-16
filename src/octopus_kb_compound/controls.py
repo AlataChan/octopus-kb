@@ -185,6 +185,47 @@ def contains_active_secret(value: str, *, extra_secrets: Iterable[str | None] = 
     return any(secret in value for secret in known)
 
 
+class ActiveSecretLeakError(ValueError):
+    """Model output contained an active configured credential."""
+
+
+def assert_no_active_secret(
+    raw_text: str,
+    parsed: object = None,
+    *,
+    extra_secrets: Iterable[str | None] = (),
+) -> None:
+    """Raise ``ActiveSecretLeakError`` if ``raw_text`` or any decoded JSON string contains an active secret."""
+    known = _normalize_secrets((*_ACTIVE_SECRETS.get(), *extra_secrets))
+    if not known:
+        return
+    if raw_text and any(secret in raw_text for secret in known):
+        raise ActiveSecretLeakError("model_output_contains_credential")
+    if parsed is None:
+        return
+    seen: set[int] = set()
+    stack: list[object] = [parsed]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any(secret in item for secret in known):
+                raise ActiveSecretLeakError("model_output_contains_credential")
+        elif isinstance(item, dict):
+            obj_id = id(item)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, (list, tuple)):
+            obj_id = id(item)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(item)
+
+
 def scrub(text: str, *, secrets: Iterable[str | None] = ()) -> str:
     """Remove known runtime secrets and R-A secret spans in a single right-to-left pass."""
     raw = str(text or "")

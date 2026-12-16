@@ -15,11 +15,12 @@ from typing import Any
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
+    ActiveSecretLeakError,
     InterpretationStore,
     PolicyError,
     Reservation,
     accounted_input,
-    contains_active_secret,
+    assert_no_active_secret,
     interpretation_key,
     is_valid_served_model,
     load_budget,
@@ -175,7 +176,7 @@ def propose_from_raw(
     with secret_scope((profile.api_key,)):
         client = ChatClient(**profile.as_client_kwargs())
         try:
-            proposal, raw_response, response_key, replayed, producing_attempt, base_digest, served_model = _request_proposal_json(
+            proposal, raw_response, response_key, replayed, producing_attempt, base_digest, attempt_digest, served_model = _request_proposal_json(
                 client,
                 prompt,
                 root,
@@ -188,50 +189,19 @@ def propose_from_raw(
             )
         except LLMError as exc:
             raise ProposeRuntimeError(str(exc)) from None
-        raw_out_bytes = raw_response.encode("utf-8")
-        if not isinstance(proposal, dict):
-            _write_rejection(
-                root,
-                "schema_invalid",
-                {
-                    "reason": "schema_invalid",
-                    "status_code": 200,
-                    "content_type": "application/json",
-                    "byte_length": len(raw_out_bytes),
-                    "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
-                    "error_paths": [""],
-                },
-            )
-            raise ProposeRuntimeError("proposal schema invalid")
-
-        _stamp_proposal(
-            proposal,
-            proposal_id=proposal_id_from_key(response_key),
-            raw_rel_path=raw_rel_path,
-            raw_sha=raw_sha,
-            profile_key=profile_key,
-            model=profile.model,
-            prompt_sha=prompt_sha,
-        )
-
-        error_paths = validate_proposal_error_paths(proposal)
-        if error_paths:
-            _write_rejection(
-                root,
-                "schema_invalid",
-                {
-                    "reason": "schema_invalid",
-                    "status_code": 200,
-                    "content_type": "application/json",
-                    "byte_length": len(raw_out_bytes),
-                    "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
-                    "error_paths": error_paths,
-                },
-            )
-            raise ProposeRuntimeError("proposal schema invalid")
+        stamp_kwargs = {
+            "proposal_id": proposal_id_from_key(response_key),
+            "raw_rel_path": raw_rel_path,
+            "raw_sha": raw_sha,
+            "profile_key": profile_key,
+            "model": profile.model,
+            "prompt_sha": prompt_sha,
+        }
+        proposal = _validate_selected_proposal(root, raw_response, parsed=proposal, **stamp_kwargs)
 
         if not replayed:
-            stored = InterpretationStore(root).publish(
+            store = InterpretationStore(root)
+            stored = store.publish(
                 response_key,
                 raw_response,
                 provenance=source_provenance,
@@ -240,17 +210,15 @@ def propose_from_raw(
                 served_model=served_model,
             )
             if stored != raw_response:
-                proposal = json.loads(stored)
-                raw_response = stored
-                _stamp_proposal(
-                    proposal,
-                    proposal_id=proposal_id_from_key(response_key),
-                    raw_rel_path=raw_rel_path,
-                    raw_sha=raw_sha,
-                    profile_key=profile_key,
-                    model=profile.model,
-                    prompt_sha=prompt_sha,
-                )
+                proposal = _validate_selected_proposal(root, stored, **stamp_kwargs)
+            store.record_attempt(
+                response_key,
+                provenance=source_provenance,
+                request_digest_hex=attempt_digest,
+                attempt=producing_attempt,
+                served_model=served_model,
+                reason="accepted",
+            )
         saved = save_proposal(proposal, root)
         write_lineage(root, proposal)
         return ProposeResult(
@@ -259,6 +227,88 @@ def propose_from_raw(
             operations=len(proposal.get("operations", [])),
             replayed=replayed,
         )
+
+
+_UNPARSED = object()
+
+
+def _reject_credential_leak(vault: Path, byte_length: int, sha256_hex: str) -> None:
+    _write_rejection(
+        vault,
+        "model_output_contains_credential",
+        {
+            "reason": "model_output_contains_credential",
+            "byte_length": byte_length,
+            "sha256": sha256_hex,
+        },
+    )
+
+
+def _validate_selected_proposal(
+    root: Path,
+    raw_response: str,
+    *,
+    parsed: Any = _UNPARSED,
+    proposal_id: str,
+    raw_rel_path: str,
+    raw_sha: str,
+    profile_key: str,
+    model: str,
+    prompt_sha: str,
+) -> dict[str, Any]:
+    decoded = parsed
+    if decoded is _UNPARSED:
+        try:
+            decoded = json.loads(raw_response)
+        except (ValueError, RecursionError):
+            decoded = _UNPARSED
+    raw_out_bytes = raw_response.encode("utf-8")
+    try:
+        assert_no_active_secret(raw_response, None if decoded is _UNPARSED else decoded)
+    except ActiveSecretLeakError:
+        _reject_credential_leak(root, len(raw_out_bytes), hashlib.sha256(raw_out_bytes).hexdigest())
+        raise ProposeRuntimeError(
+            "model_output_contains_credential: model response contained an active credential"
+        ) from None
+    if decoded is _UNPARSED or not isinstance(decoded, dict):
+        _write_rejection(
+            root,
+            "schema_invalid",
+            {
+                "reason": "schema_invalid",
+                "status_code": 200,
+                "content_type": "application/json",
+                "byte_length": len(raw_out_bytes),
+                "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                "error_paths": [""],
+            },
+        )
+        raise ProposeRuntimeError("proposal schema invalid")
+    _stamp_proposal(
+        decoded,
+        proposal_id=proposal_id,
+        raw_rel_path=raw_rel_path,
+        raw_sha=raw_sha,
+        profile_key=profile_key,
+        model=model,
+        prompt_sha=prompt_sha,
+    )
+    error_paths = validate_proposal_error_paths(decoded)
+    if error_paths:
+        _write_rejection(
+            root,
+            "schema_invalid",
+            {
+                "reason": "schema_invalid",
+                "status_code": 200,
+                "content_type": "application/json",
+                "byte_length": len(raw_out_bytes),
+                "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                "error_paths": error_paths,
+            },
+        )
+        raise ProposeRuntimeError("proposal schema invalid")
+    return decoded
 
 
 def _stamp_proposal(
@@ -347,7 +397,7 @@ def _request_proposal_json(
     model: str,
     profile_name: str = "default",
     source_sha256: str | None = None,
-) -> tuple[Any, str, str, bool, int, str, str]:
+) -> tuple[Any, str, str, bool, int, str, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
     try:
@@ -377,23 +427,15 @@ def _request_proposal_json(
             source_sha256=source_sha256,
         )
         if sent.replayed:
-            return json.loads(sent.content), sent.content, sent.key, True, attempt, sent.base_digest, sent.served_model
+            return _UNPARSED, sent.content, sent.key, True, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
         parsed = _UNPARSED
         if sent.content:
             try:
                 parsed = json.loads(sent.content)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 pass
         if parsed is not _UNPARSED:
-            store.record_attempt(
-                sent.key,
-                provenance=provenance,
-                request_digest_hex=sent.attempt_digest,
-                attempt=attempt,
-                served_model=sent.served_model,
-                reason="accepted",
-            )
-            return parsed, sent.content, sent.key, False, attempt, sent.base_digest, sent.served_model
+            return parsed, sent.content, sent.key, False, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
         store.record_attempt(
             sent.key,
             provenance=provenance,
@@ -462,20 +504,6 @@ def _controlled_send(
     store = InterpretationStore(vault)
     cached = store.lookup(base.key)
     if isinstance(cached, str):
-        if contains_active_secret(cached):
-            raw_cached = cached.encode("utf-8")
-            _write_rejection(
-                vault,
-                "model_output_contains_credential",
-                {
-                    "reason": "model_output_contains_credential",
-                    "byte_length": len(raw_cached),
-                    "sha256": hashlib.sha256(raw_cached).hexdigest(),
-                },
-            )
-            raise LLMError(
-                "model_output_contains_credential: replayed response contained an active credential"
-            ) from None
         winner = store.read_winner(base.key)
         return _Send(
             cached,
@@ -542,14 +570,10 @@ def _controlled_send(
             response = client.chat(request, retries=0)
         except LLMCredentialLeakError as exc:
             budget.settle(reservation, None, timeout=True)
-            _write_rejection(
+            _reject_credential_leak(
                 vault,
-                "model_output_contains_credential",
-                {
-                    "reason": "model_output_contains_credential",
-                    "byte_length": exc.body_length if exc.body_length is not None else 0,
-                    "sha256": exc.body_sha256 or hashlib.sha256(b"").hexdigest(),
-                },
+                exc.body_length if exc.body_length is not None else 0,
+                exc.body_sha256 or hashlib.sha256(b"").hexdigest(),
             )
             raise
         except LLMInvalidOutputError as exc:
@@ -575,20 +599,6 @@ def _controlled_send(
             budget.settle(reservation, None, timeout=True)
             raise
         budget.settle(reservation, _observed_usage(response, reservation))
-        if contains_active_secret(response.content):
-            raw_leaked = response.content.encode("utf-8")
-            _write_rejection(
-                vault,
-                "model_output_contains_credential",
-                {
-                    "reason": "model_output_contains_credential",
-                    "byte_length": len(raw_leaked),
-                    "sha256": hashlib.sha256(raw_leaked).hexdigest(),
-                },
-            )
-            raise LLMError(
-                "model_output_contains_credential: model response contained an active credential"
-            ) from None
         raw_served = response.model
         if not is_valid_served_model(raw_served):
             safe_endpoint = sanitize_endpoint(endpoint)
@@ -622,9 +632,6 @@ class _Bound:
     redacted: list[dict]
     digest: str
     key: str
-
-
-_UNPARSED = object()
 
 
 def _bind_request(

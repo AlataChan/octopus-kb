@@ -721,7 +721,7 @@ def _load_approval(path: Path | None) -> dict | None:
         raise ValidateInputError(f"Invalid approval JSON: {exc}") from exc
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValidateInputError(f"Invalid approval JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValidateInputError("Invalid approval JSON: expected JSON object")
