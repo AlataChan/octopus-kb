@@ -1268,6 +1268,13 @@ def _check_orphan_or_ambiguous_txn_for_proposal(
                 f"control_tree_unsafe:.octopus-kb/txn/{name} "
                 f"(control_dir_symlink:.octopus-kb/txn/{name})"
             )
+        if not stat.S_ISDIR(est.st_mode):
+            if audit.is_os_metadata_file(name, est.st_mode):
+                continue
+            kind, base_id, _ = audit.parse_txn_dir_name(name)
+            if kind in ("attempt", "attempt_casefold", "legacy") and base_id.casefold() == want_cf:
+                raise audit.unexpected_txn_entry_error(name)
+            continue
         kind, base_id, att = audit.parse_txn_dir_name(name)
         if kind in ("attempt", "attempt_casefold") and base_id.casefold() == want_cf:
             if base_id != proposal_id or kind == "attempt_casefold":

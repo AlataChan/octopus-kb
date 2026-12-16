@@ -28,6 +28,7 @@ _NUMBERED_AUDIT_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)\.[jJ][
 _LEGACY_AUDIT_RE = re.compile(r"^(\d{14})-([A-Za-z0-9_-]{1,128})\.[jJ][sS][oO][nN]$")
 _ATTEMPT_TXN_DIR_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.a([1-9][0-9]*)$")
 _ATTEMPT_TXN_DIR_CI_RE = re.compile(r"^([A-Za-z0-9_-]{1,128})\.[aA]([1-9][0-9]*)$")
+_OS_METADATA_FILENAMES_CF = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VALID_AUDIT_STATUSES = frozenset(
     {"pending", "applied", "rolled_back", "rolled_back_with_conflicts"}
@@ -90,6 +91,21 @@ def is_valid_txn_folder_name(name: str, *, allow_attempt: bool = True) -> bool:
     if kind == "legacy":
         return True
     return allow_attempt and kind == "attempt"
+
+
+def is_os_metadata_file(name: str, st_mode: int) -> bool:
+    """Return True iff an entry directly under ``txn/`` is a known OS metadata regular file."""
+    if not stat.S_ISREG(st_mode):
+        return False
+    return name.casefold() in _OS_METADATA_FILENAMES_CF or name.startswith("._")
+
+
+def unexpected_txn_entry_error(name: str) -> ValidateInputError:
+    """Return a clear error for an unexpected non-directory entry directly under ``txn/``."""
+    return ValidateInputError(
+        f"unexpected_txn_entry:{name} "
+        f"(unexpected non-directory entry .octopus-kb/txn/{name}; inspect and remove it before retrying)"
+    )
 
 
 def _is_sha256(value: object) -> bool:
@@ -396,6 +412,10 @@ def find_open_transaction(
                 f"control_tree_unsafe:.octopus-kb/txn/{name} "
                 f"(control_dir_symlink:.octopus-kb/txn/{name})"
             )
+        if not stat.S_ISDIR(est.st_mode):
+            if is_os_metadata_file(name, est.st_mode):
+                continue
+            raise unexpected_txn_entry_error(name)
         name_cf = name.casefold()
         if name_cf in seen_txn_cf:
             raise ValidateInputError("proposal_id_casefold_collision")
