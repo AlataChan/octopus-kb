@@ -15,7 +15,8 @@ octopus-kb recover --vault <vault> -- <id>
 
 Typical refusals that lead here:
 
-- `legacy_txn_superseded:<id>@a<N>` — a `pending` legacy bare `.octopus-kb/txn/<id>/` audit is contradicted by an `applied` record for `<id>` at the same or a later attempt (`a<N>`) in `.octopus-kb/apply-log.jsonl`.
+- `txn_superseded:<id>@a<N>` / `legacy_txn_superseded:<id>@a<N>` — a `pending` audit (attempt-scoped `.octopus-kb/txn/<id>.a<N>/` uses `txn_superseded`; legacy bare `.octopus-kb/txn/<id>/` or `.octopus-kb/staging/<id>/` keeps the `legacy_txn_superseded` spelling) is contradicted by a valid `applied` record for `<id>` at the same or a later attempt (`a<N>`) in `.octopus-kb/apply-log.jsonl`, or by a later closed audit attempt.
+- `apply_log_invalid_attempt:<id>` — a row matching `<id>` in `.octopus-kb/apply-log.jsonl` has a present `attempt` field that is not a positive integer (checked across all recovery branches — pending rollback and terminal cleanup, scoped and legacy layouts, every status — before any page mutation, deletion, or quarantine).
 - `legacy_txn_ownership_unproven:<id>` — a legacy bare `.octopus-kb/txn/<id>/` folder failed byte-hash verification, is missing a required file, or has live `wiki/` pages that still reflect an active retry during `rolled_back` cleanup (real modifications where `before_sha256 != after_sha256` and created pages are checked; no-op modified pages where `before_sha256 == after_sha256` carry no evidence and are skipped).
 - `legacy_txn_evidence_missing:<id>` — a `pending` legacy bare audit's `.octopus-kb/txn/<id>/` folder is completely missing (candidate copies may exist under `.octopus-kb/legacy-quarantine/<id>.<n>/`).
 - `legacy_txn_ambiguous:<id>` — a bare `.octopus-kb/txn/<id>/` folder cannot be uniquely matched to one non-terminal audit.
@@ -29,7 +30,7 @@ Typical refusals that lead here:
 
 Before moving, restoring, or deleting any file:
 
-1. **Pause local writers and let sync finish** — stop any running `octopus-kb` commands and editors so no new writes start, and wait until all sync clients (Obsidian Sync, iCloud, Dropbox, Syncthing, Git sync) finish syncing `.octopus-kb/audit/`, `.octopus-kb/txn/`, and `.octopus-kb/apply-log.jsonl` across every replica. Many partial-sync refusals (including `legacy_txn_superseded`) clear automatically once current audit records and transaction files arrive, and normal `octopus-kb recover --vault <vault> -- <id>` will then succeed directly.
+1. **Pause local writers and let sync finish** — stop any running `octopus-kb` commands and editors so no new writes start, and wait until all sync clients (Obsidian Sync, iCloud, Dropbox, Syncthing, Git sync) finish syncing `.octopus-kb/audit/`, `.octopus-kb/txn/`, and `.octopus-kb/apply-log.jsonl` across every replica. Many partial-sync refusals (including `txn_superseded` and `legacy_txn_superseded`) clear automatically once current audit records and transaction files arrive, and normal `octopus-kb recover --vault <vault> -- <id>` will then succeed directly.
 2. **Pause sync clients** — once every replica has finished syncing, pause sync clients before moving, restoring, or editing any files so intermediate manual repair steps are not propagated mid-procedure.
 3. **Take a full backup** — copy the entire vault (including `.octopus-kb/`) to a location **outside the vault**.
 4. **Inspect the audited staging path and attempt history** — inspect `.octopus-kb/audit/<id>*.json` (noting each record's `staging_path`, `attempt`, `status`, `cleanup_pending`, `file_hashes`, and `created_inodes`), `.octopus-kb/apply-log.jsonl`, `.octopus-kb/txn/`, and `.octopus-kb/legacy-quarantine/`, and compare live `wiki/` files against the audit records.
@@ -119,24 +120,27 @@ If the audit status is **`pending`**, if ownership or replica state is **uncerta
       octopus-kb recover --vault <vault> -- <id>
       ```
 
-### 4. Superseded Pending Legacy Audit (`legacy_txn_superseded:<id>@a<N>`)
+### 4. Superseded Pending Audit or Invalid Apply-Log Row (`txn_superseded:<id>@a<N>`, `legacy_txn_superseded:<id>@a<N>`, `apply_log_invalid_attempt:<id>`)
 
-Before mutating any page during `pending` legacy bare-folder recovery (`staging_path` equal to `.octopus-kb/txn/<id>`), `octopus-kb` reads `.octopus-kb/apply-log.jsonl` with its strict byte-level reader. If the log already records `<id>` as `applied` at the same or a later attempt (`a<N>`), recovery refuses with `legacy_txn_superseded:<id>@a<N>` and leaves every `wiki/` page, `.octopus-kb/txn/<id>/`, and the audit record untouched.
+Before any page mutation, deletion, or quarantine in **every** recovery branch — pending rollback and terminal cleanup (`applied`, `rolled_back`, `rolled_back_with_conflicts`), for both attempt-scoped `.octopus-kb/txn/<id>.a<N>/` and legacy bare `.octopus-kb/txn/<id>/` layouts — `octopus-kb` runs one shared log check (`_require_log_consistent`) that reads `.octopus-kb/apply-log.jsonl` with its strict byte-level reader:
 
-This typically happens on a partially synced replica where an older `pending` audit arrived before a committed retry's `applied` audit (`<id>.a<N>.json`).
+- Every row matching `<id>` is validated regardless of row order or outcome; any present `attempt` value that is not a positive integer refuses with `apply_log_invalid_attempt:<id>`. (Rows without an `attempt` field and rows for other proposal IDs remain compatible.)
+- For a `pending` audit of attempt `N`, if a valid `applied` log row has attempt `M >= N` or a later closed audit attempt `M > N` is visible, recovery refuses with `txn_superseded:<id>@a<M>` (or `legacy_txn_superseded:<id>@a<M>` for legacy layouts) and leaves every `wiki/` page, `.octopus-kb/txn/` folder, `cleanup_pending` marker, and audit record untouched.
+
+This typically happens on a partially synced replica where an older `pending` audit arrived before a committed attempt's `applied` audit (`<id>.a<N>.json`), or where a row in `.octopus-kb/apply-log.jsonl` was edited or corrupted.
 
 Steps:
 
-1. **Do not** roll back, delete `.octopus-kb/txn/<id>/`, or edit audit files.
-2. **Let replicas finish syncing** so the current audit records (including `<id>.a<N>.json`) arrive, then **pause sync clients**.
+1. **Do not** roll back, delete `.octopus-kb/txn/<id>.a<N>/` or `.octopus-kb/txn/<id>/`, or edit audit files.
+2. **Let replicas finish syncing** so the current audit records (including `<id>.a<N>.json`) and an intact `.octopus-kb/apply-log.jsonl` arrive, then **pause sync clients**.
 3. Run recovery again:
 
    ```sh
    octopus-kb recover --vault <vault> -- <id>
    ```
 
-   Both current audit records must arrive (the committed attempt's `<id>.a<N>.json` and the current copy of the older attempt's audit) before recovery can proceed. Once the `applied` audit is present, recovery preserves the committed pages, quarantines `.octopus-kb/txn/<id>/`, and clears `cleanup_pending`.
-4. If `.octopus-kb/apply-log.jsonl` itself fails with `apply_log_torn`, restore an untorn copy from a trusted replica or backup before retrying recovery.
+   Once the current `applied` audit and valid apply-log are present, recovery reports `already_applied`, preserves the committed pages, cleans up the attempt-scoped folder (or quarantines a legacy bare `.octopus-kb/txn/<id>/` folder), and clears `cleanup_pending`.
+4. If `.octopus-kb/apply-log.jsonl` itself fails with `apply_log_torn` or `apply_log_invalid_attempt:<id>`, restore an untorn, valid copy from a trusted replica or backup before retrying recovery.
 
 ---
 

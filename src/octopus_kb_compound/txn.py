@@ -229,13 +229,15 @@ def _legacy_txn_evidence_missing_error(root: Path, proposal_id: str) -> Validate
     )
 
 
-def _legacy_txn_superseded_error(
+def _txn_superseded_error(
     root: Path,
     proposal_id: str,
     attempt: int,
     *,
+    is_legacy: bool,
     detail: str | None = None,
 ) -> ValidateInputError:
+    code = "legacy_txn_superseded" if is_legacy else "txn_superseded"
     q_hint = _quarantine_hint(root, proposal_id)
     reason = (
         detail
@@ -243,68 +245,114 @@ def _legacy_txn_superseded_error(
         else f"apply-log.jsonl already records {proposal_id} attempt {attempt} as applied in {root}"
     )
     return ValidateInputError(
-        f"legacy_txn_superseded:{proposal_id}@a{attempt} "
+        f"{code}:{proposal_id}@a{attempt} "
         f"({reason}; let replicas finish syncing, then recover again{q_hint}; see {_RECOVERY_GUIDE})"
     )
 
 
-def _applied_log_row_attempt(item: dict[str, Any], proposal_id: str) -> int:
-    """Return the validated positive-integer attempt for a matching ``applied`` log row.
+def _validate_log_row_attempt(item: dict[str, Any], proposal_id: str) -> int | None:
+    """Validate ``attempt`` on a matching apply-log row.
 
-    An absent ``attempt`` field stays compatible with historical logs (attempt 1).
+    An absent ``attempt`` field stays compatible with historical logs (returns ``None``).
     A present field that is not a positive integer refuses with ``apply_log_invalid_attempt:<id>``.
     """
     if "attempt" not in item:
-        return 1
+        return None
     raw_att = item["attempt"]
     if isinstance(raw_att, bool) or not isinstance(raw_att, int) or raw_att <= 0:
-        raise ValidateRuntimeError(f"apply_log_invalid_attempt:{proposal_id}")
+        raise ValidateRuntimeError(
+            f"apply_log_invalid_attempt:{proposal_id} "
+            f"(invalid attempt value in .octopus-kb/apply-log.jsonl; see {_RECOVERY_GUIDE})"
+        )
     return raw_att
 
 
-def _check_legacy_txn_not_superseded(
-    root: Path,
+def _require_log_consistent(
+    vault: Path,
     proposal_id: str,
-    attempt_num: int,
+    audit: Mapping[str, Any],
+    *,
     attempts_map: Mapping[int, tuple[Path, dict[str, Any]]] | None = None,
-) -> None:
-    """Refuse pending legacy recovery when a later closed audit or applied log supersedes it."""
-    later_closed_att: int | None = None
-    later_closed_status: str | None = None
-    if attempts_map is not None:
-        for att, (_, data) in sorted(attempts_map.items()):
-            if att <= attempt_num:
-                continue
-            att_status = data.get("status")
-            if (
-                att_status in ("applied", "rolled_back", "rolled_back_with_conflicts")
-                and not bool(data.get("cleanup_pending", False))
-            ):
-                later_closed_att = att
-                later_closed_status = str(att_status)
+) -> list[dict[str, Any]]:
+    """Shared apply-log consistency check run first in every recovery branch.
+
+    (a) Reads ``.octopus-kb/apply-log.jsonl`` via the shared byte-level reader.
+    (b) Validates EVERY row whose ``proposal_id`` matches regardless of row order or
+        outcome: any present ``attempt`` that is not a positive integer refuses with
+        ``apply_log_invalid_attempt:<id>`` (absent ``attempt`` and unrelated rows stay
+        compatible).
+    (c) For a ``pending`` audit of attempt ``N``, refuses with
+        ``txn_superseded:<id>@a<M>`` (or ``legacy_txn_superseded:<id>@a<M>`` for
+        legacy bare ``txn/<id>`` / ``staging/<id>`` layouts) if a valid ``applied``
+        log row has attempt ``M >= N`` or a later closed audit attempt ``M > N`` is
+        already visible.
+    """
+    records = read_apply_log(vault)
+
+    status = audit.get("status")
+    raw_attempt = audit.get("attempt")
+    if raw_attempt is None:
+        attempt_num = 1
+    elif isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt <= 0:
+        raise ValidateRuntimeError(f"audit_malformed:{proposal_id}")
+    else:
+        attempt_num = raw_attempt
+
+    staging_path = audit.get("staging_path")
+    is_legacy = staging_path in (
+        f".octopus-kb/txn/{proposal_id}",
+        f".octopus-kb/staging/{proposal_id}",
+    )
 
     superseding_log: int | None = None
-    for item in read_apply_log(root):
-        if item.get("proposal_id") != proposal_id or item.get("outcome") != "applied":
+    for item in records:
+        if item.get("proposal_id") != proposal_id:
             continue
-        logged_att = _applied_log_row_attempt(item, proposal_id)
-        if logged_att >= attempt_num and (superseding_log is None or logged_att > superseding_log):
-            superseding_log = logged_att
+        validated_att = _validate_log_row_attempt(item, proposal_id)
+        if status == "pending" and item.get("outcome") == "applied":
+            logged_att = 1 if validated_att is None else validated_att
+            if logged_att >= attempt_num and (
+                superseding_log is None or logged_att > superseding_log
+            ):
+                superseding_log = logged_att
 
-    if later_closed_att is not None and (
-        superseding_log is None or later_closed_att >= superseding_log
-    ):
-        raise _legacy_txn_superseded_error(
-            root,
-            proposal_id,
-            later_closed_att,
-            detail=(
-                f"later attempt {later_closed_att} for {proposal_id} is already visible "
-                f"and closed ({later_closed_status}) in {root}"
-            ),
-        )
-    if superseding_log is not None:
-        raise _legacy_txn_superseded_error(root, proposal_id, superseding_log)
+    if status == "pending":
+        later_closed_att: int | None = None
+        later_closed_status: str | None = None
+        if attempts_map is not None:
+            for att, (_, data) in sorted(attempts_map.items()):
+                if att <= attempt_num:
+                    continue
+                att_status = data.get("status")
+                if (
+                    att_status in ("applied", "rolled_back", "rolled_back_with_conflicts")
+                    and not bool(data.get("cleanup_pending", False))
+                ):
+                    later_closed_att = att
+                    later_closed_status = str(att_status)
+
+        if later_closed_att is not None and (
+            superseding_log is None or later_closed_att >= superseding_log
+        ):
+            raise _txn_superseded_error(
+                vault,
+                proposal_id,
+                later_closed_att,
+                is_legacy=is_legacy,
+                detail=(
+                    f"later attempt {later_closed_att} for {proposal_id} is already visible "
+                    f"and closed ({later_closed_status}) in {vault}"
+                ),
+            )
+        if superseding_log is not None:
+            raise _txn_superseded_error(
+                vault,
+                proposal_id,
+                superseding_log,
+                is_legacy=is_legacy,
+            )
+
+    return records
 
 
 def _fsync_legacy_quarantine_parents(root: Path) -> None:
@@ -1211,23 +1259,35 @@ def _fsync_tree_dirs(root_dir: Path) -> None:
         fsync_dir(directory)
 
 
+def _records_have_entry(
+    records: list[dict[str, Any]],
+    proposal_id: str,
+    attempt: object,
+    outcome: str,
+) -> bool:
+    for item in records:
+        if item.get("proposal_id") != proposal_id or item.get("outcome") != outcome:
+            continue
+        if outcome == "applied":
+            effective_att = 1 if "attempt" not in item else item["attempt"]
+            if effective_att == attempt:
+                return True
+        elif item.get("attempt") == attempt:
+            return True
+    return False
+
+
 def _apply_log_has_record(
     root: Path,
     proposal_id: str,
     attempt: object,
     outcome: str,
 ) -> bool:
-    found = False
-    for item in read_apply_log(root):
-        if item.get("proposal_id") != proposal_id or item.get("outcome") != outcome:
-            continue
-        if outcome == "applied":
-            logged_att = _applied_log_row_attempt(item, proposal_id)
-            if logged_att == attempt:
-                found = True
-        elif item.get("attempt") == attempt:
-            found = True
-    return found
+    records = read_apply_log(root)
+    for item in records:
+        if item.get("proposal_id") == proposal_id:
+            _validate_log_row_attempt(item, proposal_id)
+    return _records_have_entry(records, proposal_id, attempt, outcome)
 
 
 def _cleanup_conflicting_txn_dir(
@@ -1381,6 +1441,7 @@ def _run_terminal_cleanup(
     is_legacy_bare_txn = not is_legacy_dir and txn_dir.name == proposal_id
 
     try:
+        records = _require_log_consistent(root, proposal_id, entry)
         if is_legacy_bare_txn:
             if status == "rolled_back":
                 _verify_legacy_rollback_reflected_on_disk(
@@ -1405,7 +1466,7 @@ def _run_terminal_cleanup(
 
         if status == "applied":
             attempt_val = entry.get("attempt")
-            has_applied_log = _apply_log_has_record(root, proposal_id, attempt_val, "applied")
+            has_applied_log = _records_have_entry(records, proposal_id, attempt_num, "applied")
         else:
             attempt_val = None
             has_applied_log = False
@@ -1469,6 +1530,7 @@ def reconcile_terminal_cleanup(
 ) -> ApplyResult:
     """Finish any pending terminal audit sync or post-transition cleanup on recovery."""
     if not entry.get("cleanup_pending"):
+        _require_log_consistent(root, proposal_id, entry)
         return audit_status_result(root, audit_path, entry, cleanup_pending=False)
 
     # First ensure the terminal audit directory itself is durably synced (never lie about terminal state).
@@ -1840,8 +1902,7 @@ def recover_locked(
     verified_backups: dict[str, bytes] = {}
     preflight_conflicts: set[str] = set()
     try:
-        if is_legacy_bare_txn or is_legacy_dir:
-            _check_legacy_txn_not_superseded(root, proposal_id, attempt_num, attempts_map)
+        _require_log_consistent(root, proposal_id, entry, attempts_map=attempts_map)
         if is_legacy_bare_txn:
             _verify_legacy_txn_ownership(
                 root,
