@@ -300,7 +300,9 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
 6. **Remaining fixes.** R10.3-4 (qualified part titles, combined-path provenance), R14.2-4, migrate defaults and `exclude_globs`, Gov-perf `st_nlink` short-circuit.
 **Execution note (Cla, Architect · 2026-12-16).** v0.7 ships in two batches.
 - **Batch 1 (text correctness):** items 1, 3 and 4, plus two v0.6.2 carry-overs from the final review: refuse an older `pending` legacy audit when a later closed attempt is visible, and refuse matching `applied` log rows whose `attempt` is not a positive integer.
-- **Batch 2:** items 2, 5 and 6, plus R2.4b.
+- **Batch 1 accepted** (Dex, Reviewer: 7.75 at round 3, 678b506). Page frontmatter scalars stay strings, as in v0.6.2. Alias edits replace only the `aliases` span. Apply never rewrites proposal paths.
+- **Batch 2:** item 2 (DOCX images, `--keep-original`, and a new `export-wiki` command that applies `asset_base_url`), plus the batch 1 review carry-overs.
+- **Batch 3:** items 5 and 6, plus R2.4b and Gov-perf.
 - **Correction to item 1:** PyYAML drops comments, so frontmatter that contains comments keeps refusing rewrites (the A5 guard stays for that case). The guard is retired only for the shapes the codec round-trips.
 
 7. **Optional, not committed:** a deterministic heading-based `split-raw` for long documents (proposed in B). It ships only if a real large-document sample shows that A5's input limit makes the daily workflow unusable. This matches the 2026-11-09 guidance on long-document splitting (4–6 days, its own phase).
