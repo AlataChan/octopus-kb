@@ -268,7 +268,7 @@ def test_cli_ingest_file_writes_raw_page(tmp_path: Path, monkeypatch: pytest.Mon
     source_file = tmp_path / "report.pdf"
     source_file.write_text("ignored", encoding="utf-8")
 
-    def fake_convert(file_path: str):
+    def fake_convert(file_path: str, *, max_file_bytes: int | None = None):
         assert file_path == str(source_file)
         return (
             "# Q3 Research Report\n\nThird-quarter architecture review.\n",

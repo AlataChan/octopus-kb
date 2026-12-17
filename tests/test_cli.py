@@ -303,7 +303,7 @@ def test_cli_ingest_file_returns_1_when_markitdown_missing(tmp_path, monkeypatch
 
     import octopus_kb_compound.ingest as ingest_module
 
-    def raise_missing(_path):
+    def raise_missing(_path, *, max_file_bytes=None):
         raise ingest_module.OptionalDependencyMissing("markitdown is required")
 
     monkeypatch.setattr(ingest_module, "convert_file_to_markdown", raise_missing)

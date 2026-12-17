@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 from pathlib import Path
 import sys
@@ -213,16 +212,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
-def _convert_file_with_limit(file_path: str, *, max_file_bytes: int) -> tuple[str, dict[str, object]]:
-    fn = ingest.convert_file_to_markdown
-    params = inspect.signature(fn).parameters
-    if "max_file_bytes" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    ):
-        return fn(file_path, max_file_bytes=max_file_bytes)
-    return fn(file_path)
-
-
 def _main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -304,7 +293,7 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             config = load_config(args.vault)
             ingest.check_ingest_file_size(args.path, max_file_bytes=config.ingest.max_file_bytes)
-            body, metadata = _convert_file_with_limit(
+            body, metadata = ingest.convert_file_to_markdown(
                 str(args.path),
                 max_file_bytes=config.ingest.max_file_bytes,
             )

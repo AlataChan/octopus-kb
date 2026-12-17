@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.cli import main
 from octopus_kb_compound.export import export_graph_artifacts
@@ -627,3 +629,39 @@ def test_q1_explicit_classification_exact_case_sensitive_and_revision_part_excep
         ".octopus-kb/revisions/rev_abc/0000.md",
         ".octopus-kb/revisions/rev_def/0000.md",
     ]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("C++ C++", ["C++"]),
+        ("C# C#", ["C#"]),
+        ("[[C++]] C++", []),
+        ("[[C#]] C# and C++ C++", ["C++"]),
+        ("[[C++]] C++ and plain C", ["C"]),
+    ],
+)
+def test_nit_inverted_repeat_and_existing_link_overlap_suppression(body: str, expected: list[str]):
+    """Inverted test_repeat: suggest_links suppresses ALL overlapping occurrences before deduplicating pages."""
+    pages = [
+        PageRecord(
+            path=f"wiki/{name}.md",
+            title=name,
+            body="",
+            frontmatter={
+                "title": name,
+                "role": "entity",
+                "summary": "summary",
+                "type": "entity",
+                "layer": "wiki",
+                "lang": "en",
+            },
+        )
+        for name in ("C", "C#", "C++")
+    ]
+    hits = [h.target_title for h in suggest_links(body, pages)]
+    assert hits == expected
+
+    # Self-page mention of C++ also suppresses overlapping shorter C
+    self_hits = [h.target_title for h in suggest_links("C++ extends systems code.", pages, current_path="wiki/C++.md")]
+    assert self_hits == []

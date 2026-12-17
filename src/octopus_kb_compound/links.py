@@ -442,21 +442,24 @@ def suggest_links(
 
     current_key = normalize_page_name(current_title or "")
     searchable = _mask_wikilink_spans(mask_markdown_code(body), parsed_links).casefold()
-    candidates: list[tuple[int, int, int, int, PageRecord, str]] = []
+    candidates: list[tuple[int, int, int, int, PageRecord, str, bool]] = []
 
     for page_idx, page in enumerate(pages):
-        if current_path is not None and page.path == current_path:
-            continue
-        if current_path is None and current_key and normalize_page_name(page.title) == current_key:
-            continue
-        if page.path in existing_paths:
-            continue
+        is_self = (
+            (current_path is not None and page.path == current_path)
+            or (
+                current_path is None
+                and bool(current_key)
+                and normalize_page_name(page.title) == current_key
+            )
+        )
+        is_existing = page.path in existing_paths
         for alias_idx, alias in enumerate(_page_aliases(page)):
             alias_cf = alias.casefold()
             if not alias_cf:
                 continue
             key = normalize_page_name(alias)
-            if not key or key in existing_keys:
+            if not key:
                 continue
             resolved = page_index.resolve_target(alias)
             if resolved is None or resolved.path != page.path:
@@ -464,37 +467,41 @@ def suggest_links(
             prefix = r"(?<![A-Za-z0-9_])" if _is_ascii_word(alias_cf[0]) else ""
             suffix = r"(?![A-Za-z0-9_])" if _is_ascii_word(alias_cf[-1]) else ""
             pattern = f"{prefix}{re.escape(alias_cf)}{suffix}"
+            suppressed = is_self or is_existing or (key in existing_keys)
             for match in re.finditer(pattern, searchable):
                 candidates.append(
-                    (match.start(), match.end(), page_idx, alias_idx, page, alias)
+                    (match.start(), match.end(), page_idx, alias_idx, page, alias, suppressed)
                 )
 
-    # Prefer longer overlapping matches (e.g., C++ suppresses C) before earlier position.
+    # 1. Suppress ALL overlapping occurrences longest-first before deduplicating pages.
     candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2], item[3]))
     occupied: list[tuple[int, int]] = []
-    seen_paths: set[str] = set()
-    hits: list[tuple[int, LinkSuggestion]] = []
-
-    for start, end, _page_idx, _alias_idx, page, alias in candidates:
-        if page.path in seen_paths:
-            continue
+    surviving: list[tuple[int, PageRecord, str]] = []
+    for start, end, _page_idx, _alias_idx, page, alias, suppressed in candidates:
         if any(start < occ_end and end > occ_start for occ_start, occ_end in occupied):
             continue
         occupied.append((start, end))
+        if not suppressed:
+            surviving.append((start, page, alias))
+
+    # 2. Deduplicate pages in document order.
+    surviving.sort(key=lambda item: item[0])
+    seen_paths: set[str] = set()
+    hits: list[LinkSuggestion] = []
+    for _start, page, alias in surviving:
+        if page.path in seen_paths:
+            continue
         seen_paths.add(page.path)
         hits.append(
-            (
-                start,
-                LinkSuggestion(
-                    target_title=page.title,
-                    anchor_text=alias,
-                    reason=f"Matched canonical title or alias: {alias}",
-                ),
+            LinkSuggestion(
+                target_title=page.title,
+                anchor_text=alias,
+                reason=f"Matched canonical title or alias: {alias}",
             )
         )
-
-    hits.sort(key=lambda item: item[0])
-    return [suggestion for _, suggestion in hits[:max_suggestions]]
+        if len(hits) >= max_suggestions:
+            break
+    return hits
 
 
 def _page_aliases(page: PageRecord) -> list[str]:

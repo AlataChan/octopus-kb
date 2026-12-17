@@ -79,7 +79,7 @@ def test_v4_cli_ingest_file_refuses_symlinked_raw_dir(tmp_path, monkeypatch, cap
     monkeypatch.setattr(
         ingest,
         "convert_file_to_markdown",
-        lambda _path: ("# Demo\n\nBody.\n", {"title": "demo", "ingest_method": "markitdown"}),
+        lambda _path, *, max_file_bytes=None: ("# Demo\n\nBody.\n", {"title": "demo", "ingest_method": "markitdown"}),
     )
 
     rc = cli.main(["ingest-file", str(src_file), "--vault", str(v)])
