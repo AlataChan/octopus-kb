@@ -3,7 +3,9 @@
 > **Upgrading a vault that v0.6.1 touched, or any synced vault: finish syncing first.**
 > Before you run `octopus-kb recover` for the first time, let every sync client finish delivering `.octopus-kb/audit/`, `.octopus-kb/txn/` and `.octopus-kb/apply-log.jsonl` on every replica.
 > Recovery can only judge the evidence present locally. If a later attempt's audit and its apply-log entry have not arrived yet, recovery cannot tell a committed retry from a first interrupted apply, and it may roll the page back.
-> Records that arrive later do **not** restore the live text. The committed bytes survive under `.octopus-kb/legacy-quarantine/<id>.<n>/new/`, so keep that folder until you have checked the live pages.
+> Records that arrive later do **not** restore the live text.
+> - **Legacy bare folders** (`.octopus-kb/txn/<id>/`, written by v0.6.1): the committed bytes survive under `.octopus-kb/legacy-quarantine/<id>.<n>/new/`. Keep that folder until you have checked the live pages.
+> - **Attempt folders** (`.octopus-kb/txn/<id>.a<N>/`, written by v0.6.2 and later): no copy is kept. Before recovering, save an independent copy of the whole vault, including `.octopus-kb/`, outside it.
 
 When an `apply` or `recover` run stops mid-flight, normal crash recovery uses the CLI's shell-safe command form:
 
