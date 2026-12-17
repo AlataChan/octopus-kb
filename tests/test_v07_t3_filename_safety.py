@@ -349,3 +349,139 @@ def test_s9_headingless_long_url_hashes_full_source_slug_once(tmp_path: Path):
     assert len(p2.name.encode("utf-8")) <= 120
     assert p1.stem.endswith(f"-{expected_digest}"), p1.name
     assert p2.stem.endswith(f"-{expected_digest}-2"), p2.name
+
+
+def test_q2_inverted_headingless_cli_url_hashes_full_slug_once(tmp_path: Path, capsys):
+    """Q2 (inverted test_headingless_cli_hash): CLI ingest-url carries full fallback slug and hashes once."""
+    import io
+
+    vault = _seed(tmp_path / "vault")
+    url = "https://example.org/" + "a" * 200
+    full_slug = ingest._raw_slug_from_url(url)
+    expected_suffix = "-" + hashlib.sha256(full_slug.encode("utf-8")).hexdigest()[:8] + ".md"
+    double_hashed_suffix = "-" + hashlib.sha256(ingest._slug_from_url(url).encode("utf-8")).hexdigest()[:8] + ".md"
+    assert expected_suffix != double_hashed_suffix
+
+    with patch.object(ingest.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(b"body without title")):
+        assert main(["ingest-url", url, "--vault", str(vault)]) == 0
+        first_fn = Path(capsys.readouterr().out.strip()).name
+        assert main(["ingest-url", url, "--vault", str(vault)]) == 0
+        second_fn = Path(capsys.readouterr().out.strip()).name
+
+    assert len(first_fn.encode("utf-8")) <= 120
+    assert len(second_fn.encode("utf-8")) <= 120
+    assert first_fn.endswith(expected_suffix), (first_fn, expected_suffix)
+    assert not first_fn.endswith(double_hashed_suffix)
+    assert second_fn.endswith(expected_suffix.replace(".md", "-2.md")), (second_fn, expected_suffix)
+
+
+@pytest.mark.parametrize("kind", ["source", "span", "append", "alias", "create", "low", "defer"])
+def test_q3_inverted_overlong_all_proposal_path_fields_and_before_deferral(tmp_path: Path, kind: str):
+    """Q3 (inverted test_overlong & test_defer_overlong): every proposal path field validated before deferral/inbox."""
+    from octopus_kb_compound.apply import apply_proposal
+
+    vault = _seed(tmp_path / kind)
+    p = _append_log_proposal()
+    long_name = ("中" * 100 + ".md") if kind == "defer" else ("a" * 256 + ".md")
+    wiki_long = "wiki/" + long_name
+    raw_long = "raw/" + long_name
+
+    def _create_op(path: str, confidence: float = 1.0) -> dict:
+        return {
+            "op": "create_page",
+            "path": path,
+            "frontmatter": {
+                "title": "Topic",
+                "type": "concept",
+                "role": "concept",
+                "layer": "wiki",
+                "lang": "zh",
+                "summary": "s",
+            },
+            "body": "# Topic\n",
+            "rationale": "r",
+            "confidence": confidence,
+            "source_span": {"path": "raw/x.md", "start_line": 1, "end_line": 1},
+        }
+
+    if kind == "source":
+        p["source"]["path"] = raw_long
+        expected_bad = raw_long
+    elif kind == "span":
+        p["operations"] = [_create_op("wiki/New.md")]
+        p["operations"][0]["source_span"]["path"] = raw_long
+        expected_bad = raw_long
+    elif kind == "append":
+        p["operations"][0]["path"] = wiki_long
+        expected_bad = wiki_long
+    elif kind == "alias":
+        p["operations"] = [
+            {
+                "op": "add_alias",
+                "target_page": wiki_long,
+                "alias": "topic-alias",
+                "rationale": "known",
+                "confidence": 0.95,
+            }
+        ]
+        expected_bad = wiki_long
+    elif kind == "create":
+        p["operations"] = [_create_op(wiki_long)]
+        expected_bad = wiki_long
+    elif kind == "low":
+        p["operations"] = [_create_op(wiki_long, confidence=0.1)]
+        expected_bad = wiki_long
+    else:
+        p["operations"] = [_create_op(wiki_long, confidence=0.5)]
+        expected_bad = wiki_long
+
+    prop_file = vault / f"{kind}-proposal.json"
+    prop_file.write_text(json.dumps(p), encoding="utf-8")
+
+    dry = validate_proposal_file(prop_file, vault, apply=False)
+    assert dry.status == "rejected_write_boundary", (kind, dry)
+    assert dry.message == f"path_component_too_long:{expected_bad}", (kind, dry)
+    assert not (vault / ".octopus-kb" / "inbox" / "p1.json").exists()
+
+    applied = apply_proposal(vault, p)
+    assert applied.status == "rejected_write_boundary", (kind, applied)
+    assert applied.message == f"path_component_too_long:{expected_bad}", (kind, applied)
+    assert not (vault / ".octopus-kb" / "inbox" / "p1.json").exists()
+
+
+def test_q4_inverted_converter_exception_reports_concise_error_exit_2_no_traceback(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Q4 (inverted test_real_size[True]): converter exceptions including ArchiveLimitExceeded exit 2 cleanly."""
+    import sys
+    import types
+
+    from octopus_kb_compound.proposals import ValidateInputError
+
+    class ArchiveLimitExceeded(Exception):
+        pass
+
+    class _BoomMarkItDown:
+        def convert(self, _path: str):
+            raise ArchiveLimitExceeded("Archive member size limit exceeded: 'custom/size0.bin'")
+
+    fake_mod = types.ModuleType("markitdown")
+    fake_mod.MarkItDown = _BoomMarkItDown
+    monkeypatch.setitem(sys.modules, "markitdown", fake_mod)
+
+    vault = _seed(tmp_path / "vault")
+    doc = tmp_path / "big.docx"
+    doc.write_bytes(b"fake-docx")
+
+    with pytest.raises(
+        ValidateInputError,
+        match=r"ingest_conversion_failed:ArchiveLimitExceeded: Archive member size limit exceeded: 'custom/size0\.bin'",
+    ):
+        ingest.convert_file_to_markdown(str(doc))
+
+    rc = main(["ingest-file", str(doc), "--vault", str(vault)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "ingest_conversion_failed:ArchiveLimitExceeded: Archive member size limit exceeded: 'custom/size0.bin'" in captured.err
+    assert "Traceback" not in captured.err
+    assert not list((vault / "raw").glob("big*.md"))

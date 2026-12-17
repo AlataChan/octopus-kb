@@ -231,18 +231,46 @@ def normalize_page_name(name: str) -> str:
     return normalized
 
 
-def _normalize_rel_path(value: str) -> str:
-    cleaned = value.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    cleaned = cleaned.lstrip("/")
-    return cleaned
+def _strip_one_leading_path_prefix(raw_target: str) -> str:
+    raw = raw_target.strip().replace("\\", "/")
+    if raw.startswith("./"):
+        return raw[2:]
+    if raw.startswith("/"):
+        return raw[1:]
+    return raw
+
+
+def _is_revision_part_page(page: PageRecord) -> bool:
+    """Return True iff ``page`` is an active delivery-envelope revision part page.
+
+    Exact rule: vault-relative POSIX path matches
+    ``.octopus-kb/revisions/<revision_id>/<part_file>.md``.
+    """
+    parts = PurePosixPath(page.path).parts
+    return (
+        len(parts) == 4
+        and parts[0] == ".octopus-kb"
+        and parts[1] == "revisions"
+        and bool(parts[2])
+        and parts[3].endswith(".md")
+    )
 
 
 def is_explicit_path_target(raw_target: str) -> bool:
-    """Return True if ``raw_target`` names an explicit vault-relative path (contains ``/`` or ends with ``.md``)."""
-    cleaned = _normalize_rel_path(raw_target)
-    return "/" in cleaned or cleaned.casefold().endswith(".md")
+    """Classify ``raw_target`` BEFORE stripping any leading ``./`` or ``/``.
+
+    A target containing ``/``, starting with ``./`` or ``/``, or ending in ``.md``
+    names an explicit vault-relative path.
+    """
+    raw = raw_target.strip().replace("\\", "/")
+    if not raw:
+        return False
+    return (
+        "/" in raw
+        or raw.startswith("./")
+        or raw.startswith("/")
+        or raw.casefold().endswith(".md")
+    )
 
 
 class PageLinkIndex:
@@ -252,44 +280,64 @@ class PageLinkIndex:
         self.pages = list(pages)
         self.by_path: dict[str, PageRecord] = {}
         self._exact_rel: dict[str, PageRecord] = {}
-        self._ci_rel: dict[str, list[PageRecord]] = {}
+        self._revision_part_by_title: dict[str, list[PageRecord]] = {}
         self.alias_pages: dict[str, list[PageRecord]] = collect_alias_pages(pages)
 
         for page in pages:
             rel = PurePosixPath(page.path).as_posix()
             self.by_path[page.path] = page
             self._exact_rel[rel] = page
-            bucket = self._ci_rel.setdefault(rel.casefold(), [])
-            if all(existing.path != page.path for existing in bucket):
-                bucket.append(page)
+            if _is_revision_part_page(page):
+                title_key = page.title.strip()
+                if title_key:
+                    bucket = self._revision_part_by_title.setdefault(title_key, [])
+                    if all(existing.path != page.path for existing in bucket):
+                        bucket.append(page)
 
-    def _lookup_rel(self, candidate: str) -> PageRecord | None:
-        exact = self._exact_rel.get(candidate)
-        if exact is not None:
-            return exact
-        ci_matches = self._ci_rel.get(candidate.casefold(), [])
-        if len(ci_matches) == 1:
-            return ci_matches[0]
-        return None
+    def resolve_explicit_matches(self, raw_target: str) -> list[PageRecord]:
+        """Resolve an explicit path target strictly by exact case-sensitive vault-relative path.
+
+        Strips at most one leading ``./`` or ``/``, then matches ``self._exact_rel``
+        verbatim as given and then with ``.md`` appended (no title, alias, or case-fold
+        fallback). Narrow exception: when no exact path matches and the unstripped
+        target does not start with ``./`` or ``/`` and does not end in ``.md``, matches
+        verbatim ``page.title`` strictly on active ``.octopus-kb/revisions/<rev>/<part>.md``
+        revision part pages.
+        """
+        raw_stripped = raw_target.strip()
+        if not raw_stripped:
+            return []
+        candidate = _strip_one_leading_path_prefix(raw_stripped)
+        if candidate:
+            direct = self._exact_rel.get(candidate)
+            if direct is not None:
+                return [direct]
+            with_ext = self._exact_rel.get(f"{candidate}.md")
+            if with_ext is not None:
+                return [with_ext]
+        raw_posix = raw_stripped.replace("\\", "/")
+        if (
+            not raw_posix.startswith("./")
+            and not raw_posix.startswith("/")
+            and not raw_posix.casefold().endswith(".md")
+        ):
+            return list(self._revision_part_by_title.get(raw_stripped, []))
+        return []
 
     def resolve_explicit_path(self, raw_target: str) -> PageRecord | None:
-        cleaned = _normalize_rel_path(raw_target)
-        if not cleaned:
-            return None
-        direct = self._lookup_rel(cleaned)
-        if direct is not None:
-            return direct
-        return self._lookup_rel(f"{cleaned}.md")
+        matches = self.resolve_explicit_matches(raw_target)
+        if len(matches) == 1:
+            return matches[0]
+        return None
 
     def resolve_target(self, raw_target: str) -> PageRecord | None:
-        cleaned = _normalize_rel_path(raw_target)
-        if not cleaned:
+        if not raw_target or not raw_target.strip():
             return None
 
-        # 1. Explicit vault-relative paths (containing '/' or ending in '.md') resolve
-        #    ONLY by exact vault-relative path (as given, then with '.md' appended).
-        if is_explicit_path_target(cleaned):
-            return self.resolve_explicit_path(cleaned)
+        # 1. Classify BEFORE stripping anything: explicit vault-relative paths
+        #    resolve only via exact case-sensitive path lookup (+ narrow revision part IDs).
+        if is_explicit_path_target(raw_target):
+            return self.resolve_explicit_path(raw_target)
 
         # 2. Bare title or alias applies only when unambiguous across vault paths.
         key = normalize_page_name(raw_target)

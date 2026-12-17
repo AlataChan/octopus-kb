@@ -71,13 +71,24 @@ def fetch_url_as_markdown(url: str, *, timeout: int = 30) -> tuple[str, dict[str
         raise RuntimeError("Fetched markdown exceeded the 5 MB response limit")
 
     body = payload.decode("utf-8")
-    title = _extract_title(body) or _slug_from_url(url)
-    return body, {
-        "title": title,
-        "source_url": url,
-        "ingest_method": "jina-reader",
-        "fetched_at": _now_iso(),
-    }
+    extracted_title = _extract_title(body)
+    if extracted_title:
+        meta: dict[str, str] = {
+            "title": extracted_title,
+            "source_url": url,
+            "ingest_method": "jina-reader",
+            "fetched_at": _now_iso(),
+        }
+    else:
+        raw_slug = _raw_slug_from_url(url)
+        meta = {
+            "title": cap_utf8_slug(raw_slug, max_bytes=MAX_FILENAME_BYTES),
+            "slug_source": raw_slug,
+            "source_url": url,
+            "ingest_method": "jina-reader",
+            "fetched_at": _now_iso(),
+        }
+    return body, meta
 
 
 def check_ingest_file_size(
@@ -111,7 +122,19 @@ def convert_file_to_markdown(
         ) from exc
 
     source_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
-    result = MarkItDown().convert(str(source_path))
+    try:
+        result = MarkItDown().convert(str(source_path))
+    except OptionalDependencyMissing:
+        raise
+    except Exception as exc:
+        detail = " ".join(str(exc).splitlines()).strip()
+        if len(detail) > 200:
+            detail = detail[:197] + "..."
+        if not detail:
+            detail = type(exc).__name__
+        raise ValidateInputError(
+            f"ingest_conversion_failed:{type(exc).__name__}: {detail}"
+        ) from exc
     body = result.text_content
     title = _extract_title(body) or source_path.stem
     original_format = source_path.suffix.lstrip(".").lower()
@@ -144,8 +167,12 @@ def generate_raw_page(
         vault_root.mkdir(parents=True, exist_ok=True)
     require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
+    slug_source = metadata.get("slug_source")
     explicit_title = metadata.get("title") or _extract_title(body)
-    if explicit_title:
+    if isinstance(slug_source, str) and slug_source:
+        full_slug = _raw_slugify(slug_source)
+        title = explicit_title or cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
+    elif explicit_title:
         title = explicit_title
         full_slug = _raw_slugify(explicit_title)
     else:

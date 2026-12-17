@@ -497,3 +497,133 @@ def test_nit_suggest_links_prefers_longest_overlapping_match_and_strips_quoted_f
     # Leaving a blockquote closes an unclosed quoted fence
     after = parse_wikilinks("> ~~~\n> [[Inside]]\n\n[[Outside]]\n")
     assert [link.target for link in after] == ["Outside"]
+
+
+def test_q1_explicit_classification_exact_case_sensitive_and_revision_part_exception(tmp_path: Path):
+    """Q1 (inverted test_missing_explicit & test_lookup_explicit_alias + narrow revision part-ID rule)."""
+    from octopus_kb_compound.links import build_page_link_index, is_explicit_path_target
+
+    def _pg(path: str, title: str, aliases: list[str] | None = None) -> PageRecord:
+        return PageRecord(
+            path=path,
+            title=title,
+            body="",
+            frontmatter={
+                "title": title,
+                "role": "entity",
+                "summary": "summary",
+                "type": "entity",
+                "layer": "wiki",
+                "lang": "en",
+                "aliases": aliases or [],
+            },
+        )
+
+    # 1. Classification happens BEFORE stripping any leading './' or '/'
+    for raw in ("./Topic", "/Topic", "wiki/strasse.md", "wiki/STRASSE", "Note.md", "./Note.md"):
+        assert is_explicit_path_target(raw) is True, raw
+    for raw in ("Topic", "C++", "C#", "大模型"):
+        assert is_explicit_path_target(raw) is False, raw
+
+    # 2. Inverted test_missing_explicit: no title, alias, double-prefix, or case-fold fallback
+    strasse = _pg("wiki/Straße.md", "Topic", aliases=["./Topic", "/Topic", "wiki/strasse.md"])
+    idx = build_page_link_index([strasse])
+    for missing in (
+        "./Topic",
+        "/Topic",
+        "wiki/strasse.md",
+        "wiki/STRASSE",
+        "Straße.md",
+        "./wiki/strasse.md",
+        "././wiki/Straße.md",
+        "//wiki/Straße.md",
+    ):
+        assert idx.resolve_target(missing) is None, missing
+
+    # Exact case-sensitive path with at most one leading './' or '/' resolves cleanly
+    for exact in (
+        "wiki/Straße.md",
+        "wiki/Straße",
+        "./wiki/Straße.md",
+        "./wiki/Straße",
+        "/wiki/Straße.md",
+        "/wiki/Straße",
+    ):
+        assert idx.resolve_target(exact) == strasse, exact
+
+    # Root-level page resolves via single './' or '/' exact path, still case-sensitive
+    root_topic = _pg("Topic.md", "Root Topic")
+    root_idx = build_page_link_index([root_topic, strasse])
+    for exact in ("./Topic", "/Topic", "./Topic.md", "/Topic.md", "Topic.md"):
+        assert root_idx.resolve_target(exact) == root_topic, exact
+    for wrong_case in ("./topic", "/topic", "topic.md", "././Topic"):
+        assert root_idx.resolve_target(wrong_case) is None, wrong_case
+
+    # 3. Inverted test_lookup_explicit_alias: lookup shares the exact same explicit resolver
+    vault = tmp_path / "explicit-lookup"
+    _put(
+        vault / "wiki" / "Other.md",
+        _page_text("Other", role="entity", aliases=["wiki/Missing.md", "./Topic", "manuals/guide.docx:0:intro"]),
+    )
+    _put(
+        vault / "wiki" / "SlashTitle.md",
+        _page_text("manuals/guide.docx:0:body", role="entity"),
+    )
+    _put(
+        vault / "wiki" / "Straße.md",
+        _page_text("Topic", role="entity"),
+    )
+    for target in (
+        "wiki/Missing.md",
+        "./Topic",
+        "/Topic",
+        "wiki/strasse.md",
+        "wiki/STRASSE",
+        "manuals/guide.docx:0:intro",
+        "manuals/guide.docx:0:body",
+    ):
+        res = lookup_term(target, vault)
+        assert res.canonical is None and res.ambiguous is False, (target, res)
+    exact_lookup = lookup_term("./wiki/Straße", vault)
+    assert exact_lookup.canonical is not None and exact_lookup.canonical["path"] == "wiki/Straße.md"
+
+    # 4. Narrow revision part-ID exception: applies ONLY to .octopus-kb/revisions/<rev>/<part>.md titles
+    rev_page = PageRecord(
+        path=".octopus-kb/revisions/rev_abc/0000.md",
+        title="manuals/pin.docx:0:pinned alpha",
+        body="pinned alpha",
+        frontmatter={
+            "title": "manuals/pin.docx:0:pinned alpha",
+            "role": "raw_source",
+            "layer": "source",
+            "type": "raw_source",
+            "lang": "en",
+            "summary": "manuals/pin.docx:0:pinned alpha",
+            "aliases": ["wiki/RevAlias.md", "manuals/alias:0:nope"],
+        },
+    )
+    rev_idx = build_page_link_index([rev_page, strasse])
+    assert rev_idx.resolve_target("manuals/pin.docx:0:pinned alpha") == rev_page
+    # Prefixed, .md-suffixed, case-mismatched, or alias targets never trigger the revision exception
+    for blocked in (
+        "./manuals/pin.docx:0:pinned alpha",
+        "/manuals/pin.docx:0:pinned alpha",
+        "manuals/PIN.docx:0:pinned alpha",
+        "wiki/RevAlias.md",
+        "manuals/alias:0:nope",
+    ):
+        assert rev_idx.resolve_target(blocked) is None, blocked
+
+    # Ambiguous revision part IDs across two active revisions resolve to None in index and ambiguous in lookup
+    rev_page_2 = PageRecord(
+        path=".octopus-kb/revisions/rev_def/0000.md",
+        title="manuals/pin.docx:0:pinned alpha",
+        body="duplicate",
+        frontmatter=dict(rev_page.frontmatter),
+    )
+    dup_idx = build_page_link_index([rev_page, rev_page_2])
+    assert dup_idx.resolve_target("manuals/pin.docx:0:pinned alpha") is None
+    assert [p.path for p in dup_idx.resolve_explicit_matches("manuals/pin.docx:0:pinned alpha")] == [
+        ".octopus-kb/revisions/rev_abc/0000.md",
+        ".octopus-kb/revisions/rev_def/0000.md",
+    ]

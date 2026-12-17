@@ -285,6 +285,15 @@ def preflight(
             ),
         )
 
+    rejecting_ids = {r.rule_id for r in evaluated.rule_results if r.verdict == "reject"}
+    if not (
+        rejecting_ids
+        & {"schema.proposal_invalid", "safety.path_escape", "safety.forbidden_area"}
+    ):
+        length_error = _proposal_path_length_error(working)
+        if length_error is not None:
+            return _fail("rejected_write_boundary", message=length_error)
+
     if evaluated.final == "reject":
         return _fail("rejected", include_rules=True, is_hard_reject=True)
     if evaluated.final == "defer":
@@ -679,6 +688,27 @@ def _unledgered_source_error(root: Path, proposal: dict[str, Any]) -> str | None
         return "source_missing"
     if not isinstance(expected_sha, str) or actual_sha.lower() != expected_sha.lower():
         return "source_changed"
+    return None
+
+
+def _proposal_path_length_error(proposal: dict[str, Any]) -> str | None:
+    """Reject any proposal path field (source, target, or source_span) with a >255-byte component."""
+    source = proposal.get("source")
+    if isinstance(source, dict):
+        source_path = source.get("path")
+        if isinstance(source_path, str) and has_overlong_path_component(source_path):
+            return f"path_component_too_long:{source_path}"
+    for op in proposal.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        target = _op_target(op)
+        if target and has_overlong_path_component(target):
+            return f"path_component_too_long:{target}"
+        span = op.get("source_span")
+        if isinstance(span, dict):
+            span_path = span.get("path")
+            if isinstance(span_path, str) and has_overlong_path_component(span_path):
+                return f"path_component_too_long:{span_path}"
     return None
 
 
