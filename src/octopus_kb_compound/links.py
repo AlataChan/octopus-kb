@@ -247,34 +247,83 @@ def _match_brackets_on_line(masked: str, line_start: int, line_end: int) -> dict
     return matches
 
 
-def _match_parens_on_line(masked: str, line_start: int, line_end: int) -> dict[int, int]:
-    """Return ``{open_paren_idx: close_paren_idx}`` in a single O(L) stack pass."""
-    matches: dict[int, int] = {}
-    stack: list[int] = []
+def _match_parens_on_line(masked: str, line_start: int, line_end: int) -> list[int]:
+    """Return ``close_from[idx - line_start]``: matching ``')'`` index for a scan starting at
+    ``idx`` in state ``in_quote=None`` (or ``-1`` if unmatched), in O(L) time.
+
+    Uses a right-to-left dynamic program over the three quote states (``None``, ``"``, ``'``)
+    respecting backslash escapes, ``\\r`` barriers, nested ``(...)``, and quotes opened by
+    ``"`` or ``'`` when preceded by a space or tab.
+    """
+    n = line_end - line_start
+    starts: list[int] = []
     pos = line_start
     while pos < line_end:
-        ch = masked[pos]
-        if ch == "\\" and pos + 1 < line_end:
+        starts.append(pos)
+        if masked[pos] == "\\" and pos + 1 < line_end:
             pos += 2
+        else:
+            pos += 1
+    starts.append(line_end)
+
+    f_none = [-1] * (n + 1)
+    f_dquote = [-1] * (n + 1)
+    f_squote = [-1] * (n + 1)
+
+    for k in range(len(starts) - 2, -1, -1):
+        idx = starts[k]
+        nxt = starts[k + 1]
+        off = idx - line_start
+        nxt_off = nxt - line_start
+        if nxt - idx == 2:
+            f_none[off] = f_none[nxt_off]
+            f_dquote[off] = f_dquote[nxt_off]
+            f_squote[off] = f_squote[nxt_off]
             continue
+
+        ch = masked[idx]
         if ch == "\r":
-            stack.clear()
+            continue
+        if ch == ")":
+            f_none[off] = idx
+            f_dquote[off] = f_dquote[nxt_off]
+            f_squote[off] = f_squote[nxt_off]
         elif ch == "(":
-            stack.append(pos)
-        elif ch == ")":
-            if stack:
-                matches[stack.pop()] = pos
-        pos += 1
-    return matches
+            inner_close = f_none[nxt_off]
+            if inner_close != -1:
+                f_none[off] = f_none[inner_close + 1 - line_start]
+            f_dquote[off] = f_dquote[nxt_off]
+            f_squote[off] = f_squote[nxt_off]
+        elif ch == '"':
+            if idx > line_start and masked[idx - 1] in (" ", "\t"):
+                f_none[off] = f_dquote[nxt_off]
+            else:
+                f_none[off] = f_none[nxt_off]
+            f_dquote[off] = f_none[nxt_off]
+            f_squote[off] = f_squote[nxt_off]
+        elif ch == "'":
+            if idx > line_start and masked[idx - 1] in (" ", "\t"):
+                f_none[off] = f_squote[nxt_off]
+            else:
+                f_none[off] = f_none[nxt_off]
+            f_dquote[off] = f_dquote[nxt_off]
+            f_squote[off] = f_none[nxt_off]
+        else:
+            f_none[off] = f_none[nxt_off]
+            f_dquote[off] = f_dquote[nxt_off]
+            f_squote[off] = f_squote[nxt_off]
+
+    return f_none
 
 
 def _parse_image_destination(
     text: str,
     masked: str,
     open_paren: int,
+    line_start: int,
     line_end: int,
     *,
-    paren_match: dict[int, int],
+    paren_close: list[int],
     last_close_paren: int,
     last_close_angle: int,
 ) -> tuple[str, str, bool, int] | None:
@@ -336,9 +385,11 @@ def _parse_image_destination(
                 return text[dest_start:dest_end], text[title_start : qpos + 1], True, tail
         return None
 
-    # Unbracketed destination: O(1) lookup via precomputed paren stack (for all lines).
-    matched_close = paren_match.get(open_paren)
-    if matched_close is None:
+    # Unbracketed destination: O(1) lookup via precomputed quote-aware paren table.
+    # A quote immediately at the destination start (cur == pos) does not open a title quote.
+    lookup_idx = pos + 1 if masked[pos] in ('"', "'") else pos
+    matched_close = paren_close[lookup_idx - line_start]
+    if matched_close == -1:
         return None
     cur = matched_close
 
@@ -384,7 +435,7 @@ def parse_markdown_images(text: str) -> list[MarkdownImage]:
                 last_close_paren = masked.rfind(")", line_start, line_end)
                 if last_close_paren != -1:
                     last_close_angle = masked.rfind(">", line_start, line_end)
-                    paren_match = _match_parens_on_line(masked, line_start, line_end)
+                    paren_close = _match_parens_on_line(masked, line_start, line_end)
                     pos = line_start
                     while pos < line_end - 1:
                         bang = masked.find("![", pos, line_end)
@@ -405,8 +456,9 @@ def parse_markdown_images(text: str) -> list[MarkdownImage]:
                             text,
                             masked,
                             open_paren,
+                            line_start,
                             line_end,
-                            paren_match=paren_match,
+                            paren_close=paren_close,
                             last_close_paren=last_close_paren,
                             last_close_angle=last_close_angle,
                         )

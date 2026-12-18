@@ -689,3 +689,82 @@ def test_i3_readme_images_section_documents_local_dify_and_unverified_status():
         "not yet been verified" in images_section.lower()
         or "not yet verified" in images_section.lower()
     )
+
+
+def test_f5_parse_markdown_images_quoted_title_parens_and_prose_apostrophes():
+    from octopus_kb_compound.links import parse_markdown_images
+
+    cases = [
+        ('![a](x.png "one) two")', "x.png", ' "one) two"'),
+        ("![a](x.png 'one) two')", "x.png", " 'one) two'"),
+        ('![a](x.png "one ( two")', "x.png", ' "one ( two"'),
+        ("![a](x.png 'one ( two')", "x.png", " 'one ( two'"),
+        (r'![a](x.png "say \"hi) there\"")', "x.png", r' "say \"hi) there\""'),
+    ]
+    for sample, expected_target, expected_title in cases:
+        imgs = parse_markdown_images(sample)
+        assert len(imgs) == 1, sample
+        assert imgs[0].target == expected_target
+        assert imgs[0].title_part == expected_title
+        assert imgs[0].span == (0, len(sample))
+
+    prose = """That's ok: ![a](x.png "Fig 1) overview") and it's ![b](y.png 'open ( only')"""
+    imgs = parse_markdown_images(prose)
+    assert [(i.target, i.title_part) for i in imgs] == [
+        ("x.png", ' "Fig 1) overview"'),
+        ("y.png", " 'open ( only'"),
+    ]
+
+
+def test_f5_export_wiki_cli_rewrites_images_with_parens_in_quoted_titles(tmp_path: Path, capsys):
+    vault = _seed(tmp_path / "vault")
+    asset = vault / "raw" / "assets" / "x.png"
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(b"png-bytes")
+    (vault / ".octopus-kb").mkdir(exist_ok=True)
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n\n[export]\nasset_base_url = "https://cdn.example.com/kb"\n',
+        encoding="utf-8",
+    )
+    page = vault / "wiki" / "Titles.md"
+    page.write_text(
+        "# Titles\n\n"
+        '![a](../raw/assets/x.png "Fig 1) overview")\n\n'
+        '![b](../raw/assets/x.png "open ( only")\n\n'
+        "![c](../raw/assets/x.png 'single ) paren')\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    rc = main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)])
+    cap = capsys.readouterr()
+    assert rc == 0, cap.err
+    assert cap.err.strip() == ""
+    assert "links_rewritten: 3" in cap.out
+
+    exported = (out_dir / "wiki" / "Titles.md").read_text(encoding="utf-8")
+    assert '![a](https://cdn.example.com/kb/raw/assets/x.png "Fig 1) overview")' in exported
+    assert '![b](https://cdn.example.com/kb/raw/assets/x.png "open ( only")' in exported
+    assert "![c](https://cdn.example.com/kb/raw/assets/x.png 'single ) paren')" in exported
+
+
+def test_f5_parse_markdown_images_adversarial_quoted_inputs_linear():
+    from time import perf_counter
+    from octopus_kb_compound.links import parse_markdown_images
+
+    patterns = [
+        lambda n: '![](x "' * n,
+        lambda n: '![](x "' * n + ")",
+        lambda n: "![](x '" * n,
+        lambda n: "![](x '" * n + ")",
+        lambda n: "That's " + "![](" * n + ")",
+    ]
+    for make_input in patterns:
+        t0 = perf_counter()
+        parse_markdown_images(make_input(2000))
+        elapsed_2000 = perf_counter() - t0
+        assert elapsed_2000 < 0.05, f"n=2000 took {elapsed_2000:.4f}s (expected < 0.05s)"
+
+        t1 = perf_counter()
+        parse_markdown_images(make_input(4000))
+        elapsed_4000 = perf_counter() - t1
+        assert elapsed_4000 < 0.15, f"n=4000 took {elapsed_4000:.4f}s (expected < 0.15s)"
