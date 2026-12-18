@@ -23,7 +23,11 @@ from octopus_kb_compound.config import (
     DEFAULT_MAX_IMAGE_BYTES,
     DEFAULT_MAX_TOTAL_IMAGE_BYTES,
 )
-from octopus_kb_compound.filenames import MAX_FILENAME_BYTES, cap_utf8_slug
+from octopus_kb_compound.filenames import (
+    MAX_FILENAME_BYTES,
+    cap_utf8_slug,
+    has_overlong_path_component,
+)
 from octopus_kb_compound.frontmatter import render_frontmatter
 from octopus_kb_compound.links import parse_markdown_images
 from octopus_kb_compound.models import PageMeta
@@ -442,6 +446,8 @@ def _write_raw_page_with_result(
     vault: Path | None = None,
     max_image_bytes: int | None = None,
     max_total_image_bytes: int | None = None,
+    original_bytes: bytes | None = None,
+    original_ext: str | None = None,
 ) -> IngestResult:
     vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
     if vault is not None and not vault_root.exists() and not vault_root.is_symlink():
@@ -528,8 +534,9 @@ def _write_raw_page_with_result(
 
     created_files: list[tuple[Path, tuple[int, int] | None, str]] = []
     created_dirs: list[Path] = []
+    original_path: Path | None = None
     try:
-        # Ordering & atomicity: write assets FIRST, then the raw page.
+        # Ordering & atomicity: write assets and optional original copy FIRST, then the raw page.
         if assets_to_write:
             assets_root = vault_root / "raw" / "assets"
             doc_assets_dir = assets_root / final_stem
@@ -550,6 +557,28 @@ def _write_raw_page_with_result(
                 )
                 if created_new:
                     created_files.append((leaf, dev_ino, sha_hex))
+
+        if original_bytes is not None:
+            clean_ext = (original_ext or "").lstrip(".").strip()
+            if clean_ext and ("/" in clean_ext or "\\" in clean_ext or "\x00" in clean_ext):
+                raise ValidateInputError(f"control_tree_unsafe:raw/originals/{final_stem}.{clean_ext}")
+            orig_name = f"{final_stem}.{clean_ext}" if clean_ext else final_stem
+            if has_overlong_path_component(orig_name):
+                raise ValidateInputError(f"path_component_too_long:raw/originals/{orig_name}")
+            originals_root = vault_root / "raw" / "originals"
+            originals_existed = _lstat_exists(originals_root)
+            require_control_dir(vault_root, "originals", create=True, base_dir="raw")
+            if not originals_existed:
+                created_dirs.append(originals_root)
+            orig_leaf, orig_created, orig_dev_ino, orig_sha = _write_safe_asset_file(
+                vault_root,
+                ("originals", orig_name),
+                original_bytes,
+                base_dir="raw",
+            )
+            if orig_created:
+                created_files.append((orig_leaf, orig_dev_ino, orig_sha))
+            original_path = orig_leaf
 
         rendered_body = rewritten_body.rstrip()
         content = (
@@ -579,6 +608,7 @@ def _write_raw_page_with_result(
         images_dropped=images_dropped,
         images_unsupported=images_unsupported,
         warnings=warnings,
+        original_path=original_path,
     )
 
 
@@ -615,24 +645,35 @@ def ingest_file(
     max_file_bytes: int | None = None,
     max_image_bytes: int | None = None,
     max_total_image_bytes: int | None = None,
+    keep_original: bool = False,
 ) -> IngestResult:
     vault_path = Path(vault)
     source_path = Path(file_path)
     check_ingest_file_size(source_path, max_file_bytes=max_file_bytes)
+    source_bytes = source_path.read_bytes()
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
     body, metadata = convert_file_to_markdown(
         str(source_path),
         max_file_bytes=max_file_bytes,
     )
+    meta_copy = dict(metadata)
+    if not meta_copy.get("source_sha256"):
+        meta_copy["source_sha256"] = source_sha256
+    if not meta_copy.get("source_file"):
+        meta_copy["source_file"] = source_path.name
     target_dir = dest_dir if dest_dir is not None else vault_path / "raw"
+    orig_ext = source_path.suffix.lstrip(".").lower() or None
     return _write_raw_page_with_result(
         body,
-        metadata,
+        meta_copy,
         target_dir,
         lang=lang,
         tags=tags,
         vault=vault_path,
         max_image_bytes=max_image_bytes,
         max_total_image_bytes=max_total_image_bytes,
+        original_bytes=source_bytes if keep_original else None,
+        original_ext=orig_ext if keep_original else None,
     )
 
 

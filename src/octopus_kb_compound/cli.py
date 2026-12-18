@@ -93,6 +93,11 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_file_parser.add_argument("--vault", required=True, type=Path)
     ingest_file_parser.add_argument("--tags", default="")
     ingest_file_parser.add_argument("--lang", default="zh")
+    ingest_file_parser.add_argument(
+        "--keep-original",
+        action="store_true",
+        help="Copy the original binary into raw/originals/<final-stem>.<ext>.",
+    )
 
     summary_parser = subparsers.add_parser("vault-summary", help="Summarize vault structure, entries, and lint findings.")
     summary_parser.add_argument("vault", type=Path)
@@ -300,6 +305,7 @@ def _main(argv: list[str] | None = None) -> int:
                 max_file_bytes=config.ingest.max_file_bytes,
                 max_image_bytes=config.ingest.max_image_bytes,
                 max_total_image_bytes=config.ingest.max_total_image_bytes,
+                keep_original=args.keep_original,
             )
         except OptionalDependencyMissing as exc:
             print(str(exc), file=sys.stderr)
@@ -317,6 +323,8 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"images_unsupported: {result.images_unsupported}")
         if result.images_dropped is not None:
             print(f"images_dropped: {result.images_dropped}")
+        if result.original_path is not None:
+            print(f"original_path: {result.original_path}")
         for warning in result.warnings:
             print(warning, file=sys.stderr)
         return 0
