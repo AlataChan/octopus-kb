@@ -21,6 +21,7 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 def test_i2_without_keep_original_records_hash_and_basename_only(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     deep_dir = tmp_path / "deep" / "secret-folder"
     deep_dir.mkdir(parents=True)
@@ -46,6 +47,7 @@ def test_i2_without_keep_original_records_hash_and_basename_only(tmp_path: Path,
 
 
 def test_i2_with_keep_original_copies_binary_and_follows_collision_stem(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     deep_dir = tmp_path / "incoming" / "private-path"
     deep_dir.mkdir(parents=True)
@@ -84,6 +86,7 @@ def test_i2_with_keep_original_copies_binary_and_follows_collision_stem(tmp_path
 
 
 def test_i2_keep_original_extensionless_and_direct_abs_source_file_sanitized(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     no_ext = tmp_path / "README"
     no_ext.write_text("# Plain Note\n\nBody text.\n", encoding="utf-8")
@@ -116,6 +119,7 @@ def test_i2_keep_original_extensionless_and_direct_abs_source_file_sanitized(tmp
 def test_i2_symlinked_originals_dir_and_hardlinked_leaf_refuse_and_rollback_assets(
     tmp_path: Path, capsys
 ):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault_sym")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -151,6 +155,7 @@ def test_i2_symlinked_originals_dir_and_hardlinked_leaf_refuse_and_rollback_asse
 
 
 def test_i2_page_write_failure_cleans_up_new_original_and_keeps_reused_original(tmp_path: Path):
+    pytest.importorskip("markitdown")
     fixture = FIXTURES_DIR / "two.docx"
     raw_bytes = fixture.read_bytes()
 
@@ -306,6 +311,7 @@ def test_e2_post_publish_dir_sync_error_keeps_page_assets_and_original(tmp_path:
 
 
 def test_e2_single_snapshot_and_single_open_matches_hash_backup_and_converted_body(tmp_path: Path):
+    pytest.importorskip("markitdown")
     import shutil
 
     vault = _seed(tmp_path / "vault_snap")

@@ -171,6 +171,7 @@ def _install_fake_markitdown(monkeypatch, markdown_text: str) -> list[dict]:
 def test_i1_two_and_alt_docx_preserve_deduplicated_images_end_to_end(
     tmp_path: Path, capsys, fixture_name: str, expected_alt: str
 ):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / fixture_name.replace(".", "_"))
     fixture = FIXTURES_DIR / fixture_name
     expected_source_sha = hashlib.sha256(fixture.read_bytes()).hexdigest()
@@ -314,6 +315,7 @@ def test_i1_config_image_limits_defaults_and_validation(tmp_path: Path):
 
 
 def test_i1_symlinked_assets_dir_and_hardlinked_leaf_refuse(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault_sym")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -342,6 +344,7 @@ def test_i1_symlinked_assets_dir_and_hardlinked_leaf_refuse(tmp_path: Path, caps
 
 
 def test_i1_existing_asset_same_bytes_reused_different_bytes_refused(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     # Identical pre-existing bytes -> reused cleanly
     vault = _seed(tmp_path / "vault_reuse")
     asset_dir = vault / "raw" / "assets" / "sample"
@@ -409,6 +412,7 @@ def test_i1_page_write_failure_cleans_up_only_new_assets_not_reused(tmp_path: Pa
 
 
 def test_i1_collision_suffixed_page_and_assets_folder_match(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     fixture = FIXTURES_DIR / "two.docx"
 
@@ -425,6 +429,7 @@ def test_i1_collision_suffixed_page_and_assets_folder_match(tmp_path: Path, caps
 
 
 def test_i1_cjk_and_long_titles_and_nested_escaped_relpath(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     long_cjk_title = "企业级知识库多模态文档预处理与架构设计规范说明" * 3
     docx_path = _write_docx_with_images(
@@ -485,6 +490,7 @@ def test_i1_mcp_kb_ingest_unchanged_and_s0_golden_pinned(tmp_path: Path):
 
 
 def test_i1_other_formats_pdf_and_html_unchanged(tmp_path: Path, capsys, monkeypatch):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     has_real_pdf = (
         importlib.util.find_spec("markitdown") is not None
@@ -519,6 +525,7 @@ def test_i1_other_formats_pdf_and_html_unchanged(tmp_path: Path, capsys, monkeyp
 
 
 def test_i1_programmatic_docx_with_jpeg_and_emf_end_to_end(tmp_path: Path, capsys):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
     jpeg_sha12 = hashlib.sha256(jpeg_bytes).hexdigest()[:12]
@@ -558,6 +565,7 @@ def test_i1_programmatic_docx_with_jpeg_and_emf_end_to_end(tmp_path: Path, capsy
 def test_e3_real_docx_unbalanced_alt_over_limit_and_preserved(
     tmp_path: Path, mime: str, payload: bytes, ext: str, alt: str
 ):
+    pytest.importorskip("markitdown")
     docx_path = _write_docx_with_images(
         tmp_path / "sample.docx",
         heading="Image",
@@ -703,4 +711,3 @@ def test_s11_parse_markdown_images_4000_unmatched_openers_under_0_05s():
             assert len(res) == 1
         else:
             assert res == []
-

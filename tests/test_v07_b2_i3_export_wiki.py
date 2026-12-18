@@ -34,6 +34,7 @@ def _snapshot_tree(root: Path) -> dict[str, bytes | None]:
 def test_i3_export_wiki_rewrites_markdown_and_t2_embeds_cjk_spaces_and_nested_paths(
     tmp_path: Path, capsys
 ):
+    pytest.importorskip("markitdown")
     vault = _seed(tmp_path / "vault")
     # Ingest real two.docx to get raw/assets/sample/431ced6916a2.png
     assert main(["ingest-file", str(FIXTURES_DIR / "two.docx"), "--vault", str(vault)]) == 0
