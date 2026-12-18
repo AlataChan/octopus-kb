@@ -555,7 +555,7 @@ def _exclusive_create_bytes(
     destination: Path,
     payload: bytes,
     *,
-    on_created: Callable[[tuple[int, int]], None] | None = None,
+    on_created: Callable[[tuple[int, int] | None], None] | None = None,
 ) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -566,6 +566,8 @@ def _exclusive_create_bytes(
         dev_ino = (opened_stat.st_dev, opened_stat.st_ino)
     except Exception:
         os.close(fd)
+        if on_created is not None:
+            on_created(None)
         raise
     if on_created is not None:
         on_created(dev_ino)
@@ -577,7 +579,7 @@ def _exclusive_create_bytes(
             written_stamp = stat_stamp(os.fstat(handle.fileno()))
             os.fsync(handle.fileno())
         except Exception:
-            if written_stamp is not None:
+            if on_created is None and written_stamp is not None:
                 try:
                     fd_now = os.fstat(handle.fileno())
                     current_stat = os.lstat(destination)

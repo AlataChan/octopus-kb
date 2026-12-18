@@ -474,25 +474,276 @@ def test_f3_cleanup_unpublished_only_removes_matching_dev_ino(tmp_path: Path, ca
     page.parent.mkdir(parents=True)
     f_mine = tmp_path / "raw" / "mine.png"
     f_replaced = tmp_path / "raw" / "replaced.png"
+    f_edited = tmp_path / "raw" / "edited.png"
     f_mine.write_bytes(b"mine")
     f_replaced.write_bytes(b"old")
+    f_edited.write_bytes(b"orig")
     st_mine = os.lstat(f_mine)
     st_replaced = os.lstat(f_replaced)
+    st_edited = os.lstat(f_edited)
 
-    # Another writer replaces f_replaced with a new inode
+    # Another writer replaces f_replaced with a new inode, and edits f_edited in place (same inode & length)
     other = tmp_path / "new.png"
     other.write_bytes(b"new-writer")
     os.replace(other, f_replaced)
+    f_edited.write_bytes(b"EDIT")
+    assert os.lstat(f_edited).st_ino == st_edited.st_ino
 
     retained = ingest._cleanup_unpublished(
         page,
         [
-            (f_mine, (st_mine.st_dev, st_mine.st_ino)),
-            (f_replaced, (st_replaced.st_dev, st_replaced.st_ino)),
+            (f_mine, (st_mine.st_dev, st_mine.st_ino), hashlib.sha256(b"mine").hexdigest()),
+            (f_replaced, (st_replaced.st_dev, st_replaced.st_ino), hashlib.sha256(b"old").hexdigest()),
+            (f_edited, (st_edited.st_dev, st_edited.st_ino), hashlib.sha256(b"orig").hexdigest()),
         ],
     )
     err = capsys.readouterr().err
     assert not f_mine.exists()
     assert f_replaced.read_bytes() == b"new-writer"
-    assert retained == [f_replaced]
-    assert f"ingest_retained:{f_replaced}" in err
+    assert f_edited.read_bytes() == b"EDIT"
+    assert retained == [f_replaced, f_edited]
+    assert f"ingest_retained:{f_replaced},{f_edited}" in err
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_g1_inplace_equal_length_edit_survives_and_unedited_cleanup_allows_retry(
+    tmp_path: Path, capsys, fallback: bool
+):
+    pytest.importorskip("markitdown")
+    import errno
+    from contextlib import nullcontext
+
+    def link_mode():
+        return (
+            patch.object(os, "link", side_effect=OSError(errno.EXDEV, "fallback"))
+            if fallback
+            else nullcontext()
+        )
+
+    # 1. In-place equal-length edit of both asset and original survives page write ENOSPC
+    vault_edit = _seed(tmp_path / f"v_edit_{fallback}")
+    img = vault_edit / "raw" / "assets" / "sample" / "431ced6916a2.png"
+    doc = vault_edit / "raw" / "originals" / "sample.docx"
+    page = vault_edit / "raw" / "sample.md"
+    real_replace = ingest.guarded_replace
+
+    def edit_then_enospc(p: Path, *args, **kwargs):
+        if p != page:
+            return real_replace(p, *args, **kwargs)
+        for dep in (img, doc):
+            ino_before = dep.stat().st_ino
+            dep.write_bytes(b"E" * dep.stat().st_size)
+            assert dep.stat().st_ino == ino_before
+        raise OSError(errno.ENOSPC, "no space")
+
+    with patch.object(ingest, "guarded_replace", side_effect=edit_then_enospc), link_mode():
+        with pytest.raises(OSError, match="no space"):
+            ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_edit, keep_original=True)
+
+    err = capsys.readouterr().err
+    assert not page.exists()
+    assert img.is_file() and img.read_bytes() == b"E" * img.stat().st_size
+    assert doc.is_file() and doc.read_bytes() == b"E" * doc.stat().st_size
+    assert "ingest_retained:" in err and str(img) in err and str(doc) in err
+
+    # 2. Control: unedited files are still removed on page write ENOSPC and a retry succeeds
+    vault_ctrl = _seed(tmp_path / f"v_ctrl_{fallback}")
+    page_ctrl = vault_ctrl / "raw" / "sample.md"
+
+    def plain_enospc(p: Path, *args, **kwargs):
+        if p != page_ctrl:
+            return real_replace(p, *args, **kwargs)
+        raise OSError(errno.ENOSPC, "no space")
+
+    with patch.object(ingest, "guarded_replace", side_effect=plain_enospc), link_mode():
+        with pytest.raises(OSError, match="no space"):
+            ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_ctrl, keep_original=True)
+
+    assert not page_ctrl.exists()
+    assert not list((vault_ctrl / "raw").rglob("*.png"))
+    assert not list((vault_ctrl / "raw").rglob("*.docx"))
+    res_retry = ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_ctrl, keep_original=True)
+    assert res_retry.path == page_ctrl and res_retry.original_path is not None
+
+
+@pytest.mark.parametrize("dependency", ["asset", "original"])
+def test_g2_fallback_visible_page_during_file_sync_keeps_dependency(
+    tmp_path: Path, capsys, dependency: str
+):
+    pytest.importorskip("markitdown")
+    import errno
+
+    vault = _seed(tmp_path / f"v_fb_vis_{dependency}")
+    img = vault / "raw" / "assets" / "sample" / "431ced6916a2.png"
+    doc = vault / "raw" / "originals" / "sample.docx"
+    page = vault / "raw" / "sample.md"
+    target = img if dependency == "asset" else doc
+    real_fsync = os.fsync
+    triggered: list[bool] = []
+
+    def fail_after_page_appears(fd: int):
+        if not triggered and target.is_file() and os.path.samestat(target.stat(), os.fstat(fd)):
+            assert target.read_bytes()
+            page.write_text(
+                "![ref](assets/sample/431ced6916a2.png)\n[archive](originals/sample.docx)\n",
+                encoding="utf-8",
+            )
+            triggered.append(True)
+            raise OSError(errno.EIO, "data sync")
+        return real_fsync(fd)
+
+    with (
+        patch.object(os, "link", side_effect=OSError(errno.EXDEV, "fallback")),
+        patch.object(os, "fsync", side_effect=fail_after_page_appears),
+        pytest.raises(OSError, match="data sync"),
+    ):
+        ingest.ingest_file(FIXTURES_DIR / "two.docx", vault, keep_original=True)
+
+    err = capsys.readouterr().err
+    assert triggered and page.exists()
+    assert target.is_file() and target.read_bytes()
+    assert "ingest_retained:" in err and str(target) in err
+
+
+def test_g2_fallback_fstat_failure_partial_write_full_fsync_retry_and_callback_free(
+    tmp_path: Path, capsys
+):
+    pytest.importorskip("markitdown")
+    import errno
+
+    from octopus_kb_compound import txn
+
+    exdev = patch.object(os, "link", side_effect=OSError(errno.EXDEV, "fallback"))
+
+    # 1. First fstat fails after exclusive create -> zero-byte leaf kept and named in ingest_retained
+    vault_fstat = _seed(tmp_path / "v_fstat")
+    orig = vault_fstat / "raw" / "originals" / "sample.docx"
+    real_open = os.open
+    real_fstat = os.fstat
+    opened: list[int] = []
+
+    def track_open(p, *args, **kwargs):
+        fd = real_open(p, *args, **kwargs)
+        if Path(p) == orig:
+            opened.append(fd)
+        return fd
+
+    def fail_first_fstat(fd, *args, **kwargs):
+        if opened and fd == opened[0]:
+            opened.clear()
+            raise OSError(errno.EIO, "identity error")
+        return real_fstat(fd, *args, **kwargs)
+
+    with (
+        exdev,
+        patch.object(os, "open", side_effect=track_open),
+        patch.object(os, "fstat", side_effect=fail_first_fstat),
+        pytest.raises(OSError, match="identity error"),
+    ):
+        ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_fstat, keep_original=True)
+
+    err_fstat = capsys.readouterr().err
+    assert not (vault_fstat / "raw" / "sample.md").exists()
+    assert orig.is_file() and orig.read_bytes() == b""
+    assert "ingest_retained:" in err_fstat and str(orig) in err_fstat
+
+    # 2. Partial write in fallback mode -> sha mismatch keeps file and names it in ingest_retained
+    vault_partial = _seed(tmp_path / "v_partial")
+    orig_partial = vault_partial / "raw" / "originals" / "sample.docx"
+    real_fdopen = os.fdopen
+    partial_triggered: list[bool] = []
+
+    class _PartialWriter:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __enter__(self):
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._wrapped.__exit__(*exc)
+
+        def write(self, data: bytes):
+            self._wrapped.write(data[:10])
+            self._wrapped.flush()
+            partial_triggered.append(True)
+            raise OSError(errno.ENOSPC, "short write")
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    def partial_fdopen(fd, mode="r", *args, **kwargs):
+        handle = real_fdopen(fd, mode, *args, **kwargs)
+        if (
+            not partial_triggered
+            and mode == "wb"
+            and orig_partial.is_file()
+            and os.path.samestat(orig_partial.stat(), os.fstat(handle.fileno()))
+        ):
+            return _PartialWriter(handle)
+        return handle
+
+    with (
+        exdev,
+        patch.object(os, "fdopen", side_effect=partial_fdopen),
+        pytest.raises(OSError, match="short write"),
+    ):
+        ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_partial, keep_original=True)
+
+    err_partial = capsys.readouterr().err
+    assert partial_triggered and not (vault_partial / "raw" / "sample.md").exists()
+    assert orig_partial.is_file() and len(orig_partial.read_bytes()) == 10
+    assert "ingest_retained:" in err_partial and str(orig_partial) in err_partial
+
+    # 3. Full write whose fsync fails when page is proven absent -> removed cleanly and retry succeeds
+    vault_fsync = _seed(tmp_path / "v_fsync_absent")
+    orig_fsync = vault_fsync / "raw" / "originals" / "sample.docx"
+    real_fsync = os.fsync
+    fsync_failed: list[bool] = []
+
+    def fail_orig_fsync(fd: int):
+        if (
+            not fsync_failed
+            and orig_fsync.is_file()
+            and os.path.samestat(orig_fsync.stat(), os.fstat(fd))
+        ):
+            fsync_failed.append(True)
+            raise OSError(errno.EIO, "fsync error")
+        return real_fsync(fd)
+
+    with (
+        exdev,
+        patch.object(os, "fsync", side_effect=fail_orig_fsync),
+        pytest.raises(OSError, match="fsync error"),
+    ):
+        ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_fsync, keep_original=True)
+
+    assert fsync_failed
+    assert not (vault_fsync / "raw" / "sample.md").exists()
+    assert not orig_fsync.exists()
+    assert not list((vault_fsync / "raw").rglob("*.png"))
+    retried = ingest.ingest_file(FIXTURES_DIR / "two.docx", vault_fsync, keep_original=True)
+    assert retried.original_path == orig_fsync and orig_fsync.is_file()
+
+    # 4. Callback-free caller in fallback mode still cleans up on post-flush fsync failure as before
+    leaf_no_cb = tmp_path / "callback_free.bin"
+    cb_triggered: list[bool] = []
+
+    def fail_cb_free_fsync(fd: int):
+        if (
+            not cb_triggered
+            and leaf_no_cb.is_file()
+            and os.path.samestat(leaf_no_cb.stat(), os.fstat(fd))
+        ):
+            cb_triggered.append(True)
+            raise OSError(errno.EIO, "cb-free fsync")
+        return real_fsync(fd)
+
+    with (
+        exdev,
+        patch.object(os, "fsync", side_effect=fail_cb_free_fsync),
+        pytest.raises(OSError, match="cb-free fsync"),
+    ):
+        txn.guarded_replace(leaf_no_cb, None, b"hello")
+    assert cb_triggered and not leaf_no_cb.exists()

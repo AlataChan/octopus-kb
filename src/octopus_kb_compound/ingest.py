@@ -365,14 +365,15 @@ def _read_regular_file_nofollow(path: Path, rel_label: str) -> bytes:
 
 def _cleanup_unpublished(
     page_path: Path,
-    created: Sequence[tuple[Path, tuple[int, int]]],
+    created: Sequence[tuple[Path, tuple[int, int] | None, str]],
     created_dirs: Sequence[Path] = (),
 ) -> list[Path]:
     """Clean up files created by this ingest ONLY when ``os.lstat(page_path)`` raises ``FileNotFoundError``.
 
-    Removes only files in ``created`` whose ``(st_dev, st_ino)`` still match what this call recorded.
-    Any other lstat outcome (page exists, or any non-``FileNotFoundError`` error) keeps everything
-    and reports ``ingest_retained:<paths>`` on stderr.
+    Removes only files in ``created`` whose ``(st_dev, st_ino)`` AND SHA-256 content still match
+    what this call recorded. Records without a known identity (``dev_ino is None``), content or
+    identity mismatches, unstable reads, I/O errors, or any non-``FileNotFoundError`` page lstat
+    outcome keep the file(s) intact and report ``ingest_retained:<paths>`` on stderr.
     """
     if not created and not created_dirs:
         return []
@@ -381,28 +382,31 @@ def _cleanup_unpublished(
     except FileNotFoundError:
         pass
     except OSError:
-        retained = [p for p, _ in created]
+        retained = [p for p, _, _ in created]
         if retained:
             print(f"ingest_retained:{','.join(str(p) for p in retained)}", file=sys.stderr)
         return retained
     else:
-        retained = [p for p, _ in created]
+        retained = [p for p, _, _ in created]
         if retained:
             print(f"ingest_retained:{','.join(str(p) for p in retained)}", file=sys.stderr)
         return retained
 
     retained_rev: list[Path] = []
-    for file_path, dev_ino in reversed(created):
+    for file_path, dev_ino, expected_sha in reversed(created):
+        if dev_ino is None or not expected_sha:
+            retained_rev.append(file_path)
+            continue
         try:
-            outcome = guarded_unlink(file_path, dev_ino)
+            outcome = guarded_unlink(file_path, dev_ino, expected_sha=expected_sha)
         except OSError:
             try:
-                st = os.lstat(file_path)
-                if (st.st_dev, st.st_ino) == dev_ino:
-                    retained_rev.append(file_path)
+                os.lstat(file_path)
             except FileNotFoundError:
                 pass
             except OSError:
+                retained_rev.append(file_path)
+            else:
                 retained_rev.append(file_path)
             continue
         if not outcome.ok:
@@ -659,22 +663,23 @@ def _write_safe_asset_file(
     payload: bytes,
     *,
     base_dir: str = "raw",
-    created: list[tuple[Path, tuple[int, int]]] | None = None,
+    created: list[tuple[Path, tuple[int, int] | None, str]] | None = None,
 ) -> Path:
     """Write ``payload`` exclusively inside ``vault_root / base_dir`` refusing links.
 
-    Records ``(leaf_path, (st_dev, st_ino))`` into ``created`` immediately after the exclusive
-    create succeeds (before any directory sync). Reuses an existing identical regular file
-    without adding it to ``created``; refuses mismatched existing bytes.
+    Records ``(leaf_path, (st_dev, st_ino) | None, sha256_hex)`` into ``created`` immediately
+    after the exclusive create succeeds (before any directory sync). Reuses an existing
+    identical regular file without adding it to ``created``; refuses mismatched existing bytes.
     """
     leaf = require_safe_inplace_leaf(vault_root, *rel_parts, base_dir=base_dir)
     rel_label = "/".join((base_dir, *rel_parts))
+    sha_hex = hashlib.sha256(payload).hexdigest()
     recorded = False
 
-    def _record_created(dev_ino: tuple[int, int]) -> None:
+    def _record_created(dev_ino: tuple[int, int] | None) -> None:
         nonlocal recorded
         if not recorded and created is not None:
-            created.append((leaf, dev_ino))
+            created.append((leaf, dev_ino, sha_hex))
             recorded = True
 
     outcome = guarded_replace(
@@ -687,7 +692,7 @@ def _write_safe_asset_file(
     )
     if outcome.ok:
         if not recorded and created is not None and outcome.dev_ino is not None:
-            created.append((leaf, outcome.dev_ino))
+            created.append((leaf, outcome.dev_ino, sha_hex))
         return leaf
     if outcome.reason == "target_already_exists":
         leaf = require_safe_inplace_leaf(vault_root, *rel_parts, base_dir=base_dir)
@@ -798,7 +803,7 @@ def _write_raw_page_with_result(
             converted_at=metadata.get("converted_at"),
         )
 
-        created: list[tuple[Path, tuple[int, int]]] = []
+        created: list[tuple[Path, tuple[int, int] | None, str]] = []
         created_dirs: list[Path] = []
         original_path: Path | None = None
         try:

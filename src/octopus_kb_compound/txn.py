@@ -718,7 +718,7 @@ def guarded_replace(
     *,
     temp_prefix: str | None = None,
     create_mode: int | None = None,
-    on_created: Callable[[tuple[int, int]], None] | None = None,
+    on_created: Callable[[tuple[int, int] | None], None] | None = None,
 ) -> MutationOutcome:
     """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
 
