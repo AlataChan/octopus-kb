@@ -287,7 +287,14 @@ def _require_log_consistent(
         log row has attempt ``M >= N`` or a later closed audit attempt ``M > N`` is
         already visible.
     """
-    records = read_apply_log(vault)
+    try:
+        records = read_apply_log(vault)
+    except ValidateRuntimeError as exc:
+        if str(exc) == "apply_log_torn":
+            raise ValidateRuntimeError(
+                f"apply_log_torn (see {_RECOVERY_GUIDE})"
+            ) from exc
+        raise
 
     status = audit.get("status")
     raw_attempt = audit.get("attempt")
@@ -1275,19 +1282,6 @@ def _records_have_entry(
         elif item.get("attempt") == attempt:
             return True
     return False
-
-
-def _apply_log_has_record(
-    root: Path,
-    proposal_id: str,
-    attempt: object,
-    outcome: str,
-) -> bool:
-    records = read_apply_log(root)
-    for item in records:
-        if item.get("proposal_id") == proposal_id:
-            _validate_log_row_attempt(item, proposal_id)
-    return _records_have_entry(records, proposal_id, attempt, outcome)
 
 
 def _cleanup_conflicting_txn_dir(

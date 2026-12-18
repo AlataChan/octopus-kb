@@ -12,6 +12,7 @@ import pytest
 import octopus_kb_compound.apply as a
 from octopus_kb_compound import audit, cli, txn
 from octopus_kb_compound.lineage import record_apply
+from octopus_kb_compound.resolver import read_apply_log
 from tests.test_apply import _append_log_proposal, _seed, _write_proposal
 
 
@@ -56,11 +57,13 @@ def test_v2_inverted_f4_rejected_refuses_torn_or_invalid_apply_log(tmp_path, cor
     assert log.read_bytes() == corrupt_bytes
     assert (v / "wiki" / "LOG.md").read_bytes() == b"# Log\n"
 
-    # Direct record_apply and txn._apply_log_has_record agree identically
+    # Direct record_apply, shared read_apply_log, and production txn._require_log_consistent agree identically
     with pytest.raises(a.ValidateRuntimeError, match=r"apply_log_torn"):
         record_apply(v, "p1", {"kind": "unledgered"}, "source_changed", attempt=1)
     with pytest.raises(a.ValidateRuntimeError, match=r"apply_log_torn"):
-        txn._apply_log_has_record(v, "p1", 1, "applied")
+        read_apply_log(v)
+    with pytest.raises(a.ValidateRuntimeError, match=r"apply_log_torn \(see docs/recovery\.md\)"):
+        txn._require_log_consistent(v, "p1", {"status": "pending", "attempt": 1})
     assert log.read_bytes() == corrupt_bytes
 
 
@@ -129,6 +132,18 @@ def test_v2_valid_lf_apply_log_roundtrips(tmp_path):
     log = k / "apply-log.jsonl"
     raw = log.read_bytes()
     assert raw.endswith(b"\n") and b"\r" not in raw
-    assert txn._apply_log_has_record(v, "p-bad", 1, "source_changed") is True
-    assert txn._apply_log_has_record(v, "p1", 1, "applied") is True
-    assert txn._apply_log_has_record(v, "p1", 2, "applied") is False
+    records = read_apply_log(v)
+    assert txn._records_have_entry(records, "p-bad", 1, "source_changed") is True
+    assert txn._records_have_entry(records, "p1", 1, "applied") is True
+    assert txn._records_have_entry(records, "p1", 2, "applied") is False
+    # Production check refuses superseded attempt 1 and allows attempt 2
+    with pytest.raises(a.ValidateInputError, match=r"txn_superseded:p1@a1"):
+        txn._require_log_consistent(
+            v, "p1", {"status": "pending", "attempt": 1, "staging_path": ".octopus-kb/txn/p1.a1"}
+        )
+    assert (
+        txn._require_log_consistent(
+            v, "p1", {"status": "pending", "attempt": 2, "staging_path": ".octopus-kb/txn/p1.a2"}
+        )
+        == records
+    )

@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 from octopus_kb_compound.links import (
     build_page_link_index,
     is_asset_embed,
+    is_explicit_path_target,
     parse_wikilinks,
 )
 from octopus_kb_compound.models import LintFinding, PageRecord
@@ -144,6 +145,8 @@ def _check_asset_embed(
 def _should_ignore_link_target(target: str) -> bool:
     if target.endswith("/"):
         return True
+    if is_explicit_path_target(target):
+        return False
     if "[" in target or "]" in target:
         return True
     if '"' in target or "'" in target:

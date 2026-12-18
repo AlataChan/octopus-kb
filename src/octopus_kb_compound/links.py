@@ -668,13 +668,17 @@ def suggest_links(
                 )
 
     # 1. Suppress ALL overlapping occurrences longest-first before deduplicating pages.
+    #    Because candidates are sorted by non-increasing length, any previously accepted
+    #    interval has length >= (end - start) and therefore cannot lie strictly inside
+    #    (start, end) without covering either ``start`` or ``end - 1``. Thus overlap check
+    #    is O(1) via a character occupancy map, and total occupancy marks are <= len(searchable).
     candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2], item[3]))
-    occupied: list[tuple[int, int]] = []
+    occupied = bytearray(len(searchable))
     surviving: list[tuple[int, PageRecord, str]] = []
     for start, end, _page_idx, _alias_idx, page, alias, suppressed in candidates:
-        if any(start < occ_end and end > occ_start for occ_start, occ_end in occupied):
+        if start >= end or occupied[start] or occupied[end - 1]:
             continue
-        occupied.append((start, end))
+        occupied[start:end] = b"\x01" * (end - start)
         if not suppressed:
             surviving.append((start, page, alias))
 
