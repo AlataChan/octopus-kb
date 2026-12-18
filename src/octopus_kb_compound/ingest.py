@@ -67,18 +67,20 @@ _IMAGE_MIME_EXT: dict[str, str] = {
 }
 _UNSUPPORTED_IMAGE_EXTS: frozenset[str] = frozenset({"emf", "wmf"})
 
-# Strictly linear O(N) scan for data:<mime>[;params];base64,<payload> (or truncated ...).
-# Each ';' parameter branch is disjoint, so there is no exponential backtracking.
+# Strictly linear O(N) scan for image-only data:image/<subtype>(;param=value)*;base64,<payload>.
+# Subtype forbids '/' (no slash backtracking); payload uses the base64 alphabet only so
+# surrounding punctuation and prose stay byte-identical.
+_DATA_IMAGE_HEADER_PATTERN = (
+    r"data:(image/[A-Za-z0-9.+-]+)"
+    r"(?:;[A-Za-z0-9-]+=(?:\"[^\"\n]*\"|[^;,\s\"]+))*"
+    r";base64,"
+)
+_DATA_IMAGE_HEADER_RE = re.compile(_DATA_IMAGE_HEADER_PATTERN, re.IGNORECASE)
 _DATA_BASE64_URI_RE = re.compile(
-    r"data:([^;,\s)\"'>\]<]+/[^;,\s)\"'>\]<]+)"
-    r"(?:;[^;,\s)\"'>\]<]*)*"
-    r";base64(?:,([^\s)\"'>\]<]*)|(\.\.\.))",
+    _DATA_IMAGE_HEADER_PATTERN + r"(?:[A-Za-z0-9+/]+={0,2})?",
     re.IGNORECASE,
 )
-_DATA_IMAGE_BASE64_INVARIANT_RE = re.compile(
-    r"data:image/[^,\s)\"'>\]<]*;base64,",
-    re.IGNORECASE,
-)
+_DATA_IMAGE_BASE64_INVARIANT_RE = _DATA_IMAGE_HEADER_RE
 
 _LINK_ESCAPE_TABLE: dict[int, str] = {
     ord("%"): "%25",
@@ -419,19 +421,11 @@ def _cleanup_unpublished(
 
 
 def _parse_base64_data_uri(target: str) -> tuple[str, str] | None:
-    """Return ``(mime, base64_payload)`` for ``data:<mime>[;...];base64,<payload>`` or ``None``."""
-    header, sep, payload = target.partition(",")
-    if not sep:
+    """Return ``(mime, base64_payload)`` for ``data:image/<subtype>[;params];base64,<payload>`` or ``None``."""
+    match = _DATA_IMAGE_HEADER_RE.match(target)
+    if match is None:
         return None
-    if not header.lower().startswith("data:"):
-        return None
-    parts = header[5:].split(";")
-    if len(parts) < 2 or parts[-1].strip().lower() != "base64":
-        return None
-    mime = parts[0].strip().lower()
-    if not mime or any(ch.isspace() for ch in mime):
-        return None
-    return mime, payload
+    return match.group(1).lower(), target[match.end() :]
 
 
 def _validate_positive_limit(value: int | None, default: int, name: str) -> int:
@@ -476,7 +470,9 @@ def _extract_docx_images(
     """
     masked = mask_markdown_code(body)
     wf_images = [
-        img for img in parse_markdown_images(body) if img.target.strip().lower().startswith("data:")
+        img
+        for img in parse_markdown_images(body)
+        if img.target.strip().lower().startswith("data:image/")
     ]
     raw_uri_spans = [(m.start(), m.end()) for m in _DATA_BASE64_URI_RE.finditer(masked)]
     if not wf_images and not raw_uri_spans:
@@ -614,7 +610,7 @@ def _extract_docx_images(
         return _escaped_rel_for_asset(filename)
 
     def _rewrite_fragment_uris(fragment: str) -> str:
-        if "data:" not in fragment.lower():
+        if "data:image/" not in fragment.lower():
             return fragment
         frag_masked = mask_markdown_code(fragment)
         frag_repls: list[tuple[int, int, str]] = []
@@ -651,10 +647,7 @@ def _extract_docx_images(
         rewritten = rewritten[:start] + repl + rewritten[end:]
 
     masked_after = mask_markdown_code(rewritten)
-    if (
-        _DATA_IMAGE_BASE64_INVARIANT_RE.search(masked_after) is not None
-        or _DATA_BASE64_URI_RE.search(masked_after) is not None
-    ):
+    if _DATA_IMAGE_BASE64_INVARIANT_RE.search(masked_after) is not None:
         raise AssertionError("ingest_invariant_violated:data_base64_image_uri_remaining")
 
     return rewritten, assets_by_filename, images_dropped, len(unsupported_files), warnings
@@ -775,10 +768,7 @@ def _write_raw_page_with_result(
             )
             asset_count = len(assets_to_write)
             images_dropped = docx_dropped
-            if (
-                _DATA_IMAGE_BASE64_INVARIANT_RE.search(title) is not None
-                or _DATA_BASE64_URI_RE.search(title) is not None
-            ):
+            if _DATA_IMAGE_BASE64_INVARIANT_RE.search(title) is not None:
                 title = _extract_title(rewritten_body) or final_stem
         elif images_dropped == "unknown":
             fmt = original_format or "file"

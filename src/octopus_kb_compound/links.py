@@ -113,15 +113,19 @@ def mask_markdown_code(text: str) -> str:
     pos = 0
     while pos < length:
         if masked_pass1[pos] == "`":
+            if _is_escaped(masked_pass1, pos):
+                pos += 1
+                continue
             tick_end = pos
             while tick_end < length and masked_pass1[tick_end] == "`":
                 tick_end += 1
             tick_len = tick_end - pos
+            para_break = masked_pass1.find("\n\n", tick_end)
             search = tick_end
             close_end = -1
             while search < length:
                 idx = masked_pass1.find("`", search)
-                if idx == -1 or "\n\n" in masked_pass1[tick_end:idx]:
+                if idx == -1 or (para_break != -1 and idx > para_break):
                     break
                 run_end = idx
                 while run_end < length and masked_pass1[run_end] == "`":
@@ -244,7 +248,7 @@ def _match_brackets_on_line(masked: str, line_start: int, line_end: int) -> dict
 
 
 def _match_parens_on_line(masked: str, line_start: int, line_end: int) -> dict[int, int]:
-    """Return ``{open_paren_idx: close_paren_idx}`` in a single O(L) stack pass (quote-free lines)."""
+    """Return ``{open_paren_idx: close_paren_idx}`` in a single O(L) stack pass."""
     matches: dict[int, int] = {}
     stack: list[int] = []
     pos = line_start
@@ -270,7 +274,7 @@ def _parse_image_destination(
     open_paren: int,
     line_end: int,
     *,
-    paren_match: dict[int, int] | None,
+    paren_match: dict[int, int],
     last_close_paren: int,
     last_close_angle: int,
 ) -> tuple[str, str, bool, int] | None:
@@ -332,42 +336,11 @@ def _parse_image_destination(
                 return text[dest_start:dest_end], text[title_start : qpos + 1], True, tail
         return None
 
-    # Unbracketed destination: O(1) lookup via precomputed paren stack on quote-free lines;
-    # otherwise scan to matching ')' respecting escapes, nested (), and quoted titles.
-    if paren_match is not None:
-        matched_close = paren_match.get(open_paren)
-        if matched_close is None:
-            return None
-        cur = matched_close
-    else:
-        paren_depth = 1
-        cur = pos
-        in_quote: str | None = None
-        while cur < line_end:
-            ch = masked[cur]
-            if ch == "\\" and cur + 1 < line_end:
-                cur += 2
-                continue
-            if ch in ("\n", "\r"):
-                return None
-            if in_quote is not None:
-                if ch == in_quote:
-                    in_quote = None
-                cur += 1
-                continue
-            if ch in ('"', "'") and cur > pos and masked[cur - 1] in (" ", "\t"):
-                in_quote = ch
-                cur += 1
-                continue
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                paren_depth -= 1
-                if paren_depth == 0:
-                    break
-            cur += 1
-        if cur >= line_end or masked[cur] != ")":
-            return None
+    # Unbracketed destination: O(1) lookup via precomputed paren stack (for all lines).
+    matched_close = paren_match.get(open_paren)
+    if matched_close is None:
+        return None
+    cur = matched_close
 
     raw_inner = text[pos:cur]
     stripped_right = raw_inner.rstrip(" \t")
@@ -411,13 +384,7 @@ def parse_markdown_images(text: str) -> list[MarkdownImage]:
                 last_close_paren = masked.rfind(")", line_start, line_end)
                 if last_close_paren != -1:
                     last_close_angle = masked.rfind(">", line_start, line_end)
-                    has_quotes = (
-                        masked.find('"', line_start, line_end) != -1
-                        or masked.find("'", line_start, line_end) != -1
-                    )
-                    paren_match = (
-                        None if has_quotes else _match_parens_on_line(masked, line_start, line_end)
-                    )
+                    paren_match = _match_parens_on_line(masked, line_start, line_end)
                     pos = line_start
                     while pos < line_end - 1:
                         bang = masked.find("![", pos, line_end)

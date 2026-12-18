@@ -711,3 +711,142 @@ def test_s11_parse_markdown_images_4000_unmatched_openers_under_0_05s():
             assert len(res) == 1
         else:
             assert res == []
+
+
+def test_f4_bare_image_uri_preserves_adjacent_prose_punctuation_and_quoted_params(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    uri = "data:image/png;base64,YWJj"  # decodes to b"abc"
+    abc_sha12 = hashlib.sha256(b"abc").hexdigest()[:12]
+
+    # 1. CJK comma + prose stays byte-identical
+    r1 = ingest._write_raw_page_with_result(
+        f"# Prose\n\n图 {uri}，后面的说明应该保留\n",
+        {"original_format": "docx", "title": "Prose"},
+        vault / "raw",
+        vault=vault,
+    )
+    assert r1.asset_count == 1
+    assert r1.images_dropped == 0
+    _, b1 = parse_document(r1.path.read_text(encoding="utf-8"))
+    assert f"图 assets/prose/{abc_sha12}.png，后面的说明应该保留" in b1
+
+    # 2. Trailing English period stays byte-identical
+    r2 = ingest._write_raw_page_with_result(
+        f"# Period\n\nDiagram {uri}.\n",
+        {"original_format": "docx", "title": "Period"},
+        vault / "raw",
+        vault=vault,
+    )
+    assert r2.asset_count == 1
+    assert r2.images_dropped == 0
+    _, b2 = parse_document(r2.path.read_text(encoding="utf-8"))
+    assert f"Diagram assets/period/{abc_sha12}.png." in b2
+
+    # 3. Malformed bare base64 payload replaces ONLY the URI span and keeps adjacent prose
+    r3 = ingest._write_raw_page_with_result(
+        "# BadBare\n\n图 data:image/png;base64,YWJjX，后面说明保留。\n",
+        {"original_format": "docx", "title": "BadBare"},
+        vault / "raw",
+        vault=vault,
+    )
+    assert r3.asset_count == 0
+    assert r3.images_dropped == 1
+    _, b3 = parse_document(r3.path.read_text(encoding="utf-8"))
+    assert "图 #image-unavailable，后面说明保留。" in b3
+
+    # 4. Quoted MIME parameter is matched and extracted
+    r4 = ingest._write_raw_page_with_result(
+        '# QuotedParam\n\ndata:image/png;charset="utf-8";base64,YWJj\n',
+        {"original_format": "docx", "title": "QuotedParam"},
+        vault / "raw",
+        vault=vault,
+    )
+    assert r4.asset_count == 1
+    assert r4.images_dropped == 0
+    _, b4 = parse_document(r4.path.read_text(encoding="utf-8"))
+    assert f"assets/quotedparam/{abc_sha12}.png" in b4
+    assert "data:image/" not in b4
+
+
+def test_f4_non_image_data_uris_left_untouched_and_unbilled(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    body = (
+        "# NonImage\n\n"
+        "Bare text URI: data:text/plain;base64,YWJj\n\n"
+        "Link text URI: ![](data:text/plain;base64,YWJj)\n\n"
+        "Real image: ![](data:image/png;base64,eHl6)\n"
+    )
+    # Budget is exactly 3 bytes (b"xyz"); non-image URIs must NOT consume budget or become .bin
+    res = ingest._write_raw_page_with_result(
+        body,
+        {"original_format": "docx", "title": "NonImage"},
+        vault / "raw",
+        vault=vault,
+        max_total_image_bytes=3,
+    )
+    text = res.path.read_text(encoding="utf-8")
+    assert res.asset_count == 1
+    assert res.images_dropped == 0
+    assert "Bare text URI: data:text/plain;base64,YWJj" in text
+    assert "Link text URI: ![](data:text/plain;base64,YWJj)" in text
+    assert not list((vault / "raw").rglob("*.bin"))
+    assert len(list((vault / "raw").rglob("*.png"))) == 1
+
+
+def test_f4_escaped_backticks_do_not_mask_images_while_real_code_spans_still_mask(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    uri = "data:image/png;base64,YWJj"
+    abc_sha12 = hashlib.sha256(b"abc").hexdigest()[:12]
+    mark = "\\`"
+
+    # 1. Backslash-escaped backticks around an over-limit image MUST NOT exempt it
+    r1 = ingest._write_raw_page_with_result(
+        f"# EscapedOverLimit\n\n{mark}![]({uri}){mark}\n",
+        {"original_format": "docx", "title": "EscapedOverLimit"},
+        vault / "raw",
+        vault=vault,
+        max_image_bytes=1,
+    )
+    t1 = r1.path.read_text(encoding="utf-8")
+    assert uri not in t1
+    assert r1.images_dropped == 1
+    assert r1.asset_count == 0
+    assert f"{mark}![](#image-unavailable){mark}" in t1
+
+    # 2. Backslash-escaped backticks around a bare URI extract it; double-backslash real code stays masked
+    r2 = ingest._write_raw_page_with_result(
+        f"# EscapedAndReal\n\n{mark}{uri}{mark}\n\n"
+        f"Real: \\\\`{uri}`\n\n"
+        f"Literal backslash code: `\\` then ![]({uri}) and `x`\n",
+        {"original_format": "docx", "title": "EscapedAndReal"},
+        vault / "raw",
+        vault=vault,
+    )
+    t2 = r2.path.read_text(encoding="utf-8")
+    assert r2.asset_count == 1
+    assert r2.images_dropped == 0
+    assert f"{mark}assets/escapedandreal/{abc_sha12}.png{mark}" in t2
+    assert f"Real: \\\\`{uri}`" in t2
+    assert f"Literal backslash code: `\\` then ![](assets/escapedandreal/{abc_sha12}.png) and `x`" in t2
+
+
+def test_f5_linear_scans_quoted_line_and_malformed_slash_mime_under_0_05s():
+    from time import perf_counter
+    from octopus_kb_compound.links import parse_markdown_images
+
+    for quoted_input in (
+        "That's " + "![](" * 2000 + ")",
+        'He said "hi" ' + "![](" * 2000 + ")",
+    ):
+        t0 = perf_counter()
+        res = parse_markdown_images(quoted_input)
+        elapsed = perf_counter() - t0
+        assert elapsed < 0.05, f"parse_markdown_images(quoted) took {elapsed:.4f}s (expected < 0.05s)"
+        assert len(res) == 1
+
+    malformed_mime = "data:image/" + "abc/" * 2000 + "xyz"
+    t1 = perf_counter()
+    matches = list(ingest._DATA_BASE64_URI_RE.finditer(malformed_mime))
+    elapsed_mime = perf_counter() - t1
+    assert elapsed_mime < 0.05, f"_DATA_BASE64_URI_RE(malformed_mime) took {elapsed_mime:.4f}s"
+    assert matches == []
