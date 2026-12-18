@@ -768,3 +768,79 @@ def test_f5_parse_markdown_images_adversarial_quoted_inputs_linear():
         parse_markdown_images(make_input(4000))
         elapsed_4000 = perf_counter() - t1
         assert elapsed_4000 < 0.15, f"n=4000 took {elapsed_4000:.4f}s (expected < 0.15s)"
+
+
+@pytest.mark.parametrize("mcp", [False, True])
+@pytest.mark.parametrize("failure_kind", ["eio", "disappeared", "not_regular"])
+def test_g3_enumerated_regular_page_resolution_failure_refuses_cli_and_mcp(
+    tmp_path: Path, capsys, mcp: bool, failure_kind: str
+):
+    import errno
+    import os
+    from unittest.mock import patch
+
+    from octopus_kb_compound import export as export_mod
+    from octopus_kb_compound.proposals import ValidateRuntimeError
+
+    mcp_src = REPO_ROOT / "mcp"
+    if str(mcp_src) not in sys.path:
+        sys.path.insert(0, str(mcp_src))
+    from octopus_kb_mcp import tools as mcp_tools
+
+    vault = tmp_path.resolve() / f"v_{mcp}_{failure_kind}"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "wiki" / "A.md").write_text("# A\n", encoding="utf-8")
+    target = vault / "wiki" / "B.md"
+    target.write_text("# B\n", encoding="utf-8")
+    out_dir = tmp_path.resolve() / f"out_{mcp}_{failure_kind}"
+
+    real_resolve = Path.resolve
+    real_stat = os.stat
+    triggered: list[str] = []
+
+    def fault_resolve(self: Path, *args, **kwargs):
+        if self == target and kwargs.get("strict") and not triggered:
+            triggered.append(failure_kind)
+            if failure_kind == "eio":
+                raise OSError(errno.EIO, "metadata error")
+            if failure_kind == "disappeared":
+                raise FileNotFoundError(errno.ENOENT, "vanished", str(self))
+        return real_resolve(self, *args, **kwargs)
+
+    def fault_stat(p, *args, **kwargs):
+        if failure_kind == "not_regular" and Path(p) == target and not triggered:
+            triggered.append("not_regular")
+            return real_stat(vault / "wiki")
+        return real_stat(p, *args, **kwargs)
+
+    patcher = (
+        patch.object(os, "stat", side_effect=fault_stat)
+        if failure_kind == "not_regular"
+        else patch.object(Path, "resolve", new=fault_resolve)
+    )
+    with patcher:
+        if mcp:
+            with pytest.raises(ValidateRuntimeError, match=r"export_scan_failed:.*B\.md"):
+                mcp_tools.export_wiki(vault, out_dir)
+        else:
+            rc = main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)])
+            err = capsys.readouterr().err
+            assert rc != 0
+            assert "export_scan_failed:" in err and "B.md" in err
+            assert "Traceback" not in err
+
+    assert triggered
+    assert not out_dir.exists()
+
+    # Control: a symlinked page whose own lstat is a symlink is still skipped with a warning
+    if not mcp and failure_kind == "eio":
+        v_sym = tmp_path.resolve() / "v_sym_ctrl"
+        (v_sym / "wiki").mkdir(parents=True)
+        (v_sym / "wiki" / "A.md").write_text("# A\n", encoding="utf-8")
+        (v_sym / "wiki" / "link.md").symlink_to(tmp_path / "absent.md")
+        out_sym = tmp_path.resolve() / "out_sym_ctrl"
+        res_sym = export_mod.export_wiki_pages(v_sym, out_sym)
+        assert res_sym.pages_exported == 1
+        assert (out_sym / "wiki" / "A.md").is_file()
+        assert not (out_sym / "wiki" / "link.md").exists()
+        assert any("link.md" in w and "symlink" in w for w in res_sym.warnings)

@@ -432,13 +432,13 @@ def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path
             try:
                 resolved = contained_leaf(vault_real, candidate)
                 rst = os.stat(resolved)
-            except VaultRootError:
-                warnings.append(f"warning: {rel}: skipped page outside vault")
-                continue
-            except OSError as exc:
-                raise ValidateRuntimeError(f"export_scan_failed:{candidate}: {exc}") from exc
+            except (VaultRootError, OSError) as exc:
+                cause = f"{exc} ({exc.__cause__})" if exc.__cause__ is not None else str(exc)
+                raise ValidateRuntimeError(f"export_scan_failed:{candidate}: {cause}") from exc
             if not stat.S_ISREG(rst.st_mode):
-                continue
+                raise ValidateRuntimeError(
+                    f"export_scan_failed:{candidate}: no longer a regular file"
+                )
             collected.append((rel, resolved))
         for subdir in reversed(subdirs):
             stack.append(subdir)
