@@ -182,3 +182,161 @@ def test_i2_page_write_failure_cleans_up_new_original_and_keeps_reused_original(
 
     assert pre_orig.is_file() and pre_orig.read_bytes() == raw_bytes
     assert not (vault2 / "raw" / "sample.md").exists()
+
+
+def test_e2_concurrent_ingests_serialized_by_vault_ingest_lock(tmp_path: Path):
+    import base64
+    import threading
+
+    from octopus_kb_compound.proposals import ValidateRuntimeError
+    from tests.test_v07_b2_i1_docx_images import _PNG_BYTES
+
+    vault = _seed(tmp_path / "vault_threads")
+    body = f"![ok](data:image/png;base64,{base64.b64encode(_PNG_BYTES).decode('ascii')})"
+
+    barrier = threading.Barrier(2)
+    results: list[ingest.IngestResult] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            res = ingest._write_raw_page_with_result(
+                body,
+                {"original_format": "docx", "title": "Sample"},
+                vault / "raw",
+                vault=vault,
+                original_bytes=b"original-bytes",
+                original_ext="docx",
+            )
+            with lock:
+                results.append(res)
+        except BaseException as exc:
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors, errors
+    assert len(results) == 2
+    stems = sorted(r.path.stem for r in results)
+    assert stems == ["sample", "sample-2"]
+    assert (vault / ".octopus-kb" / "locks" / "ingest.lock").is_file()
+    for res in results:
+        assert res.path.is_file()
+        assert res.original_path is not None and res.original_path.is_file()
+        assert len(list((vault / "raw" / "assets" / res.path.stem).glob("*.png"))) == 1
+
+    # Same-thread re-entrant ingest refuses via vault_lock_already_held without deleting dependencies
+    vault_re = _seed(tmp_path / "vault_reentrant")
+    real_replace = ingest.guarded_replace
+    nested_errors: list[BaseException] = []
+
+    def interleave(dest, *args, **kwargs):
+        if dest.suffix == ".md" and not nested_errors:
+            try:
+                with patch.object(ingest, "guarded_replace", real_replace):
+                    ingest._write_raw_page_with_result(
+                        body,
+                        {"original_format": "docx", "title": "Sample"},
+                        vault_re / "raw",
+                        vault=vault_re,
+                        original_bytes=b"original-bytes",
+                        original_ext="docx",
+                    )
+            except BaseException as exc:
+                nested_errors.append(exc)
+                raise
+        return real_replace(dest, *args, **kwargs)
+
+    with patch.object(ingest, "guarded_replace", side_effect=interleave):
+        with pytest.raises(ValidateRuntimeError, match="vault_lock_already_held"):
+            ingest._write_raw_page_with_result(
+                body,
+                {"original_format": "docx", "title": "Sample"},
+                vault_re / "raw",
+                vault=vault_re,
+                original_bytes=b"original-bytes",
+                original_ext="docx",
+            )
+    assert nested_errors and isinstance(nested_errors[0], ValidateRuntimeError)
+    # Page did not publish, so outer cleanup removed its own unreferenced assets & original
+    assert not (vault_re / "raw" / "sample.md").exists()
+    assert not list((vault_re / "raw").rglob("*.png"))
+    assert not list((vault_re / "raw").rglob("*.docx"))
+
+
+def test_e2_post_publish_dir_sync_error_keeps_page_assets_and_original(tmp_path: Path):
+    import base64
+    import errno
+
+    from octopus_kb_compound import txn
+    from tests.test_v07_b2_i1_docx_images import _PNG_BYTES
+
+    vault = _seed(tmp_path / "vault_sync")
+    body = f"![ok](data:image/png;base64,{base64.b64encode(_PNG_BYTES).decode('ascii')})"
+    real_fsync_dir = txn.fsync_dir
+
+    def fail_after_page(path: Path):
+        if path == vault / "raw" and (path / "sample.md").exists():
+            raise OSError(errno.EIO, "page directory sync")
+        return real_fsync_dir(path)
+
+    with patch.object(txn, "fsync_dir", side_effect=fail_after_page):
+        with pytest.raises(OSError, match="page directory sync"):
+            ingest._write_raw_page_with_result(
+                body,
+                {"original_format": "docx", "title": "Sample"},
+                vault / "raw",
+                vault=vault,
+                original_bytes=b"original-bytes",
+                original_ext="docx",
+            )
+
+    # Once the page name exists, its dependencies MUST remain intact
+    assert (vault / "raw" / "sample.md").is_file()
+    assert len(list((vault / "raw" / "assets" / "sample").glob("*.png"))) == 1
+    assert (vault / "raw" / "originals" / "sample.docx").read_bytes() == b"original-bytes"
+
+
+def test_e2_single_snapshot_and_single_open_matches_hash_backup_and_converted_body(tmp_path: Path):
+    import shutil
+
+    vault = _seed(tmp_path / "vault_snap")
+    src = tmp_path / "edited.docx"
+    two_bytes = (FIXTURES_DIR / "two.docx").read_bytes()
+    shutil.copyfile(FIXTURES_DIR / "two.docx", src)
+
+    real_convert = ingest.convert_file_to_markdown
+    real_open = os.open
+    src_opens = 0
+
+    def counting_open(path, *args, **kwargs):
+        nonlocal src_opens
+        if Path(path) == src:
+            src_opens += 1
+        return real_open(path, *args, **kwargs)
+
+    def mutate_during_convert(*args, **kwargs):
+        shutil.copyfile(FIXTURES_DIR / "alt.docx", src)
+        return real_convert(*args, **kwargs)
+
+    with patch("os.open", side_effect=counting_open):
+        with patch.object(ingest, "convert_file_to_markdown", side_effect=mutate_during_convert):
+            result = ingest.ingest_file(src, vault, keep_original=True)
+
+    assert src_opens == 1
+    page_text = result.path.read_text(encoding="utf-8")
+    meta = yaml.safe_load(page_text.split("---\n", 2)[1])
+    assert result.original_path is not None
+    orig_bytes = result.original_path.read_bytes()
+    assert orig_bytes == two_bytes
+    assert meta["source_sha256"] == hashlib.sha256(orig_bytes).hexdigest()
+    # Converted body came from the same snapshot (two.docx has empty alt, alt.docx has "Fig [1] chart")
+    assert "Fig [1] chart" not in page_text

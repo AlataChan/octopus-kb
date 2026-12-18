@@ -90,7 +90,7 @@ def test_docx_bracketed_alt_text_reports_images_dropped_2(tmp_path, capsys, monk
         fake_mod = types.ModuleType("markitdown")
 
         class FakeMarkItDown:
-            def convert(self, file_path: str, **kwargs):
+            def convert_stream(self, stream, **kwargs):
                 return types.SimpleNamespace(
                     text_content=(
                         f"# Sample\n\nBefore\n\n![Fig [1] chart](data:image/png;base64,{tiny_b64})\n\n"
@@ -126,7 +126,7 @@ def test_docx_bracketed_alt_text_reports_images_dropped_2(tmp_path, capsys, monk
     fake_mod_bad = types.ModuleType("markitdown")
 
     class BadMarkItDown:
-        def convert(self, file_path: str, **kwargs):
+        def convert_stream(self, stream, **kwargs):
             return types.SimpleNamespace(
                 text_content=(
                     "# Bad Alt\n\nBefore\n\n![Fig [1] chart](data:image/png;base64,!!!)\n\n"

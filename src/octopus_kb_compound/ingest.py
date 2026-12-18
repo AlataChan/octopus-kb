@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 import errno
 import hashlib
+import io
 import ipaddress
 import ntpath
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Any
+import threading
+from typing import Any, Iterator
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -33,7 +36,7 @@ from octopus_kb_compound.links import parse_markdown_images
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import MANAGED_DIR, require_control_dir, require_safe_inplace_leaf
-from octopus_kb_compound.txn import guarded_replace, guarded_unlink
+from octopus_kb_compound.txn import _vault_ingest_lock, guarded_replace, guarded_unlink
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
@@ -157,29 +160,103 @@ def check_ingest_file_size(
     return size
 
 
+_SOURCE_SNAPSHOT = threading.local()
+
+
+@contextmanager
+def _use_source_snapshot(
+    path_key: str, data: bytes, sha256_hex: str
+) -> Iterator[None]:
+    prev = getattr(_SOURCE_SNAPSHOT, "current", None)
+    _SOURCE_SNAPSHOT.current = (path_key, data, sha256_hex)
+    try:
+        yield
+    finally:
+        _SOURCE_SNAPSHOT.current = prev
+
+
+def _read_source_bytes_once(
+    file_path: str | Path,
+    *,
+    max_file_bytes: int | None = None,
+) -> bytes:
+    """Enforce ``max_file_bytes`` and read ``file_path`` in a single open."""
+    limit = DEFAULT_MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValidateInputError(f"invalid_max_file_bytes:{limit!r}")
+    fd = os.open(Path(file_path), os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(file_path))
+        if st.st_size > limit:
+            raise ValidateInputError(f"ingest_file_too_large:{st.st_size}>{limit}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValidateInputError(f"ingest_file_too_large:{total}>{limit}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def convert_file_to_markdown(
     file_path: str,
     *,
     max_file_bytes: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     source_path = Path(file_path)
-    check_ingest_file_size(source_path, max_file_bytes=max_file_bytes)
+    snapshot = getattr(_SOURCE_SNAPSHOT, "current", None)
+    if snapshot is not None and snapshot[0] == str(source_path):
+        data: bytes | None = snapshot[1]
+        source_sha256: str | None = snapshot[2]
+        limit = DEFAULT_MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValidateInputError(f"invalid_max_file_bytes:{limit!r}")
+        if len(data) > limit:
+            raise ValidateInputError(f"ingest_file_too_large:{len(data)}>{limit}")
+    else:
+        check_ingest_file_size(source_path, max_file_bytes=max_file_bytes)
+        data = None
+        source_sha256 = None
+
     try:
-        from markitdown import MarkItDown
+        import markitdown
+        MarkItDown = markitdown.MarkItDown
+        StreamInfo = getattr(markitdown, "StreamInfo", None)
     except ImportError as exc:
         raise OptionalDependencyMissing(
             "markitdown is required for file conversion. "
             "Install with: pip install octopus-kb[ingest]"
         ) from exc
 
-    source_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    if data is None:
+        data = _read_source_bytes_once(source_path, max_file_bytes=max_file_bytes)
+        source_sha256 = hashlib.sha256(data).hexdigest()
+
     original_format = source_path.suffix.lstrip(".").lower()
+    ext_with_dot = f".{original_format}" if original_format else None
+    stream_info = (
+        StreamInfo(extension=ext_with_dot, filename=source_path.name)
+        if StreamInfo is not None
+        else None
+    )
     try:
         converter = MarkItDown()
+        convert_kwargs: dict[str, Any] = {}
+        if stream_info is not None:
+            convert_kwargs["stream_info"] = stream_info
+        elif ext_with_dot is not None:
+            convert_kwargs["file_extension"] = ext_with_dot
         if original_format == "docx":
-            result = converter.convert(str(source_path), keep_data_uris=True)
-        else:
-            result = converter.convert(str(source_path))
+            convert_kwargs["keep_data_uris"] = True
+        result = converter.convert_stream(io.BytesIO(data), **convert_kwargs)
     except OptionalDependencyMissing:
         raise
     except Exception as exc:
@@ -229,6 +306,17 @@ def _lstat_exists(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True
+
+
+def _path_definitely_absent(path: Path) -> bool:
+    """Return True iff ``os.lstat(path)`` proves the path does not exist."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _read_regular_file_nofollow(path: Path, rel_label: str) -> bytes:
@@ -452,152 +540,168 @@ def _write_raw_page_with_result(
     vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
     if vault is not None and not vault_root.exists() and not vault_root.is_symlink():
         vault_root.mkdir(parents=True, exist_ok=True)
-    require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
-    slug_source = metadata.get("slug_source")
-    explicit_title = metadata.get("title") or _extract_title(body)
-    if isinstance(slug_source, str) and slug_source:
-        full_slug = _raw_slugify(slug_source)
-        title = explicit_title or cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
-    elif explicit_title:
-        title = explicit_title
-        full_slug = _raw_slugify(explicit_title)
-    else:
-        full_slug = _raw_slug_from_url(metadata.get("source_url", "source"))
-        title = cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
+    with _vault_ingest_lock(vault_root):
+        require_control_dir(vault_root, *rel_parts[1:], create=True, base_dir=rel_parts[0])
 
-    path = _resolve_unique_path(
-        vault_root.joinpath(*rel_parts), full_slug, vault=vault_root
-    )
-    final_stem = path.stem
+        slug_source = metadata.get("slug_source")
+        explicit_title = metadata.get("title") or _extract_title(body)
+        if isinstance(slug_source, str) and slug_source:
+            full_slug = _raw_slugify(slug_source)
+            title = explicit_title or cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
+        elif explicit_title:
+            title = explicit_title
+            full_slug = _raw_slugify(explicit_title)
+        else:
+            full_slug = _raw_slug_from_url(metadata.get("source_url", "source"))
+            title = cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
 
-    original_format = metadata.get("original_format")
-    is_docx = isinstance(original_format, str) and original_format.lower() == "docx"
-
-    rewritten_body = body
-    assets_to_write: dict[str, bytes] = {}
-    asset_count: int | None = None
-    images_dropped: int | str | None = metadata.get("images_dropped")
-    images_unsupported = 0
-    warnings: list[str] = []
-
-    if is_docx:
-        per_image_limit = _validate_positive_limit(
-            max_image_bytes, DEFAULT_MAX_IMAGE_BYTES, "max_image_bytes"
+        path = _resolve_unique_path(
+            vault_root.joinpath(*rel_parts), full_slug, vault=vault_root
         )
-        total_image_limit = _validate_positive_limit(
-            max_total_image_bytes, DEFAULT_MAX_TOTAL_IMAGE_BYTES, "max_total_image_bytes"
-        )
-        (
-            rewritten_body,
-            assets_to_write,
-            docx_dropped,
-            images_unsupported,
-            warnings,
-        ) = _extract_docx_images(
-            body,
-            vault_root=vault_root,
-            page_path=path,
-            doc_slug=final_stem,
-            max_image_bytes=per_image_limit,
-            max_total_image_bytes=total_image_limit,
-        )
-        asset_count = len(assets_to_write)
-        images_dropped = docx_dropped
-    elif images_dropped == "unknown":
-        fmt = original_format or "file"
-        warnings.append(
-            f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)"
+        final_stem = path.stem
+
+        original_format = metadata.get("original_format")
+        is_docx = isinstance(original_format, str) and original_format.lower() == "docx"
+
+        rewritten_body = body
+        assets_to_write: dict[str, bytes] = {}
+        asset_count: int | None = None
+        images_dropped: int | str | None = metadata.get("images_dropped")
+        images_unsupported = 0
+        warnings: list[str] = []
+
+        if is_docx:
+            per_image_limit = _validate_positive_limit(
+                max_image_bytes, DEFAULT_MAX_IMAGE_BYTES, "max_image_bytes"
+            )
+            total_image_limit = _validate_positive_limit(
+                max_total_image_bytes, DEFAULT_MAX_TOTAL_IMAGE_BYTES, "max_total_image_bytes"
+            )
+            (
+                rewritten_body,
+                assets_to_write,
+                docx_dropped,
+                images_unsupported,
+                warnings,
+            ) = _extract_docx_images(
+                body,
+                vault_root=vault_root,
+                page_path=path,
+                doc_slug=final_stem,
+                max_image_bytes=per_image_limit,
+                max_total_image_bytes=total_image_limit,
+            )
+            asset_count = len(assets_to_write)
+            images_dropped = docx_dropped
+        elif images_dropped == "unknown":
+            fmt = original_format or "file"
+            warnings.append(
+                f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)"
+            )
+
+        source_file = _safe_source_basename(metadata.get("source_file"))
+        source_sha256 = metadata.get("source_sha256")
+        meta = PageMeta(
+            title=title,
+            page_type="raw_source",
+            lang=lang,
+            role="raw_source",
+            layer="source",
+            tags=tags or [],
+            summary=_first_paragraph(rewritten_body),
+            source_url=metadata.get("source_url"),
+            source_file=source_file,
+            source_sha256=source_sha256,
+            original_format=original_format,
+            ingest_method=metadata.get("ingest_method"),
+            asset_count=asset_count,
+            images_dropped=images_dropped,
+            images_unsupported=images_unsupported if images_unsupported > 0 else None,
+            fetched_at=metadata.get("fetched_at"),
+            converted_at=metadata.get("converted_at"),
         )
 
-    source_file = _safe_source_basename(metadata.get("source_file"))
-    source_sha256 = metadata.get("source_sha256")
-    meta = PageMeta(
-        title=title,
-        page_type="raw_source",
-        lang=lang,
-        role="raw_source",
-        layer="source",
-        tags=tags or [],
-        summary=_first_paragraph(rewritten_body),
-        source_url=metadata.get("source_url"),
-        source_file=source_file,
-        source_sha256=source_sha256,
-        original_format=original_format,
-        ingest_method=metadata.get("ingest_method"),
-        asset_count=asset_count,
-        images_dropped=images_dropped,
-        images_unsupported=images_unsupported if images_unsupported > 0 else None,
-        fetched_at=metadata.get("fetched_at"),
-        converted_at=metadata.get("converted_at"),
-    )
+        created_files: list[tuple[Path, tuple[int, int] | None, str]] = []
+        created_dirs: list[Path] = []
+        original_path: Path | None = None
+        page_create_attempted = False
+        page_definitely_absent = True
+        try:
+            # Ordering & atomicity: write assets and optional original copy FIRST, then the raw page.
+            if assets_to_write:
+                assets_root = vault_root / "raw" / "assets"
+                doc_assets_dir = assets_root / final_stem
+                assets_root_existed = _lstat_exists(assets_root)
+                doc_assets_existed = _lstat_exists(doc_assets_dir)
+                require_control_dir(vault_root, "assets", final_stem, create=True, base_dir="raw")
+                if not assets_root_existed:
+                    created_dirs.append(assets_root)
+                if not doc_assets_existed:
+                    created_dirs.append(doc_assets_dir)
 
-    created_files: list[tuple[Path, tuple[int, int] | None, str]] = []
-    created_dirs: list[Path] = []
-    original_path: Path | None = None
-    try:
-        # Ordering & atomicity: write assets and optional original copy FIRST, then the raw page.
-        if assets_to_write:
-            assets_root = vault_root / "raw" / "assets"
-            doc_assets_dir = assets_root / final_stem
-            assets_root_existed = _lstat_exists(assets_root)
-            doc_assets_existed = _lstat_exists(doc_assets_dir)
-            require_control_dir(vault_root, "assets", final_stem, create=True, base_dir="raw")
-            if not assets_root_existed:
-                created_dirs.append(assets_root)
-            if not doc_assets_existed:
-                created_dirs.append(doc_assets_dir)
+                for filename, payload in assets_to_write.items():
+                    leaf, created_new, dev_ino, sha_hex = _write_safe_asset_file(
+                        vault_root,
+                        ("assets", final_stem, filename),
+                        payload,
+                        base_dir="raw",
+                    )
+                    if created_new:
+                        created_files.append((leaf, dev_ino, sha_hex))
 
-            for filename, payload in assets_to_write.items():
-                leaf, created_new, dev_ino, sha_hex = _write_safe_asset_file(
+            if original_bytes is not None:
+                clean_ext = (original_ext or "").lstrip(".").strip()
+                if clean_ext and ("/" in clean_ext or "\\" in clean_ext or "\x00" in clean_ext):
+                    raise ValidateInputError(
+                        f"control_tree_unsafe:raw/originals/{final_stem}.{clean_ext}"
+                    )
+                orig_name = f"{final_stem}.{clean_ext}" if clean_ext else final_stem
+                if has_overlong_path_component(orig_name):
+                    raise ValidateInputError(f"path_component_too_long:raw/originals/{orig_name}")
+                originals_root = vault_root / "raw" / "originals"
+                originals_existed = _lstat_exists(originals_root)
+                require_control_dir(vault_root, "originals", create=True, base_dir="raw")
+                if not originals_existed:
+                    created_dirs.append(originals_root)
+                orig_leaf, orig_created, orig_dev_ino, orig_sha = _write_safe_asset_file(
                     vault_root,
-                    ("assets", final_stem, filename),
-                    payload,
+                    ("originals", orig_name),
+                    original_bytes,
                     base_dir="raw",
                 )
-                if created_new:
-                    created_files.append((leaf, dev_ino, sha_hex))
+                if orig_created:
+                    created_files.append((orig_leaf, orig_dev_ino, orig_sha))
+                original_path = orig_leaf
 
-        if original_bytes is not None:
-            clean_ext = (original_ext or "").lstrip(".").strip()
-            if clean_ext and ("/" in clean_ext or "\\" in clean_ext or "\x00" in clean_ext):
-                raise ValidateInputError(f"control_tree_unsafe:raw/originals/{final_stem}.{clean_ext}")
-            orig_name = f"{final_stem}.{clean_ext}" if clean_ext else final_stem
-            if has_overlong_path_component(orig_name):
-                raise ValidateInputError(f"path_component_too_long:raw/originals/{orig_name}")
-            originals_root = vault_root / "raw" / "originals"
-            originals_existed = _lstat_exists(originals_root)
-            require_control_dir(vault_root, "originals", create=True, base_dir="raw")
-            if not originals_existed:
-                created_dirs.append(originals_root)
-            orig_leaf, orig_created, orig_dev_ino, orig_sha = _write_safe_asset_file(
-                vault_root,
-                ("originals", orig_name),
-                original_bytes,
-                base_dir="raw",
+            rendered_body = rewritten_body.rstrip()
+            content = (
+                f"{render_frontmatter(meta)}\n{rendered_body}\n"
+                if rendered_body
+                else f"{render_frontmatter(meta)}\n"
             )
-            if orig_created:
-                created_files.append((orig_leaf, orig_dev_ino, orig_sha))
-            original_path = orig_leaf
-
-        rendered_body = rewritten_body.rstrip()
-        content = (
-            f"{render_frontmatter(meta)}\n{rendered_body}\n"
-            if rendered_body
-            else f"{render_frontmatter(meta)}\n"
-        )
-        outcome = guarded_replace(
-            path,
-            None,
-            content.encode("utf-8"),
-            temp_prefix=".okb-",
-            create_mode=0o666,
-        )
-        if not outcome.ok:
-            raise ValidateInputError(f"ingest_destination_conflict:{path.name}:{outcome.reason}")
-    except BaseException:
-        _cleanup_created_files(created_files, created_dirs)
-        raise
+            page_create_attempted = True
+            outcome = guarded_replace(
+                path,
+                None,
+                content.encode("utf-8"),
+                temp_prefix=".okb-",
+                create_mode=0o666,
+            )
+            if not outcome.ok:
+                page_create_attempted = False
+                raise ValidateInputError(
+                    f"ingest_destination_conflict:{path.name}:{outcome.reason}"
+                )
+            page_definitely_absent = False
+        except BaseException:
+            # Remove this call's newly created dependencies ONLY when page publication
+            # definitely did not happen. Once the page name exists, keep its dependencies.
+            if not page_create_attempted or (
+                page_definitely_absent and _path_definitely_absent(path)
+            ):
+                _cleanup_created_files(created_files, created_dirs)
+            raise
 
     return IngestResult(
         path=path,
@@ -649,13 +753,13 @@ def ingest_file(
 ) -> IngestResult:
     vault_path = Path(vault)
     source_path = Path(file_path)
-    check_ingest_file_size(source_path, max_file_bytes=max_file_bytes)
-    source_bytes = source_path.read_bytes()
+    source_bytes = _read_source_bytes_once(source_path, max_file_bytes=max_file_bytes)
     source_sha256 = hashlib.sha256(source_bytes).hexdigest()
-    body, metadata = convert_file_to_markdown(
-        str(source_path),
-        max_file_bytes=max_file_bytes,
-    )
+    with _use_source_snapshot(str(source_path), source_bytes, source_sha256):
+        body, metadata = convert_file_to_markdown(
+            str(source_path),
+            max_file_bytes=max_file_bytes,
+        )
     meta_copy = dict(metadata)
     if not meta_copy.get("source_sha256"):
         meta_copy["source_sha256"] = source_sha256
@@ -663,6 +767,8 @@ def ingest_file(
         meta_copy["source_file"] = source_path.name
     target_dir = dest_dir if dest_dir is not None else vault_path / "raw"
     orig_ext = source_path.suffix.lstrip(".").lower() or None
+    original_payload = source_bytes if keep_original else None
+    del source_bytes
     return _write_raw_page_with_result(
         body,
         meta_copy,
@@ -672,7 +778,7 @@ def ingest_file(
         vault=vault_path,
         max_image_bytes=max_image_bytes,
         max_total_image_bytes=max_total_image_bytes,
-        original_bytes=source_bytes if keep_original else None,
+        original_bytes=original_payload,
         original_ext=orig_ext if keep_original else None,
     )
 

@@ -864,13 +864,13 @@ def _held_vault_locks() -> set[tuple[int, int]]:
 
 
 @contextmanager
-def _vault_apply_lock(root: Path) -> Iterator[None]:
-    """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points.
-
-    Pre-lock validation guards ONLY ``.octopus-kb/locks/apply.lock`` so cooperating
-    cleanups in sibling namespaces never fail pre-lock; full ``check_control_tree``
-    runs immediately after acquiring ``flock``.
-    """
+def _vault_lock(
+    root: Path,
+    lock_name: str,
+    *,
+    check_tree: bool = True,
+) -> Iterator[None]:
+    """Acquire an exclusive per-vault flock under ``.octopus-kb/locks/<lock_name>``."""
     vault_root = Path(root).resolve()
     try:
         lock_dir = require_control_dir(vault_root, "locks", create=True, sync_parent=True)
@@ -879,7 +879,8 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
     except OSError as exc:
         raise ValidateRuntimeError(str(exc)) from exc
 
-    lock_path = lock_dir / "apply.lock"
+    rel_lock = f".octopus-kb/locks/{lock_name}"
+    lock_path = lock_dir / lock_name
     try:
         st = os.lstat(lock_path)
     except FileNotFoundError:
@@ -887,13 +888,12 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
     if st is not None:
         if stat.S_ISLNK(st.st_mode):
             raise ValidateInputError(
-                "control_tree_unsafe:.octopus-kb/locks/apply.lock "
-                "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+                f"control_tree_unsafe:{rel_lock} (control_dir_symlink:{rel_lock})"
             )
         if not stat.S_ISREG(st.st_mode):
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}")
         if st.st_nlink > 1:
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}:hardlink")
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -901,8 +901,7 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         fd = os.open(lock_path, flags, 0o666)
     except OSError as exc:
         raise ValidateInputError(
-            "control_tree_unsafe:.octopus-kb/locks/apply.lock "
-            "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+            f"control_tree_unsafe:{rel_lock} (control_dir_symlink:{rel_lock})"
         ) from exc
     if st is None:
         try:
@@ -913,9 +912,9 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}")
         if fst.st_nlink > 1:
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}:hardlink")
         lock_key = (fst.st_dev, fst.st_ino)
         held = _held_vault_locks()
         if lock_key in held:
@@ -923,18 +922,38 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         fcntl.flock(fd, fcntl.LOCK_EX)
         held.add(lock_key)
         try:
-            try:
-                check_control_tree(vault_root)
-            except ValidateInputError:
-                raise
-            except OSError as exc:
-                raise ValidateRuntimeError(str(exc)) from exc
+            if check_tree:
+                try:
+                    check_control_tree(vault_root)
+                except ValidateInputError:
+                    raise
+                except OSError as exc:
+                    raise ValidateRuntimeError(str(exc)) from exc
             yield
         finally:
             held.discard(lock_key)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _vault_apply_lock(root: Path) -> Iterator[None]:
+    """Acquire an exclusive per-vault apply flock. Must be called ONLY in public entry points.
+
+    Pre-lock validation guards ONLY ``.octopus-kb/locks/apply.lock`` so cooperating
+    cleanups in sibling namespaces never fail pre-lock; full ``check_control_tree``
+    runs immediately after acquiring ``flock``.
+    """
+    with _vault_lock(root, "apply.lock", check_tree=True):
+        yield
+
+
+@contextmanager
+def _vault_ingest_lock(root: Path) -> Iterator[None]:
+    """Acquire an exclusive per-vault ingest flock under ``.octopus-kb/locks/ingest.lock``."""
+    with _vault_lock(root, "ingest.lock", check_tree=False):
+        yield
 
 
 def _walk_tree_scandir(root_dir: Path) -> tuple[list[Path], list[tuple[Path, os.stat_result]]]:

@@ -314,7 +314,7 @@ def test_s5_ingest_file_forwards_raised_max_file_bytes_above_64_mib(tmp_path: Pa
         text_content = "# Large Doc\n\nBody.\n"
 
     class _FakeMarkItDown:
-        def convert(self, _path: str):
+        def convert_stream(self, _stream, **_kwargs):
             return _FakeResult()
 
     fake_mod = types.ModuleType("markitdown")
@@ -462,7 +462,7 @@ def test_q4_inverted_converter_exception_reports_concise_error_exit_2_no_traceba
         pass
 
     class _BoomMarkItDown:
-        def convert(self, _path: str, **kwargs):
+        def convert_stream(self, _stream, **kwargs):
             raise ArchiveLimitExceeded("Archive member size limit exceeded: 'custom/size0.bin'")
 
     fake_mod = types.ModuleType("markitdown")

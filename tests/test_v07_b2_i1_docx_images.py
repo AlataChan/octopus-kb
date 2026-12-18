@@ -139,12 +139,24 @@ def _install_fake_markitdown(monkeypatch, markdown_text: str) -> list[dict]:
     calls: list[dict] = []
     fake_mod = types.ModuleType("markitdown")
 
+    class FakeStreamInfo:
+        def __init__(self, *, extension=None, filename=None, **_kw):
+            self.extension = extension
+            self.filename = filename
+
     class FakeMarkItDown:
-        def convert(self, file_path: str, **kwargs):
-            calls.append({"path": file_path, "kwargs": dict(kwargs)})
+        def convert_stream(self, stream, *, stream_info=None, **kwargs):
+            calls.append(
+                {
+                    "bytes": stream.read(),
+                    "stream_info": stream_info,
+                    "kwargs": dict(kwargs),
+                }
+            )
             return types.SimpleNamespace(text_content=markdown_text)
 
     fake_mod.MarkItDown = FakeMarkItDown
+    fake_mod.StreamInfo = FakeStreamInfo
     monkeypatch.setitem(sys.modules, "markitdown", fake_mod)
     return calls
 

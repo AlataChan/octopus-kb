@@ -214,12 +214,20 @@ def test_convert_file_to_markdown_uses_markitdown(tmp_path: Path, monkeypatch: p
 
     fake_module = types.ModuleType("markitdown")
 
+    class FakeStreamInfo:
+        def __init__(self, *, extension=None, filename=None, **_kw):
+            self.extension = extension
+            self.filename = filename
+
     class FakeMarkItDown:
-        def convert(self, file_path: str):
-            calls["file_path"] = file_path
+        def convert_stream(self, stream, *, stream_info=None, **kwargs):
+            calls["data"] = stream.read()
+            calls["extension"] = stream_info.extension if stream_info is not None else None
+            calls["filename"] = stream_info.filename if stream_info is not None else None
             return types.SimpleNamespace(text_content="Converted body without heading.\n")
 
     fake_module.MarkItDown = FakeMarkItDown
+    fake_module.StreamInfo = FakeStreamInfo
     monkeypatch.setitem(sys.modules, "markitdown", fake_module)
     monkeypatch.setattr(ingest, "_now_iso", lambda: "2026-04-06T16:30:00+08:00")
 
@@ -228,7 +236,9 @@ def test_convert_file_to_markdown_uses_markitdown(tmp_path: Path, monkeypatch: p
     import hashlib
 
     assert body == "Converted body without heading.\n"
-    assert calls["file_path"] == str(source_file)
+    assert calls["data"] == b"ignored"
+    assert calls["extension"] == ".pdf"
+    assert calls["filename"] == "Q3-report.pdf"
     assert metadata == {
         "source_file": "Q3-report.pdf",
         "source_sha256": hashlib.sha256(b"ignored").hexdigest(),

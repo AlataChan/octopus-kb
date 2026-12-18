@@ -156,12 +156,18 @@ def _write_minimal_one_image_pdf(path: Path) -> Path:
 def _install_fake_markitdown(monkeypatch, text_by_name: dict[str, str]) -> None:
     fake_module = types.ModuleType("markitdown")
 
+    class FakeStreamInfo:
+        def __init__(self, *, extension=None, filename=None, **_kw):
+            self.extension = extension
+            self.filename = filename
+
     class FakeMarkItDown:
-        def convert(self, file_path: str, **kwargs):
-            name = Path(file_path).name
+        def convert_stream(self, stream, *, stream_info=None, **kwargs):
+            name = stream_info.filename if stream_info is not None else ""
             return types.SimpleNamespace(text_content=text_by_name[name])
 
     fake_module.MarkItDown = FakeMarkItDown
+    fake_module.StreamInfo = FakeStreamInfo
     monkeypatch.setitem(sys.modules, "markitdown", fake_module)
 
 
