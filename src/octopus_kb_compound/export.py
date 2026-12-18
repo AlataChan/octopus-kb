@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ from octopus_kb_compound.links import (
     parse_wikilinks,
 )
 from octopus_kb_compound.models import PageRecord
-from octopus_kb_compound.proposals import ValidateInputError
+from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError
 from octopus_kb_compound.resolver import VaultRootError, contained_leaf
 
 
@@ -245,9 +246,7 @@ def export_wiki_pages(
             f"export_out_exists:{out_path} (choose a new directory or remove the old export)"
         ) from exc
 
-    created_dirs: list[Path] = [out_path]
     known_dirs: set[Path] = {out_path}
-    created_files: list[Path] = []
     try:
         for rel_posix, src_file in wiki_files:
             parts = PurePosixPath(rel_posix).parts
@@ -257,7 +256,6 @@ def export_wiki_pages(
                 if cur not in known_dirs:
                     os.mkdir(cur)
                     known_dirs.add(cur)
-                    created_dirs.append(cur)
             dest_file = cur / parts[-1]
             raw_bytes = src_file.read_bytes()
             if normalized_base is None:
@@ -275,10 +273,12 @@ def export_wiki_pages(
                 links_rewritten += count
                 warnings.extend(page_warnings)
                 out_bytes = rewritten.encode("utf-8")
-            _write_exclusive_nofollow(dest_file, out_bytes, created_files)
-    except BaseException:
-        _cleanup_export_tree(created_files, created_dirs)
-        raise
+            _write_exclusive_nofollow(dest_file, out_bytes)
+    except Exception as exc:
+        raise ValidateRuntimeError(
+            f"export_incomplete:{out_path} "
+            f"(partial export left in {out_path}; delete it and run again): {exc}"
+        ) from exc
 
     note: str | None = None
     if normalized_base is None:
@@ -298,21 +298,18 @@ def export_wiki_pages(
 
 
 def _ancestors_dev_ino(path: Path) -> set[tuple[int, int]]:
-    """Return ``(st_dev, st_ino)`` for ``path`` and every ancestor along lexical and resolved chains."""
+    """Return ``(st_dev, st_ino)`` for ``path`` and every ancestor along lexical and resolved chains.
+
+    Any ``OSError`` while resolving or stat'ing an ancestor propagates so callers never skip one.
+    """
     ids: set[tuple[int, int]] = set()
-    candidates = [path]
-    try:
-        candidates.append(path.resolve())
-    except OSError:
-        pass
-    for base in candidates:
+    resolved = path.resolve(strict=True)
+    bases = (path,) if resolved == path else (path, resolved)
+    for base in bases:
         cur = base
         while True:
-            try:
-                st = os.stat(cur)
-                ids.add((st.st_dev, st.st_ino))
-            except OSError:
-                pass
+            st = os.stat(cur)
+            ids.add((st.st_dev, st.st_ino))
             if cur.parent == cur:
                 break
             cur = cur.parent
@@ -341,16 +338,20 @@ def _validate_export_out_dir(vault_real: Path, out_dir: str | Path) -> Path:
             f"export_out_parent_missing:{abs_out} (parent directory does not exist: {parent})"
         ) from exc
     except OSError as exc:
-        raise ValidateInputError(f"export_out_parent_unsafe:{abs_out}: {exc}") from exc
+        raise ValidateInputError(f"export_out_unverifiable:{abs_out}: {exc}") from exc
 
     if stat.S_ISLNK(pst.st_mode):
         raise ValidateInputError(f"export_out_parent_unsafe:{abs_out}:symlink")
     if not stat.S_ISDIR(pst.st_mode):
         raise ValidateInputError(f"export_out_parent_unsafe:{abs_out}:not_directory")
 
-    vault_st = os.stat(vault_real)
+    try:
+        vault_st = os.stat(vault_real)
+        parent_ancestors = _ancestors_dev_ino(parent)
+    except OSError as exc:
+        raise ValidateInputError(f"export_out_unverifiable:{abs_out}: {exc}") from exc
     vault_ident = (vault_st.st_dev, vault_st.st_ino)
-    if vault_ident in _ancestors_dev_ino(parent):
+    if vault_ident in parent_ancestors:
         raise ValidateInputError(f"export_out_inside_vault:{abs_out}")
 
     try:
@@ -358,7 +359,7 @@ def _validate_export_out_dir(vault_real: Path, out_dir: str | Path) -> Path:
     except FileNotFoundError:
         pass
     except OSError as exc:
-        raise ValidateInputError(f"export_out_unsafe:{abs_out}: {exc}") from exc
+        raise ValidateInputError(f"export_out_unverifiable:{abs_out}: {exc}") from exc
     else:
         raise ValidateInputError(
             f"export_out_exists:{abs_out} (choose a new directory or remove the old export)"
@@ -367,12 +368,11 @@ def _validate_export_out_dir(vault_real: Path, out_dir: str | Path) -> Path:
     return abs_out
 
 
-def _write_exclusive_nofollow(dest: Path, data: bytes, created_files: list[Path]) -> None:
+def _write_exclusive_nofollow(dest: Path, data: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(dest, flags, 0o666)
-    created_files.append(dest)
     try:
         view = memoryview(data)
         total = 0
@@ -385,25 +385,14 @@ def _write_exclusive_nofollow(dest: Path, data: bytes, created_files: list[Path]
         os.close(fd)
 
 
-def _cleanup_export_tree(created_files: list[Path], created_dirs: list[Path]) -> None:
-    for fpath in reversed(created_files):
-        try:
-            os.unlink(fpath)
-        except OSError:
-            pass
-    for dpath in reversed(created_dirs):
-        try:
-            os.rmdir(dpath)
-        except OSError:
-            pass
-
-
 def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     wiki_root = vault_real / "wiki"
     try:
         st = os.lstat(wiki_root)
     except FileNotFoundError as exc:
         raise ValidateInputError(f"export_wiki_missing:{wiki_root}") from exc
+    except OSError as exc:
+        raise ValidateRuntimeError(f"export_scan_failed:{wiki_root}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode):
         return [], [f"warning: wiki: skipped symlinked wiki root: {wiki_root}"]
     if not stat.S_ISDIR(st.st_mode):
@@ -414,8 +403,11 @@ def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path
     stack: list[Path] = [wiki_root]
     while stack:
         cur = stack.pop()
-        with os.scandir(cur) as it:
-            entries = sorted(it, key=lambda e: e.name)
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise ValidateRuntimeError(f"export_scan_failed:{cur}: {exc}") from exc
         subdirs: list[Path] = []
         for entry in entries:
             name = entry.name
@@ -423,7 +415,10 @@ def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path
                 continue
             candidate = cur / name
             rel = candidate.relative_to(vault_real).as_posix()
-            est = entry.stat(follow_symlinks=False)
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ValidateRuntimeError(f"export_scan_failed:{candidate}: {exc}") from exc
             if stat.S_ISLNK(est.st_mode):
                 warnings.append(f"warning: {rel}: skipped symlink")
                 continue
@@ -436,10 +431,13 @@ def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path
                 continue
             try:
                 resolved = contained_leaf(vault_real, candidate)
+                rst = os.stat(resolved)
             except VaultRootError:
                 warnings.append(f"warning: {rel}: skipped page outside vault")
                 continue
-            if not resolved.is_file():
+            except OSError as exc:
+                raise ValidateRuntimeError(f"export_scan_failed:{candidate}: {exc}") from exc
+            if not stat.S_ISREG(rst.st_mode):
                 continue
             collected.append((rel, resolved))
         for subdir in reversed(subdirs):
@@ -451,24 +449,51 @@ def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path
 def _index_vault_assets_map(vault_real: Path) -> tuple[set[str], dict[str, list[str]]]:
     rel_paths: set[str] = set()
     by_basename: dict[str, list[str]] = {}
-    for dirpath, dirnames, filenames in os.walk(vault_real, followlinks=False):
-        cur = Path(dirpath)
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in _IGNORED_ASSET_DIRS and not (cur / d).is_symlink()
-        ]
-        for filename in filenames:
-            candidate = cur / filename
+    stack: list[Path] = [vault_real]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise ValidateRuntimeError(f"export_scan_failed:{cur}: {exc}") from exc
+        subdirs: list[Path] = []
+        for entry in entries:
+            name = entry.name
+            candidate = cur / name
             try:
-                resolved = candidate.resolve(strict=True)
-                if not resolved.is_file() or not resolved.is_relative_to(vault_real):
+                est = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ValidateRuntimeError(f"export_scan_failed:{candidate}: {exc}") from exc
+            if stat.S_ISLNK(est.st_mode):
+                if name in _IGNORED_ASSET_DIRS:
                     continue
-            except OSError:
+                try:
+                    resolved = candidate.resolve(strict=True)
+                    rst = os.stat(resolved)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        continue
+                    raise ValidateRuntimeError(f"export_scan_failed:{candidate}: {exc}") from exc
+                if not stat.S_ISREG(rst.st_mode) or not resolved.is_relative_to(vault_real):
+                    continue
+                rel = candidate.relative_to(vault_real).as_posix()
+                rel_paths.add(rel)
+                by_basename.setdefault(name, []).append(rel)
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                if name not in _IGNORED_ASSET_DIRS:
+                    subdirs.append(candidate)
+                continue
+            if not stat.S_ISREG(est.st_mode):
                 continue
             rel = candidate.relative_to(vault_real).as_posix()
             rel_paths.add(rel)
-            by_basename.setdefault(filename, []).append(rel)
+            by_basename.setdefault(name, []).append(rel)
+        for subdir in reversed(subdirs):
+            stack.append(subdir)
     return rel_paths, by_basename
 
 

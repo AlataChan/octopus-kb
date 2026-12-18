@@ -340,7 +340,7 @@ def test_i3_fresh_dir_only_refuses_reexport_and_preserves_existing_tree(tmp_path
     assert (out_dir2 / "wiki" / "LOG.md").is_file()
 
 
-def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_new_tree(
+def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_retains_partial_tree(
     tmp_path: Path, capsys, monkeypatch
 ):
     import errno
@@ -348,7 +348,7 @@ def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_
     from unittest.mock import patch
 
     from octopus_kb_compound.export import export_wiki_pages
-    from octopus_kb_compound.proposals import ValidateInputError
+    from octopus_kb_compound.proposals import ValidateInputError, ValidateRuntimeError
 
     # Missing wiki root refuses without creating out_dir
     v_missing = tmp_path / "v_missing"
@@ -358,7 +358,7 @@ def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_
         export_wiki_pages(v_missing, out_missing)
     assert not out_missing.exists()
 
-    # Enumeration error refuses without creating out_dir
+    # Enumeration error refuses with export_scan_failed without creating out_dir
     v_err = _seed(tmp_path / "v_err")
     out_err = tmp_path / "out_err"
     real_scandir = os.scandir
@@ -369,7 +369,7 @@ def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_
         return real_scandir(path)
 
     with patch("os.scandir", side_effect=fail_scandir):
-        with pytest.raises(OSError, match="simulated read error"):
+        with pytest.raises(ValidateRuntimeError, match=r"export_scan_failed:.*simulated read error"):
             export_wiki_pages(v_err, out_err)
     assert not out_err.exists()
 
@@ -392,7 +392,7 @@ def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_
     assert not (out_sympage / "wiki" / "linked.md").exists()
     assert any("linked.md" in w for w in res_sympage.warnings)
 
-    # Mid-export failure removes only the files and dirs this run created
+    # Mid-export failure never deletes anything: partial tree is RETAINED and export_incomplete is raised
     v_fail = _seed(tmp_path / "v_fail")
     (v_fail / "wiki" / "B_second.md").write_text("# Second\n", encoding="utf-8")
     out_fail = tmp_path / "out_fail"
@@ -401,17 +401,209 @@ def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_
     real_write = export_mod._write_exclusive_nofollow
     calls = 0
 
-    def fail_second_write(dest, data, created_files):
+    def fail_second_write(dest, *args):
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError(errno.ENOSPC, "simulated disk full")
-        return real_write(dest, data, created_files)
+        return real_write(dest, *args)
 
     with patch.object(export_mod, "_write_exclusive_nofollow", side_effect=fail_second_write):
-        with pytest.raises(OSError, match="simulated disk full"):
+        with pytest.raises(ValidateRuntimeError) as caught:
             export_wiki_pages(v_fail, out_fail)
+    msg = str(caught.value)
+    assert f"export_incomplete:{out_fail}" in msg
+    assert f"partial export left in {out_fail}; delete it and run again" in msg
+    assert "simulated disk full" in msg
+    assert isinstance(caught.value.__cause__, OSError)
+    # Partial tree and already-exported first file stay intact
+    assert out_fail.is_dir()
+    assert (out_fail / "wiki" / "B_second.md").is_file()
+
+
+@pytest.mark.parametrize("kind", ["edit", "replace", "different_name", "folder_replaced"])
+def test_f1_export_never_deletes_concurrent_edits_replacements_or_moved_folders(
+    tmp_path: Path, capsys, kind: str
+):
+    import errno
+    import os
+    from unittest.mock import patch
+
+    from octopus_kb_compound import export as export_mod
+    from octopus_kb_compound.proposals import ValidateRuntimeError
+
+    vault = tmp_path / "vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "wiki" / "A.md").write_text("A", encoding="utf-8")
+    (vault / "wiki" / "B.md").write_text("B", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    prior = out_dir / "wiki" / "A.md"
+    other = out_dir / "wiki" / "private.md"
+
+    real_write = export_mod._write_exclusive_nofollow
+
+    def interleave(dest, *args):
+        if dest.name == "B.md":
+            if kind == "edit":
+                prior.write_text("editor save", encoding="utf-8")
+            elif kind == "replace":
+                alt = tmp_path / "editor"
+                alt.write_text("editor save", encoding="utf-8")
+                os.replace(alt, prior)
+            elif kind == "different_name":
+                other.write_text("editor save", encoding="utf-8")
+            elif kind == "folder_replaced":
+                (out_dir / "wiki").rename(out_dir / "archived")
+                (out_dir / "wiki").mkdir()
+                (out_dir / "wiki" / "A.md").write_text("another folder", encoding="utf-8")
+            raise OSError(errno.ENOSPC, "out of space")
+        return real_write(dest, *args)
+
+    with patch.object(export_mod, "_write_exclusive_nofollow", side_effect=interleave):
+        with pytest.raises(ValidateRuntimeError) as caught:
+            export_mod.export_wiki_pages(vault, out_dir)
+    assert f"export_incomplete:{out_dir}" in str(caught.value)
+    assert f"partial export left in {out_dir}; delete it and run again" in str(caught.value)
+
+    if kind in ("edit", "replace"):
+        assert prior.read_text(encoding="utf-8") == "editor save"
+    elif kind == "different_name":
+        assert prior.read_text(encoding="utf-8") == "A"
+        assert other.read_text(encoding="utf-8") == "editor save"
+    elif kind == "folder_replaced":
+        assert (out_dir / "wiki" / "A.md").read_text(encoding="utf-8") == "another folder"
+        assert (out_dir / "archived" / "A.md").read_text(encoding="utf-8") == "A"
+
+    # CLI surfaces export_incomplete with exit 1 and no traceback
+    out_cli = tmp_path / "out-cli"
+
+    def fail_cli(dest, *args):
+        if dest.name == "B.md":
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_write(dest, *args)
+
+    with patch.object(export_mod, "_write_exclusive_nofollow", side_effect=fail_cli):
+        rc = main(["export-wiki", "--vault", str(vault), "--out", str(out_cli)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert f"export_incomplete:{out_cli}" in err
+    assert f"partial export left in {out_cli}; delete it and run again" in err
+    assert (out_cli / "wiki" / "A.md").read_text(encoding="utf-8") == "A"
+
+
+def test_f2_ancestor_stat_and_resolve_errors_refuse_unverifiable_before_mkdir(tmp_path: Path):
+    import errno
+    import inspect
+    import os
+    from unittest.mock import patch
+
+    from octopus_kb_compound import export as export_mod
+    from octopus_kb_compound.proposals import ValidateInputError
+
+    root = tmp_path.resolve()
+    vault = root / "v"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "wiki" / "a.md").write_text("a", encoding="utf-8")
+
+    # 1. Persistent EIO on vault ancestor inside _ancestors_dev_ino
+    out_in_vault = vault / "wiki" / "out"
+    orig_stat = os.stat
+
+    def persistent_eio(p, *args, **kwargs):
+        if p == vault and any(f.function == "_ancestors_dev_ino" for f in inspect.stack()):
+            raise OSError(errno.EIO, "simulated metadata failure")
+        return orig_stat(p, *args, **kwargs)
+
+    with patch.object(os, "stat", side_effect=persistent_eio):
+        with pytest.raises(ValidateInputError, match=r"export_out_unverifiable:"):
+            export_mod.export_wiki_pages(vault, out_in_vault)
+    assert not out_in_vault.exists()
+
+    # 2. Single EIO on resolved vault ancestor through a symlinked ancestor (single_io.py pattern)
+    (vault / "sub" / "parent").mkdir(parents=True)
+    (root / "sub").symlink_to(vault / "sub")
+    out_via_sym = root / "sub" / "parent" / "export"
+    faults: list[str] = []
+
+    def one_io(p, *args, **kwargs):
+        if p == vault and not faults and sys._getframe(1).f_code.co_name == "_ancestors_dev_ino":
+            faults.append(str(p))
+            raise OSError(errno.EIO, "read error")
+        return orig_stat(p, *args, **kwargs)
+
+    with patch.object(os, "stat", new=one_io):
+        with pytest.raises(ValidateInputError, match=r"export_out_unverifiable:"):
+            export_mod.export_wiki_pages(vault, out_via_sym)
+    assert len(faults) == 1
+    assert not (vault / "sub" / "parent" / "export").exists()
+
+    # 3. OSError while resolving the parent chain refuses export_out_unverifiable before mkdir
+    out_bad_resolve = root / "fresh-out"
+    orig_resolve = Path.resolve
+
+    def fail_resolve(self, *args, **kwargs):
+        if self == root and any(f.function == "_ancestors_dev_ino" for f in inspect.stack()):
+            raise OSError(errno.EIO, "resolve failure")
+        return orig_resolve(self, *args, **kwargs)
+
+    with patch.object(Path, "resolve", fail_resolve):
+        with pytest.raises(ValidateInputError, match=r"export_out_unverifiable:"):
+            export_mod.export_wiki_pages(vault, out_bad_resolve)
+    assert not out_bad_resolve.exists()
+
+
+def test_f2_asset_walk_error_refuses_export_scan_failed_before_mkdir(tmp_path: Path, capsys):
+    import errno
+    import os
+    from unittest.mock import patch
+
+    from octopus_kb_compound import export as export_mod
+    from octopus_kb_compound.proposals import ValidateRuntimeError
+
+    vault = tmp_path.resolve() / "vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "wiki" / "A.md").write_text("![[scan.png]]\n", encoding="utf-8")
+    for sub in ("first", "second"):
+        d = vault / "raw" / sub
+        d.mkdir(parents=True)
+        (d / "scan.png").write_bytes(sub.encode("ascii"))
+
+    # Control: ambiguous scan.png is not rewritten
+    ctrl = export_mod.export_wiki_pages(
+        vault, tmp_path / "ctrl", asset_base_url="https://assets.example.org/kb"
+    )
+    assert ctrl.links_rewritten == 0
+
+    # Fault during asset directory walk must refuse export_scan_failed, not fall back to partial inventory
+    real_scandir = os.scandir
+    target_dir = vault / "raw" / "second"
+
+    def fault_scandir(path):
+        if str(path) == str(target_dir):
+            raise OSError(errno.EIO, "offline")
+        return real_scandir(path)
+
+    out_fail = tmp_path / "new-out"
+    with patch.object(os, "scandir", side_effect=fault_scandir):
+        with pytest.raises(ValidateRuntimeError, match=r"export_scan_failed:.*second"):
+            export_mod.export_wiki_pages(
+                vault, out_fail, asset_base_url="https://assets.example.org/kb"
+            )
     assert not out_fail.exists()
+
+    # CLI exits 1 with export_scan_failed on stderr
+    (vault / ".octopus-kb").mkdir(exist_ok=True)
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n\n[export]\nasset_base_url = "https://assets.example.org/kb"\n',
+        encoding="utf-8",
+    )
+    out_cli = tmp_path / "cli-out"
+    with patch.object(os, "scandir", side_effect=fault_scandir):
+        rc = main(["export-wiki", "--vault", str(vault), "--out", str(out_cli)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "export_scan_failed:" in err
+    assert not out_cli.exists()
 
 
 def test_i3_disjoint_overlap_outermost_wins_and_escaped_markdown_destination(tmp_path: Path):

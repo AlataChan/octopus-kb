@@ -445,7 +445,7 @@ def _main(argv: list[str] | None = None) -> int:
         except (ConfigError, ValidateInputError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        except OSError as exc:
+        except (ValidateRuntimeError, OSError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(result.out_dir)
