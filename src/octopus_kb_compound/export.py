@@ -27,8 +27,8 @@ from octopus_kb_compound.resolver import VaultRootError, contained_leaf
 
 
 ARTIFACT_NAMES = ("nodes.json", "edges.json", "manifest.json", "aliases.json")
-EXPORT_MARKER_NAME = ".octopus-kb-export"
 _IGNORED_ASSET_DIRS = frozenset({".octopus-kb", ".git", ".venv", "__pycache__"})
+_MD_ESCAPABLE_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _IMAGE_EMBED_EXTS = frozenset(
     {
         ".png",
@@ -214,10 +214,10 @@ def export_wiki_pages(
     *,
     asset_base_url: str | None = None,
 ) -> ExportWikiResult:
-    """Export a copy of ``wiki/**.md`` to ``out_dir`` without modifying the vault.
+    """Export a copy of ``wiki/**.md`` into a brand-new ``out_dir`` without modifying the vault.
 
-    Mirrors vault-relative paths (e.g. ``wiki/concepts/A.md`` -> ``<out>/wiki/concepts/A.md``)
-    and places a ``.octopus-kb-export`` marker file at ``<out>/.octopus-kb-export``.
+    Mirrors vault-relative paths (e.g. ``wiki/concepts/A.md`` -> ``<out>/wiki/concepts/A.md``).
+    Always creates ``out_dir`` itself and refuses any pre-existing path.
     """
     vault_real = Path(vault).resolve()
     if not vault_real.is_dir():
@@ -227,46 +227,58 @@ def export_wiki_pages(
     if asset_base_url is not None:
         normalized_base = validate_asset_base_url(asset_base_url)
 
-    out_path = _validate_export_out_dir(vault_real, Path(out_dir))
-    wiki_files = _collect_wiki_markdown_files(vault_real)
+    out_path = _validate_export_out_dir(vault_real, out_dir)
+    wiki_files, source_warnings = _collect_wiki_markdown_files(vault_real)
 
     asset_rel_paths: set[str] = set()
     asset_by_basename: dict[str, list[str]] = {}
     if normalized_base is not None:
         asset_rel_paths, asset_by_basename = _index_vault_assets_map(vault_real)
 
-    warnings: list[str] = []
+    warnings: list[str] = list(source_warnings)
     links_rewritten = 0
-    exported_rel_set: set[str] = set()
 
-    out_path.mkdir(parents=True, exist_ok=True)
-    marker_path = out_path / EXPORT_MARKER_NAME
-    if marker_path.is_symlink():
-        raise ValidateInputError(f"export_out_unsafe:{out_dir}:marker_symlink")
-    marker_path.write_text("octopus-kb export-wiki v1\n", encoding="utf-8")
+    try:
+        os.mkdir(out_path)
+    except FileExistsError as exc:
+        raise ValidateInputError(
+            f"export_out_exists:{out_path} (choose a new directory or remove the old export)"
+        ) from exc
 
-    for rel_posix, src_file in wiki_files:
-        exported_rel_set.add(rel_posix)
-        dest_file = _safe_export_dest_path(out_path, rel_posix)
-        dest_file.parent.mkdir(parents=True, exist_ok=True)
-        raw_bytes = src_file.read_bytes()
-        if normalized_base is None:
-            dest_file.write_bytes(raw_bytes)
-        else:
-            raw_text = raw_bytes.decode("utf-8")
-            rewritten, count, page_warnings = _rewrite_wiki_page_images(
-                raw_text,
-                page_rel=rel_posix,
-                vault_real=vault_real,
-                base_url=normalized_base,
-                asset_rel_paths=asset_rel_paths,
-                asset_by_basename=asset_by_basename,
-            )
-            links_rewritten += count
-            warnings.extend(page_warnings)
-            dest_file.write_bytes(rewritten.encode("utf-8"))
-
-    _prune_stale_exported_wiki(out_path, exported_rel_set)
+    created_dirs: list[Path] = [out_path]
+    known_dirs: set[Path] = {out_path}
+    created_files: list[Path] = []
+    try:
+        for rel_posix, src_file in wiki_files:
+            parts = PurePosixPath(rel_posix).parts
+            cur = out_path
+            for part in parts[:-1]:
+                cur = cur / part
+                if cur not in known_dirs:
+                    os.mkdir(cur)
+                    known_dirs.add(cur)
+                    created_dirs.append(cur)
+            dest_file = cur / parts[-1]
+            raw_bytes = src_file.read_bytes()
+            if normalized_base is None:
+                out_bytes = raw_bytes
+            else:
+                raw_text = raw_bytes.decode("utf-8")
+                rewritten, count, page_warnings = _rewrite_wiki_page_images(
+                    raw_text,
+                    page_rel=rel_posix,
+                    vault_real=vault_real,
+                    base_url=normalized_base,
+                    asset_rel_paths=asset_rel_paths,
+                    asset_by_basename=asset_by_basename,
+                )
+                links_rewritten += count
+                warnings.extend(page_warnings)
+                out_bytes = rewritten.encode("utf-8")
+            _write_exclusive_nofollow(dest_file, out_bytes, created_files)
+    except BaseException:
+        _cleanup_export_tree(created_files, created_dirs)
+        raise
 
     note: str | None = None
     if normalized_base is None:
@@ -285,132 +297,155 @@ def export_wiki_pages(
     )
 
 
-def _validate_export_out_dir(vault_real: Path, out_path: Path) -> Path:
+def _ancestors_dev_ino(path: Path) -> set[tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` for ``path`` and every ancestor along lexical and resolved chains."""
+    ids: set[tuple[int, int]] = set()
+    candidates = [path]
     try:
-        st = os.lstat(out_path)
-    except FileNotFoundError:
-        st = None
-    except OSError as exc:
-        raise ValidateInputError(f"export_out_unsafe:{out_path}: {exc}") from exc
-
-    if st is not None:
-        if stat.S_ISLNK(st.st_mode):
-            raise ValidateInputError(f"export_out_unsafe:{out_path}:symlink")
-        if not stat.S_ISDIR(st.st_mode):
-            raise ValidateInputError(f"export_out_not_directory:{out_path}")
-
-    # Refuse any symlink component on existing ancestors that leads inside the vault
-    out_resolved = out_path.resolve()
-    if out_resolved == vault_real or out_resolved.is_relative_to(vault_real):
-        raise ValidateInputError(f"export_out_inside_vault:{out_path}")
-    if vault_real.is_relative_to(out_resolved):
-        raise ValidateInputError(f"export_out_contains_vault:{out_path}")
-
-    if st is not None:
-        entries = list(out_path.iterdir())
-        if entries:
-            marker = out_path / EXPORT_MARKER_NAME
+        candidates.append(path.resolve())
+    except OSError:
+        pass
+    for base in candidates:
+        cur = base
+        while True:
             try:
-                mst = os.lstat(marker)
-            except FileNotFoundError:
-                raise ValidateInputError(
-                    f"export_out_not_empty:{out_path} (missing {EXPORT_MARKER_NAME} marker)"
-                ) from None
-            if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
-                raise ValidateInputError(f"export_out_unsafe:{out_path}:invalid_marker")
-            _assert_no_symlinks_under(out_path)
-
-    return out_path
-
-
-def _assert_no_symlinks_under(root: Path) -> None:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        cur = Path(dirpath)
-        for name in dirnames:
-            candidate = cur / name
-            if candidate.is_symlink():
-                raise ValidateInputError(f"export_out_unsafe:{candidate}:symlink")
-        for name in filenames:
-            candidate = cur / name
-            if candidate.is_symlink():
-                raise ValidateInputError(f"export_out_unsafe:{candidate}:symlink")
-
-
-def _safe_export_dest_path(out_root: Path, rel_posix: str) -> Path:
-    parts = PurePosixPath(rel_posix).parts
-    cur = out_root
-    for part in parts[:-1]:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise ValidateInputError(f"export_out_unsafe:{cur}")
-    leaf = cur / parts[-1]
-    try:
-        lst = os.lstat(leaf)
-    except FileNotFoundError:
-        return leaf
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        raise ValidateInputError(f"export_out_unsafe:{leaf}")
-    return leaf
-
-
-def _prune_stale_exported_wiki(out_root: Path, exported_rel_set: set[str]) -> None:
-    wiki_out = out_root / "wiki"
-    try:
-        st = os.lstat(wiki_out)
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return
-    for dirpath, dirnames, filenames in os.walk(wiki_out, topdown=False, followlinks=False):
-        cur = Path(dirpath)
-        for name in filenames:
-            candidate = cur / name
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            rel = candidate.relative_to(out_root).as_posix()
-            if rel.endswith(".md") and rel not in exported_rel_set:
-                candidate.unlink()
-        if cur != wiki_out:
-            try:
-                cur.rmdir()
+                st = os.stat(cur)
+                ids.add((st.st_dev, st.st_ino))
             except OSError:
                 pass
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return ids
 
 
-def _collect_wiki_markdown_files(vault_real: Path) -> list[tuple[str, Path]]:
+def _validate_export_out_dir(vault_real: Path, out_dir: str | Path) -> Path:
+    raw_str = os.fspath(out_dir)
+    if not raw_str:
+        raise ValidateInputError(f"export_out_invalid:{out_dir}")
+    raw_out = Path(raw_str)
+    if ".." in raw_out.parts or ".." in raw_str.replace("\\", "/").split("/"):
+        raise ValidateInputError(f"export_out_traversal:{out_dir}")
+
+    abs_out = raw_out if raw_out.is_absolute() else Path(os.getcwd()) / raw_out
+    if abs_out.parent == abs_out:
+        raise ValidateInputError(
+            f"export_out_exists:{abs_out} (choose a new directory or remove the old export)"
+        )
+
+    parent = abs_out.parent
+    try:
+        pst = os.lstat(parent)
+    except FileNotFoundError as exc:
+        raise ValidateInputError(
+            f"export_out_parent_missing:{abs_out} (parent directory does not exist: {parent})"
+        ) from exc
+    except OSError as exc:
+        raise ValidateInputError(f"export_out_parent_unsafe:{abs_out}: {exc}") from exc
+
+    if stat.S_ISLNK(pst.st_mode):
+        raise ValidateInputError(f"export_out_parent_unsafe:{abs_out}:symlink")
+    if not stat.S_ISDIR(pst.st_mode):
+        raise ValidateInputError(f"export_out_parent_unsafe:{abs_out}:not_directory")
+
+    vault_st = os.stat(vault_real)
+    vault_ident = (vault_st.st_dev, vault_st.st_ino)
+    if vault_ident in _ancestors_dev_ino(parent):
+        raise ValidateInputError(f"export_out_inside_vault:{abs_out}")
+
+    try:
+        os.lstat(abs_out)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValidateInputError(f"export_out_unsafe:{abs_out}: {exc}") from exc
+    else:
+        raise ValidateInputError(
+            f"export_out_exists:{abs_out} (choose a new directory or remove the old export)"
+        )
+
+    return abs_out
+
+
+def _write_exclusive_nofollow(dest: Path, data: bytes, created_files: list[Path]) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dest, flags, 0o666)
+    created_files.append(dest)
+    try:
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("short write")
+            total += written
+    finally:
+        os.close(fd)
+
+
+def _cleanup_export_tree(created_files: list[Path], created_dirs: list[Path]) -> None:
+    for fpath in reversed(created_files):
+        try:
+            os.unlink(fpath)
+        except OSError:
+            pass
+    for dpath in reversed(created_dirs):
+        try:
+            os.rmdir(dpath)
+        except OSError:
+            pass
+
+
+def _collect_wiki_markdown_files(vault_real: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     wiki_root = vault_real / "wiki"
     try:
         st = os.lstat(wiki_root)
-    except FileNotFoundError:
-        return []
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return []
+    except FileNotFoundError as exc:
+        raise ValidateInputError(f"export_wiki_missing:{wiki_root}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        return [], [f"warning: wiki: skipped symlinked wiki root: {wiki_root}"]
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValidateInputError(f"export_wiki_not_directory:{wiki_root}")
 
     collected: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(wiki_root, followlinks=False):
-        cur = Path(dirpath)
-        dirnames[:] = sorted(
-            d for d in dirnames if not d.startswith(".") and not (cur / d).is_symlink()
-        )
-        for name in sorted(filenames):
-            if name.startswith(".") or not name.endswith(".md"):
+    warnings: list[str] = []
+    stack: list[Path] = [wiki_root]
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        subdirs: list[Path] = []
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
                 continue
             candidate = cur / name
-            if candidate.is_symlink():
+            rel = candidate.relative_to(vault_real).as_posix()
+            est = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(est.st_mode):
+                warnings.append(f"warning: {rel}: skipped symlink")
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                subdirs.append(candidate)
+                continue
+            if not name.endswith(".md"):
+                continue
+            if not stat.S_ISREG(est.st_mode):
                 continue
             try:
                 resolved = contained_leaf(vault_real, candidate)
             except VaultRootError:
+                warnings.append(f"warning: {rel}: skipped page outside vault")
                 continue
             if not resolved.is_file():
                 continue
-            rel = candidate.relative_to(vault_real).as_posix()
             collected.append((rel, resolved))
-    return sorted(collected, key=lambda item: item[0])
+        for subdir in reversed(subdirs):
+            stack.append(subdir)
+    collected.sort(key=lambda item: item[0])
+    return collected, warnings
 
 
 def _index_vault_assets_map(vault_real: Path) -> tuple[set[str], dict[str, list[str]]]:
@@ -494,6 +529,24 @@ def _split_frontmatter_prefix(raw_text: str) -> tuple[str, str]:
     return "", raw_text
 
 
+def _unescape_markdown_destination(dest: str) -> str:
+    """Decode CommonMark backslash escapes of ASCII punctuation in a link destination."""
+    if "\\" not in dest:
+        return dest
+    out: list[str] = []
+    pos = 0
+    length = len(dest)
+    while pos < length:
+        ch = dest[pos]
+        if ch == "\\" and pos + 1 < length and dest[pos + 1] in _MD_ESCAPABLE_PUNCT:
+            out.append(dest[pos + 1])
+            pos += 2
+        else:
+            out.append(ch)
+            pos += 1
+    return "".join(out)
+
+
 def _resolve_relative_image_link(
     dest: str,
     *,
@@ -501,19 +554,22 @@ def _resolve_relative_image_link(
     vault_real: Path,
 ) -> tuple[str | None, str]:
     """Resolve a Markdown relative image link against ``vault_real``."""
-    if not dest or dest.startswith("#"):
+    unescaped = _unescape_markdown_destination(dest)
+    if not unescaped or unescaped.startswith("#"):
         return None, "unresolved"
-    parsed = urlsplit(dest)
-    if parsed.scheme or dest.startswith("//"):
+    parsed = urlsplit(unescaped)
+    if parsed.scheme or unescaped.startswith("//"):
         return None, "absolute"
-    if dest.startswith("/") or (len(dest) >= 2 and dest[1] == ":" and dest[0].isalpha()):
+    if unescaped.startswith("/") or (
+        len(unescaped) >= 2 and unescaped[1] == ":" and unescaped[0].isalpha()
+    ):
         return None, "outside"
 
     page_dir = (vault_real / page_rel).parent
-    unquoted = unquote(dest)
+    unquoted = unquote(unescaped)
     candidates = [unquoted]
-    if dest != unquoted:
-        candidates.append(dest)
+    if unescaped != unquoted:
+        candidates.append(unescaped)
 
     last_reason = "unresolved"
     for cand_str in candidates:
@@ -545,26 +601,10 @@ def _rewrite_wiki_page_images(
 ) -> tuple[str, int, list[str]]:
     prefix, body = _split_frontmatter_prefix(raw_text)
     warnings: list[str] = []
-    replacements: list[tuple[int, int, str]] = []
 
+    raw_candidates: list[tuple[int, int, str, Any]] = []
     for img in parse_markdown_images(body):
-        dest = img.target.strip()
-        vault_rel, status = _resolve_relative_image_link(
-            dest,
-            page_rel=page_rel,
-            vault_real=vault_real,
-        )
-        if status == "ok" and vault_rel is not None:
-            url = _encode_asset_url(base_url, vault_rel)
-            replacements.append(
-                (img.span[0], img.span[1], f"![{img.alt}]({url}{img.title_part})")
-            )
-        elif status == "absolute":
-            warnings.append(f"warning: {page_rel}: left absolute image link unchanged: {dest}")
-        elif status == "outside":
-            warnings.append(f"warning: {page_rel}: image link points outside vault: {dest}")
-        else:
-            warnings.append(f"warning: {page_rel}: unresolved image link: {dest}")
+        raw_candidates.append((img.span[0], img.span[1], "md", img))
 
     for link in parse_wikilinks(body):
         if not is_asset_embed(link):
@@ -572,28 +612,60 @@ def _rewrite_wiki_page_images(
         suffix = PurePosixPath(link.target.replace("\\", "/")).suffix.casefold()
         if suffix not in _IMAGE_EMBED_EXTS:
             continue
-        vault_rel, status = _resolve_t2_asset_embed(
-            link.target, asset_rel_paths, asset_by_basename
-        )
-        if status == "ok" and vault_rel is not None:
-            url = _encode_asset_url(base_url, vault_rel)
-            alt = link.alias if link.alias is not None else PurePosixPath(vault_rel).name
-            replacements.append((link.span[0], link.span[1], f"![{alt}]({url})"))
-        elif status == "ambiguous":
-            warnings.append(
-                f"warning: {page_rel}: unresolved image embed (ambiguous basename): ![[{link.target}]]"
+        raw_candidates.append((link.span[0], link.span[1], "embed", link))
+
+    # Keep only disjoint candidate spans; the outermost (earliest start, then longest span) wins.
+    raw_candidates.sort(key=lambda item: (item[0], -item[1]))
+    disjoint_candidates: list[tuple[int, int, str, Any]] = []
+    last_end = -1
+    for start, end, kind, obj in raw_candidates:
+        if start < last_end:
+            continue
+        disjoint_candidates.append((start, end, kind, obj))
+        last_end = end
+
+    replacements: list[tuple[int, int, str]] = []
+    for start, end, kind, obj in disjoint_candidates:
+        if kind == "md":
+            img = obj
+            dest = img.target.strip()
+            vault_rel, status = _resolve_relative_image_link(
+                dest,
+                page_rel=page_rel,
+                vault_real=vault_real,
             )
-        elif status == "outside":
-            warnings.append(
-                f"warning: {page_rel}: image embed points outside vault: ![[{link.target}]]"
-            )
+            if status == "ok" and vault_rel is not None:
+                url = _encode_asset_url(base_url, vault_rel)
+                replacements.append((start, end, f"![{img.alt}]({url}{img.title_part})"))
+            elif status == "absolute":
+                warnings.append(f"warning: {page_rel}: left absolute image link unchanged: {dest}")
+            elif status == "outside":
+                warnings.append(f"warning: {page_rel}: image link points outside vault: {dest}")
+            else:
+                warnings.append(f"warning: {page_rel}: unresolved image link: {dest}")
         else:
-            warnings.append(f"warning: {page_rel}: unresolved image embed: ![[{link.target}]]")
+            link = obj
+            vault_rel, status = _resolve_t2_asset_embed(
+                link.target, asset_rel_paths, asset_by_basename
+            )
+            if status == "ok" and vault_rel is not None:
+                url = _encode_asset_url(base_url, vault_rel)
+                alt = link.alias if link.alias is not None else PurePosixPath(vault_rel).name
+                replacements.append((start, end, f"![{alt}]({url})"))
+            elif status == "ambiguous":
+                warnings.append(
+                    f"warning: {page_rel}: unresolved image embed (ambiguous basename): ![[{link.target}]]"
+                )
+            elif status == "outside":
+                warnings.append(
+                    f"warning: {page_rel}: image embed points outside vault: ![[{link.target}]]"
+                )
+            else:
+                warnings.append(f"warning: {page_rel}: unresolved image embed: ![[{link.target}]]")
 
     if not replacements:
         return raw_text, 0, warnings
 
-    replacements.sort(key=lambda item: item[0])
     rewritten_body = body
     for start, end, repl in reversed(replacements):
         rewritten_body = rewritten_body[:start] + repl + rewritten_body[end:]

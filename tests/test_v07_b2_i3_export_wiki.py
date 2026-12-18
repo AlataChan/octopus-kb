@@ -98,8 +98,8 @@ def test_i3_export_wiki_rewrites_markdown_and_t2_embeds_cjk_spaces_and_nested_pa
     # Vault is completely unchanged
     assert _snapshot_tree(vault) == before_vault
 
-    # Marker at <out>/.octopus-kb-export and mirrored vault-relative paths under <out>/wiki/
-    assert (out_dir / ".octopus-kb-export").is_file()
+    # No marker file; mirrored vault-relative paths under <out>/wiki/
+    assert not (out_dir / ".octopus-kb-export").exists()
     assert (out_dir / "wiki" / "LOG.md").is_file()
     exported_deep = out_dir / "wiki" / "concepts" / "sub" / "Deep.md"
     assert exported_deep.is_file()
@@ -207,7 +207,9 @@ def test_i3_bad_asset_base_url_rejected(tmp_path: Path, capsys, bad_url: str):
     assert not out_dir.exists()
 
 
-def test_i3_refuses_out_inside_vault_or_nonempty_without_marker(tmp_path: Path, capsys):
+def test_i3_refuses_existing_dotdot_missing_parent_symlink_parent_and_vault_paths(
+    tmp_path: Path, capsys
+):
     vault = _seed(tmp_path / "vault")
     before = _snapshot_tree(vault)
 
@@ -229,26 +231,77 @@ def test_i3_refuses_out_inside_vault_or_nonempty_without_marker(tmp_path: Path, 
     rc_parent = main(["export-wiki", "--vault", str(vault), "--out", str(tmp_path)])
     assert rc_parent == 2
 
-    # Non-empty directory without marker
+    # Lexical '..' traversal rejected before touching disk (including non-empty target & vault intermediate)
+    notes = tmp_path / "notes"
+    (notes / "wiki").mkdir(parents=True)
+    personal = notes / "wiki" / "Personal.md"
+    personal.write_text("unrelated\n", encoding="utf-8")
+    rc_dotdot = main(["export-wiki", "--vault", str(vault), "--out", str(notes / "absent" / "..")])
+    assert rc_dotdot == 2
+    assert personal.read_text(encoding="utf-8") == "unrelated\n"
+    assert not (notes / ".octopus-kb-export").exists()
+
+    rc_vault_inter = main(
+        ["export-wiki", "--vault", str(vault), "--out", str(vault / "scratch" / ".." / ".." / "out")]
+    )
+    assert rc_vault_inter == 2
+    assert not (vault / "scratch").exists()
+    assert not (tmp_path / "out").exists()
+    assert _snapshot_tree(vault) == before
+
+    # Missing intermediate parent is never created
+    rc_missing_parent = main(
+        ["export-wiki", "--vault", str(vault), "--out", str(tmp_path / "no-such-parent" / "out")]
+    )
+    assert rc_missing_parent == 2
+    assert not (tmp_path / "no-such-parent").exists()
+
+    # Symlinked parent P itself is refused
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym-parent"
+    sym_parent.symlink_to(real_parent)
+    rc_sym_parent = main(["export-wiki", "--vault", str(vault), "--out", str(sym_parent / "out")])
+    assert rc_sym_parent == 2
+    assert not (real_parent / "out").exists()
+
+    # Case-alias of vault as parent P is caught by (st_dev, st_ino)
+    alt_vault = tmp_path / "VAULT"
+    if alt_vault.exists() and alt_vault.samefile(vault):
+        rc_case = main(["export-wiki", "--vault", str(vault), "--out", str(alt_vault / "export")])
+        assert rc_case == 2
+        assert not (vault / "export").exists()
+        assert _snapshot_tree(vault) == before
+
+    # Any pre-existing destination (non-empty dir, empty dir, regular file, symlink) refuses with export_out_exists
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     (foreign / "keep.txt").write_text("important\n", encoding="utf-8")
     rc_nonempty = main(["export-wiki", "--vault", str(vault), "--out", str(foreign)])
+    err_nonempty = capsys.readouterr().err
     assert rc_nonempty == 2
+    assert "export_out_exists:" in err_nonempty
+    assert "choose a new directory or remove the old export" in err_nonempty
     assert (foreign / "keep.txt").read_text(encoding="utf-8") == "important\n"
-    assert not (foreign / ".octopus-kb-export").exists()
 
-    # Symlinked marker file is rejected
-    fake_marker_dir = tmp_path / "fake-marker"
-    fake_marker_dir.mkdir()
-    real_file = tmp_path / "real-marker"
-    real_file.write_text("marker\n", encoding="utf-8")
-    (fake_marker_dir / ".octopus-kb-export").symlink_to(real_file)
-    rc_fake = main(["export-wiki", "--vault", str(vault), "--out", str(fake_marker_dir)])
-    assert rc_fake == 2
+    empty_dir = tmp_path / "empty-existing"
+    empty_dir.mkdir()
+    rc_empty = main(["export-wiki", "--vault", str(vault), "--out", str(empty_dir)])
+    err_empty = capsys.readouterr().err
+    assert rc_empty == 2
+    assert "export_out_exists:" in err_empty
+
+    reg_file = tmp_path / "regular-file"
+    reg_file.write_text("data\n", encoding="utf-8")
+    rc_file = main(["export-wiki", "--vault", str(vault), "--out", str(reg_file)])
+    assert rc_file == 2
+    assert "export_out_exists:" in capsys.readouterr().err
+    assert reg_file.read_text(encoding="utf-8") == "data\n"
 
 
-def test_i3_idempotent_reexport_and_stale_file_pruning(tmp_path: Path, capsys):
+def test_i3_fresh_dir_only_refuses_reexport_and_preserves_existing_tree(tmp_path: Path, capsys):
+    import os
+
     vault = _seed(tmp_path / "vault")
     extra = vault / "wiki" / "topics" / "Temp.md"
     extra.parent.mkdir(parents=True)
@@ -257,20 +310,131 @@ def test_i3_idempotent_reexport_and_stale_file_pruning(tmp_path: Path, capsys):
 
     assert main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)]) == 0
     capsys.readouterr()
-    snap1 = _snapshot_tree(out_dir)
+    assert not (out_dir / ".octopus-kb-export").exists()
+    assert (out_dir / "wiki" / "topics" / "Temp.md").is_file()
 
-    # Re-export identically -> idempotent
-    assert main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)]) == 0
-    capsys.readouterr()
-    assert _snapshot_tree(out_dir) == snap1
+    # Add a personal note and a hard-linked vault page into out_dir, then attempt re-export -> MUST refuse
+    personal = out_dir / "wiki" / "Personal.md"
+    personal.write_text("Private note\n", encoding="utf-8")
+    vault_second = vault / "wiki" / "Second.md"
+    vault_second.write_text("Independent text\n", encoding="utf-8")
+    linked = out_dir / "wiki" / "LOG.md"
+    linked.unlink()
+    os.link(vault_second, linked)
 
-    # Remove wiki page and re-export -> stale copy removed cleanly
+    rc_again = main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)])
+    err_again = capsys.readouterr().err
+    assert rc_again == 2
+    assert "export_out_exists:" in err_again
+    assert "choose a new directory or remove the old export" in err_again
+    assert personal.read_text(encoding="utf-8") == "Private note\n"
+    assert vault_second.read_text(encoding="utf-8") == "Independent text\n"
+
+    # Exporting to a new directory succeeds cleanly
     extra.unlink()
-    assert main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)]) == 0
+    out_dir2 = tmp_path / "export-out-2"
+    assert main(["export-wiki", "--vault", str(vault), "--out", str(out_dir2)]) == 0
     capsys.readouterr()
-    assert not (out_dir / "wiki" / "topics" / "Temp.md").exists()
-    assert (out_dir / "wiki" / "LOG.md").is_file()
-    assert (out_dir / ".octopus-kb-export").is_file()
+    assert not (out_dir2 / "wiki" / "topics" / "Temp.md").exists()
+    assert (out_dir2 / "wiki" / "LOG.md").is_file()
+
+
+def test_i3_missing_wiki_and_scan_error_refuse_symlink_warns_and_failure_cleans_new_tree(
+    tmp_path: Path, capsys, monkeypatch
+):
+    import errno
+    import os
+    from unittest.mock import patch
+
+    from octopus_kb_compound.export import export_wiki_pages
+    from octopus_kb_compound.proposals import ValidateInputError
+
+    # Missing wiki root refuses without creating out_dir
+    v_missing = tmp_path / "v_missing"
+    v_missing.mkdir()
+    out_missing = tmp_path / "out_missing"
+    with pytest.raises(ValidateInputError, match="export_wiki_missing"):
+        export_wiki_pages(v_missing, out_missing)
+    assert not out_missing.exists()
+
+    # Enumeration error refuses without creating out_dir
+    v_err = _seed(tmp_path / "v_err")
+    out_err = tmp_path / "out_err"
+    real_scandir = os.scandir
+
+    def fail_scandir(path):
+        if str(path) == str(v_err.resolve() / "wiki"):
+            raise OSError(errno.EIO, "simulated read error")
+        return real_scandir(path)
+
+    with patch("os.scandir", side_effect=fail_scandir):
+        with pytest.raises(OSError, match="simulated read error"):
+            export_wiki_pages(v_err, out_err)
+    assert not out_err.exists()
+
+    # Symlinked wiki root is skipped with a warning
+    v_symroot = _seed(tmp_path / "v_symroot")
+    (v_symroot / "wiki").rename(v_symroot / "archive")
+    (v_symroot / "wiki").symlink_to(v_symroot / "archive")
+    out_symroot = tmp_path / "out_symroot"
+    res_symroot = export_wiki_pages(v_symroot, out_symroot)
+    assert res_symroot.pages_exported == 0
+    assert res_symroot.warnings and any("symlink" in w.lower() for w in res_symroot.warnings)
+
+    # Symlinked page inside wiki is skipped with a warning
+    v_sympage = _seed(tmp_path / "v_sympage")
+    ext = tmp_path / "ext.md"
+    ext.write_text("# External\n", encoding="utf-8")
+    (v_sympage / "wiki" / "linked.md").symlink_to(ext)
+    out_sympage = tmp_path / "out_sympage"
+    res_sympage = export_wiki_pages(v_sympage, out_sympage)
+    assert not (out_sympage / "wiki" / "linked.md").exists()
+    assert any("linked.md" in w for w in res_sympage.warnings)
+
+    # Mid-export failure removes only the files and dirs this run created
+    v_fail = _seed(tmp_path / "v_fail")
+    (v_fail / "wiki" / "B_second.md").write_text("# Second\n", encoding="utf-8")
+    out_fail = tmp_path / "out_fail"
+    from octopus_kb_compound import export as export_mod
+
+    real_write = export_mod._write_exclusive_nofollow
+    calls = 0
+
+    def fail_second_write(dest, data, created_files):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(errno.ENOSPC, "simulated disk full")
+        return real_write(dest, data, created_files)
+
+    with patch.object(export_mod, "_write_exclusive_nofollow", side_effect=fail_second_write):
+        with pytest.raises(OSError, match="simulated disk full"):
+            export_wiki_pages(v_fail, out_fail)
+    assert not out_fail.exists()
+
+
+def test_i3_disjoint_overlap_outermost_wins_and_escaped_markdown_destination(tmp_path: Path):
+    from octopus_kb_compound.export import export_wiki_pages
+
+    vault = _seed(tmp_path / "vault")
+    (vault / "raw" / "a.png").write_bytes(b"png")
+    (vault / "raw" / "chart(1).png").write_bytes(b"png2")
+    (vault / "wiki" / "Overlap.md").write_text(
+        "![see ![[a.png]]](../raw/a.png) next sentence\n", encoding="utf-8"
+    )
+    (vault / "wiki" / "Escaped.md").write_text(
+        r"![chart](../raw/chart\(1\).png)" + "\n", encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "out"
+    res = export_wiki_pages(vault, out_dir, asset_base_url="https://assets.example.org/kb")
+    overlap_text = (out_dir / "wiki" / "Overlap.md").read_text(encoding="utf-8")
+    escaped_text = (out_dir / "wiki" / "Escaped.md").read_text(encoding="utf-8")
+
+    assert overlap_text == "![see ![[a.png]]](https://assets.example.org/kb/raw/a.png) next sentence\n"
+    assert escaped_text == "![chart](https://assets.example.org/kb/raw/chart%281%29.png)\n"
+    assert res.links_rewritten == 2
+    assert not res.warnings
 
 
 def test_i3_mcp_kb_export_wiki_and_vault_containment(tmp_path: Path, monkeypatch):
@@ -294,10 +458,16 @@ def test_i3_mcp_kb_export_wiki_and_vault_containment(tmp_path: Path, monkeypatch
     res = mcp_tools.export_wiki(str(vault), str(out_dir))
     assert res["pages_exported"] >= 2
     assert res["links_rewritten"] == 1
-    assert (out_dir / ".octopus-kb-export").is_file()
+    assert not (out_dir / ".octopus-kb-export").exists()
     assert "https://cdn.example.com/raw/assets/demo/a.png" in (
         out_dir / "wiki" / "Note.md"
     ).read_text(encoding="utf-8")
+
+    # MCP export_wiki refuses existing out_dir with export_out_exists
+    from octopus_kb_compound.proposals import ValidateInputError
+
+    with pytest.raises(ValidateInputError, match=r"export_out_exists:"):
+        mcp_tools.export_wiki(str(vault), str(out_dir))
 
     # MCP CLI wrapper supports export-wiki too
     out_dir2 = tmp_path / "mcp-cli-out"

@@ -67,6 +67,6 @@ def test_export_wiki_mirrors_pages_and_rewrites_image_links(tmp_path):
     result = export_wiki(vault, out_dir)
     assert result["pages_exported"] == 1
     assert result["links_rewritten"] == 1
-    assert (out_dir / ".octopus-kb-export").is_file()
+    assert not (out_dir / ".octopus-kb-export").exists()
     exported_text = (out_dir / "wiki" / "concepts" / "Demo.md").read_text(encoding="utf-8")
     assert "https://cdn.example.com/kb/raw/assets/demo/fig.png" in exported_text
