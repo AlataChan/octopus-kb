@@ -551,7 +551,12 @@ def _destination_exists(dest: Path) -> bool:
     return False
 
 
-def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int]:
+def _exclusive_create_bytes(
+    destination: Path,
+    payload: bytes,
+    *,
+    on_created: Callable[[tuple[int, int]], None] | None = None,
+) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -562,6 +567,8 @@ def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int
     except Exception:
         os.close(fd)
         raise
+    if on_created is not None:
+        on_created(dev_ino)
     written_stamp: tuple[int, int, int, int, int] | None = None
     with os.fdopen(fd, "wb") as handle:
         try:

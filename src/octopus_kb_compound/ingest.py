@@ -14,8 +14,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -331,17 +332,6 @@ def _lstat_exists(path: Path) -> bool:
     return True
 
 
-def _path_definitely_absent(path: Path) -> bool:
-    """Return True iff ``os.lstat(path)`` proves the path does not exist."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return False
-
-
 def _read_regular_file_nofollow(path: Path, rel_label: str) -> bytes:
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
@@ -371,23 +361,61 @@ def _read_regular_file_nofollow(path: Path, rel_label: str) -> bytes:
         os.close(fd)
 
 
-def _cleanup_created_files(
-    created_files: list[tuple[Path, tuple[int, int] | None, str]],
-    created_dirs: list[Path],
-) -> None:
-    for file_path, dev_ino, sha_hex in reversed(created_files):
+def _cleanup_unpublished(
+    page_path: Path,
+    created: Sequence[tuple[Path, tuple[int, int]]],
+    created_dirs: Sequence[Path] = (),
+) -> list[Path]:
+    """Clean up files created by this ingest ONLY when ``os.lstat(page_path)`` raises ``FileNotFoundError``.
+
+    Removes only files in ``created`` whose ``(st_dev, st_ino)`` still match what this call recorded.
+    Any other lstat outcome (page exists, or any non-``FileNotFoundError`` error) keeps everything
+    and reports ``ingest_retained:<paths>`` on stderr.
+    """
+    if not created and not created_dirs:
+        return []
+    try:
+        os.lstat(page_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        retained = [p for p, _ in created]
+        if retained:
+            print(f"ingest_retained:{','.join(str(p) for p in retained)}", file=sys.stderr)
+        return retained
+    else:
+        retained = [p for p, _ in created]
+        if retained:
+            print(f"ingest_retained:{','.join(str(p) for p in retained)}", file=sys.stderr)
+        return retained
+
+    retained_rev: list[Path] = []
+    for file_path, dev_ino in reversed(created):
         try:
-            if dev_ino is not None:
-                guarded_unlink(file_path, dev_ino, expected_sha=sha_hex)
-            else:
-                file_path.unlink(missing_ok=True)
+            outcome = guarded_unlink(file_path, dev_ino)
         except OSError:
-            pass
+            try:
+                st = os.lstat(file_path)
+                if (st.st_dev, st.st_ino) == dev_ino:
+                    retained_rev.append(file_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                retained_rev.append(file_path)
+            continue
+        if not outcome.ok:
+            retained_rev.append(file_path)
+
     for dir_path in reversed(created_dirs):
         try:
             dir_path.rmdir()
         except OSError:
             pass
+
+    retained = list(reversed(retained_rev))
+    if retained:
+        print(f"ingest_retained:{','.join(str(p) for p in retained)}", file=sys.stderr)
+    return retained
 
 
 def _parse_base64_data_uri(target: str) -> tuple[str, str] | None:
@@ -638,29 +666,41 @@ def _write_safe_asset_file(
     payload: bytes,
     *,
     base_dir: str = "raw",
-) -> tuple[Path, bool, tuple[int, int] | None, str]:
+    created: list[tuple[Path, tuple[int, int]]] | None = None,
+) -> Path:
     """Write ``payload`` exclusively inside ``vault_root / base_dir`` refusing links.
 
-    Returns ``(leaf_path, created_new, dev_ino, sha256_hex)``. Reuses an existing
-    identical regular file (``created_new=False``); refuses mismatched existing bytes.
+    Records ``(leaf_path, (st_dev, st_ino))`` into ``created`` immediately after the exclusive
+    create succeeds (before any directory sync). Reuses an existing identical regular file
+    without adding it to ``created``; refuses mismatched existing bytes.
     """
     leaf = require_safe_inplace_leaf(vault_root, *rel_parts, base_dir=base_dir)
     rel_label = "/".join((base_dir, *rel_parts))
-    sha_hex = hashlib.sha256(payload).hexdigest()
+    recorded = False
+
+    def _record_created(dev_ino: tuple[int, int]) -> None:
+        nonlocal recorded
+        if not recorded and created is not None:
+            created.append((leaf, dev_ino))
+            recorded = True
+
     outcome = guarded_replace(
         leaf,
         None,
         payload,
         temp_prefix=".okb-",
         create_mode=0o666,
+        on_created=_record_created,
     )
     if outcome.ok:
-        return leaf, True, outcome.dev_ino, sha_hex
+        if not recorded and created is not None and outcome.dev_ino is not None:
+            created.append((leaf, outcome.dev_ino))
+        return leaf
     if outcome.reason == "target_already_exists":
         leaf = require_safe_inplace_leaf(vault_root, *rel_parts, base_dir=base_dir)
         existing_bytes = _read_regular_file_nofollow(leaf, rel_label)
         if existing_bytes == payload:
-            return leaf, False, None, sha_hex
+            return leaf
         raise ValidateInputError(f"ingest_asset_conflict:{rel_label}")
     raise ValidateInputError(f"ingest_asset_conflict:{rel_label}:{outcome.reason}")
 
@@ -768,11 +808,9 @@ def _write_raw_page_with_result(
             converted_at=metadata.get("converted_at"),
         )
 
-        created_files: list[tuple[Path, tuple[int, int] | None, str]] = []
+        created: list[tuple[Path, tuple[int, int]]] = []
         created_dirs: list[Path] = []
         original_path: Path | None = None
-        page_create_attempted = False
-        page_definitely_absent = True
         try:
             # Ordering & atomicity: write assets and optional original copy FIRST, then the raw page.
             if assets_to_write:
@@ -787,14 +825,13 @@ def _write_raw_page_with_result(
                     created_dirs.append(doc_assets_dir)
 
                 for filename, payload in assets_to_write.items():
-                    leaf, created_new, dev_ino, sha_hex = _write_safe_asset_file(
+                    _write_safe_asset_file(
                         vault_root,
                         ("assets", final_stem, filename),
                         payload,
                         base_dir="raw",
+                        created=created,
                     )
-                    if created_new:
-                        created_files.append((leaf, dev_ino, sha_hex))
 
             if original_bytes is not None:
                 clean_ext = (original_ext or "").lstrip(".").strip()
@@ -810,15 +847,13 @@ def _write_raw_page_with_result(
                 require_control_dir(vault_root, "originals", create=True, base_dir="raw")
                 if not originals_existed:
                     created_dirs.append(originals_root)
-                orig_leaf, orig_created, orig_dev_ino, orig_sha = _write_safe_asset_file(
+                original_path = _write_safe_asset_file(
                     vault_root,
                     ("originals", orig_name),
                     original_bytes,
                     base_dir="raw",
+                    created=created,
                 )
-                if orig_created:
-                    created_files.append((orig_leaf, orig_dev_ino, orig_sha))
-                original_path = orig_leaf
 
             rendered_body = rewritten_body.rstrip()
             content = (
@@ -830,7 +865,6 @@ def _write_raw_page_with_result(
                 masked_final = mask_markdown_code(content)
                 if _DATA_IMAGE_BASE64_INVARIANT_RE.search(masked_final) is not None:
                     raise AssertionError("ingest_invariant_violated:data_base64_image_uri_remaining")
-            page_create_attempted = True
             outcome = guarded_replace(
                 path,
                 None,
@@ -838,20 +872,15 @@ def _write_raw_page_with_result(
                 temp_prefix=".okb-",
                 create_mode=0o666,
             )
-            if not outcome.ok:
-                page_create_attempted = False
-                raise ValidateInputError(
-                    f"ingest_destination_conflict:{path.name}:{outcome.reason}"
-                )
-            page_definitely_absent = False
         except BaseException:
-            # Remove this call's newly created dependencies ONLY when page publication
-            # definitely did not happen. Once the page name exists, keep its dependencies.
-            if not page_create_attempted or (
-                page_definitely_absent and _path_definitely_absent(path)
-            ):
-                _cleanup_created_files(created_files, created_dirs)
+            _cleanup_unpublished(path, created, created_dirs)
             raise
+        if not outcome.ok:
+            retained = _cleanup_unpublished(path, created, created_dirs)
+            msg = f"ingest_destination_conflict:{path.name}:{outcome.reason}"
+            if retained:
+                msg += f" (ingest_retained:{','.join(str(p) for p in retained)})"
+            raise ValidateInputError(msg)
 
     return IngestResult(
         path=path,

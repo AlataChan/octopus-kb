@@ -718,6 +718,7 @@ def guarded_replace(
     *,
     temp_prefix: str | None = None,
     create_mode: int | None = None,
+    on_created: Callable[[tuple[int, int]], None] | None = None,
 ) -> MutationOutcome:
     """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
 
@@ -743,7 +744,7 @@ def guarded_replace(
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        tmp_stat = os.lstat(tmp_path)
+            tmp_stat = os.fstat(handle.fileno())
 
         if expected is None or expected == "absent":
             if _destination_exists(path):
@@ -757,9 +758,12 @@ def guarded_replace(
                 if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
                     raise
                 try:
-                    dev_ino = _exclusive_create_bytes(path, data)
+                    dev_ino = _exclusive_create_bytes(path, data, on_created=on_created)
                 except FileExistsError:
                     return MutationOutcome(ok=False, reason="target_already_exists")
+            else:
+                if on_created is not None:
+                    on_created(dev_ino)
             fsync_dir(path.parent)
             return MutationOutcome(ok=True, dev_ino=dev_ino)
 

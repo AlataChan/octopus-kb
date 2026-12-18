@@ -346,3 +346,153 @@ def test_e2_single_snapshot_and_single_open_matches_hash_backup_and_converted_bo
     assert meta["source_sha256"] == hashlib.sha256(orig_bytes).hexdigest()
     # Converted body came from the same snapshot (two.docx has empty alt, alt.docx has "Fig [1] chart")
     assert "Fig [1] chart" not in page_text
+
+
+def test_f3_visible_page_collision_keeps_dependencies_and_reports_ingest_retained(
+    tmp_path: Path, capsys
+):
+    pytest.importorskip("markitdown")
+    vault = _seed(tmp_path / "vault_collision")
+    real_replace = ingest.guarded_replace
+
+    def replica_writes_page_first(path: Path, *args, **kwargs):
+        if path.suffix == ".md":
+            # Simulate a replica delivering the same page right before exclusive create
+            path.write_bytes(args[1])
+        return real_replace(path, *args, **kwargs)
+
+    with patch.object(ingest, "guarded_replace", side_effect=replica_writes_page_first):
+        with pytest.raises(ValidateInputError) as caught:
+            ingest.ingest_file(FIXTURES_DIR / "two.docx", vault, keep_original=True)
+
+    err_msg = str(caught.value)
+    err_stderr = capsys.readouterr().err
+    assert "ingest_destination_conflict" in err_msg
+    assert "ingest_retained:" in err_msg
+    assert "ingest_retained:" in err_stderr
+
+    page = vault / "raw" / "sample.md"
+    assert page.is_file()
+    assert "assets/sample/" in page.read_text(encoding="utf-8")
+    pngs = list((vault / "raw" / "assets" / "sample").glob("*.png"))
+    origs = list((vault / "raw" / "originals").glob("*.docx"))
+    assert len(pngs) == 1
+    assert len(origs) == 1
+    assert str(pngs[0]) in err_stderr and str(origs[0]) in err_stderr
+
+
+def test_f3_lstat_error_on_page_keeps_dependencies_and_reports_ingest_retained(
+    tmp_path: Path, capsys
+):
+    import base64
+    import errno
+
+    from tests.test_v07_b2_i1_docx_images import _PNG_BYTES
+
+    vault = _seed(tmp_path / "vault_lstat_err")
+    body = f"![ok](data:image/png;base64,{base64.b64encode(_PNG_BYTES).decode('ascii')})"
+    real_lstat = os.lstat
+    armed = False
+
+    def fail_on_md(path: Path, expected, data: bytes, **kwargs):
+        nonlocal armed
+        if path.suffix == ".md":
+            armed = True
+            return MutationOutcome(ok=False, reason="target_already_exists")
+        return real_guarded_replace(path, expected, data, **kwargs)
+
+    def lstat_eio(path, *args, **kwargs):
+        if armed and Path(path) == vault / "raw" / "sample.md":
+            raise OSError(errno.EIO, "lstat io error")
+        return real_lstat(path, *args, **kwargs)
+
+    with patch.object(ingest, "guarded_replace", side_effect=fail_on_md):
+        with patch.object(ingest.os, "lstat", side_effect=lstat_eio):
+            with pytest.raises(ValidateInputError) as caught:
+                ingest._write_raw_page_with_result(
+                    body,
+                    {"original_format": "docx", "title": "Sample"},
+                    vault / "raw",
+                    vault=vault,
+                    original_bytes=b"orig",
+                    original_ext="docx",
+                )
+
+    err_stderr = capsys.readouterr().err
+    assert "ingest_retained:" in str(caught.value)
+    assert "ingest_retained:" in err_stderr
+    assert len(list((vault / "raw" / "assets" / "sample").glob("*.png"))) == 1
+    assert (vault / "raw" / "originals" / "sample.docx").read_bytes() == b"orig"
+
+
+def test_f3_original_and_asset_sync_error_before_page_cleans_up_and_allows_retry(tmp_path: Path):
+    pytest.importorskip("markitdown")
+    import errno
+
+    from octopus_kb_compound import txn
+
+    # Case 1: directory fsync fails right after original file exclusive create (before page exists)
+    vault1 = _seed(tmp_path / "vault_orig_sync")
+    real_sync = txn.fsync_dir
+
+    def fail_orig_sync(p: Path):
+        if p == vault1 / "raw" / "originals" and (p / "sample.docx").exists():
+            raise OSError(errno.EIO, "sync")
+        return real_sync(p)
+
+    with patch.object(txn, "fsync_dir", side_effect=fail_orig_sync):
+        with pytest.raises(OSError, match="sync"):
+            ingest.ingest_file(FIXTURES_DIR / "two.docx", vault1, keep_original=True)
+
+    assert not (vault1 / "raw" / "sample.md").exists()
+    assert not (vault1 / "raw" / "originals" / "sample.docx").exists()
+    assert not list((vault1 / "raw").rglob("*.png"))
+    # Subsequent ingest with a different document of the same title succeeds cleanly
+    res1 = ingest.ingest_file(FIXTURES_DIR / "alt.docx", vault1, keep_original=True)
+    assert res1.path == vault1 / "raw" / "sample.md"
+    assert res1.original_path == vault1 / "raw" / "originals" / "sample.docx"
+    assert res1.original_path.read_bytes() == (FIXTURES_DIR / "alt.docx").read_bytes()
+
+    # Case 2: directory fsync fails right after asset file exclusive create (before page exists)
+    vault2 = _seed(tmp_path / "vault_asset_sync")
+
+    def fail_asset_sync(p: Path):
+        if p == vault2 / "raw" / "assets" / "sample" and any(p.glob("*.png")):
+            raise OSError(errno.EIO, "asset sync")
+        return real_sync(p)
+
+    with patch.object(txn, "fsync_dir", side_effect=fail_asset_sync):
+        with pytest.raises(OSError, match="asset sync"):
+            ingest.ingest_file(FIXTURES_DIR / "two.docx", vault2, keep_original=True)
+
+    assert not (vault2 / "raw" / "sample.md").exists()
+    assert not list((vault2 / "raw").rglob("*.png"))
+
+
+def test_f3_cleanup_unpublished_only_removes_matching_dev_ino(tmp_path: Path, capsys):
+    page = tmp_path / "raw" / "missing.md"
+    page.parent.mkdir(parents=True)
+    f_mine = tmp_path / "raw" / "mine.png"
+    f_replaced = tmp_path / "raw" / "replaced.png"
+    f_mine.write_bytes(b"mine")
+    f_replaced.write_bytes(b"old")
+    st_mine = os.lstat(f_mine)
+    st_replaced = os.lstat(f_replaced)
+
+    # Another writer replaces f_replaced with a new inode
+    other = tmp_path / "new.png"
+    other.write_bytes(b"new-writer")
+    os.replace(other, f_replaced)
+
+    retained = ingest._cleanup_unpublished(
+        page,
+        [
+            (f_mine, (st_mine.st_dev, st_mine.st_ino)),
+            (f_replaced, (st_replaced.st_dev, st_replaced.st_ino)),
+        ],
+    )
+    err = capsys.readouterr().err
+    assert not f_mine.exists()
+    assert f_replaced.read_bytes() == b"new-writer"
+    assert retained == [f_replaced]
+    assert f"ingest_retained:{f_replaced}" in err
