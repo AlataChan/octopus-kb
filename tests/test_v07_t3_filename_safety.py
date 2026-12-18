@@ -462,7 +462,7 @@ def test_q4_inverted_converter_exception_reports_concise_error_exit_2_no_traceba
         pass
 
     class _BoomMarkItDown:
-        def convert(self, _path: str):
+        def convert(self, _path: str, **kwargs):
             raise ArchiveLimitExceeded("Archive member size limit exceeded: 'custom/size0.bin'")
 
     fake_mod = types.ModuleType("markitdown")

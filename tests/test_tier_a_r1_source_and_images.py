@@ -75,38 +75,72 @@ def test_docx_bracketed_alt_text_reports_images_dropped_2(tmp_path, capsys, monk
     assert fixture.is_file()
     with zipfile.ZipFile(fixture) as zf:
         doc_xml = zf.read("word/document.xml").decode("utf-8")
+        png_bytes = zf.read("word/media/image1.png")
     assert doc_xml.count("Fig [1] chart") == 2
+    png_sha12 = hashlib.sha256(png_bytes).hexdigest()[:12]
 
     has_real_docx = (
         importlib.util.find_spec("markitdown") is not None
         and importlib.util.find_spec("mammoth") is not None
     )
     if not has_real_docx:
+        import base64
+
+        tiny_b64 = base64.b64encode(png_bytes).decode("ascii")
         fake_mod = types.ModuleType("markitdown")
 
         class FakeMarkItDown:
-            def convert(self, file_path: str):
+            def convert(self, file_path: str, **kwargs):
                 return types.SimpleNamespace(
                     text_content=(
-                        "# Sample\n\nBefore\n\n![Fig [1] chart](data:image/png;base64...)\n\n"
-                        "Middle\n\n![Fig [1] chart](data:image/png;base64...)\n\nAfter"
+                        f"# Sample\n\nBefore\n\n![Fig [1] chart](data:image/png;base64,{tiny_b64})\n\n"
+                        f"Middle\n\n![Fig [1] chart](data:image/png;base64,{tiny_b64})\n\nAfter"
                     )
                 )
 
         fake_mod.MarkItDown = FakeMarkItDown
         monkeypatch.setitem(sys.modules, "markitdown", fake_mod)
 
-    _, meta = convert_file_to_markdown(str(fixture))
-    assert meta["images_dropped"] == 2
+    body, meta = convert_file_to_markdown(str(fixture))
+    assert "![Fig [1] chart](data:image/png;base64," in body
     assert meta["source_sha256"] == hashlib.sha256(fixture.read_bytes()).hexdigest()
 
+    # v0.7 I1: bracketed alt text images are preserved and deduplicated (asset_count == 1, images_dropped == 0)
     vault = _seed(tmp_path)
     rc = main(["ingest-file", str(fixture), "--vault", str(vault)])
     captured = capsys.readouterr()
     assert rc == 0
-    assert "images_dropped: 2" in captured.out
-    assert "2" in captured.err
+    assert "asset_count: 1" in captured.out
+    assert "images_dropped: 0" in captured.out
+    assert captured.err.strip() == ""
 
     output_path = Path(captured.out.splitlines()[0].strip())
-    fm = yaml.safe_load(output_path.read_text(encoding="utf-8").split("---\n", 2)[1])
-    assert fm["images_dropped"] == 2
+    text = output_path.read_text(encoding="utf-8")
+    fm = yaml.safe_load(text.split("---\n", 2)[1])
+    assert fm["asset_count"] == 1
+    assert fm["images_dropped"] == 0
+    assert text.count(f"![Fig [1] chart](assets/sample/{png_sha12}.png)") == 2
+    assert (vault / "raw" / "assets" / "sample" / f"{png_sha12}.png").read_bytes() == png_bytes
+
+    # Bracketed alt text with malformed base64 still becomes placeholder and reports images_dropped: 2
+    fake_mod_bad = types.ModuleType("markitdown")
+
+    class BadMarkItDown:
+        def convert(self, file_path: str, **kwargs):
+            return types.SimpleNamespace(
+                text_content=(
+                    "# Bad Alt\n\nBefore\n\n![Fig [1] chart](data:image/png;base64,!!!)\n\n"
+                    "Middle\n\n![Fig [1] chart](data:image/png;base64...)\n\nAfter"
+                )
+            )
+
+    fake_mod_bad.MarkItDown = BadMarkItDown
+    monkeypatch.setitem(sys.modules, "markitdown", fake_mod_bad)
+    rc_bad = main(["ingest-file", str(fixture), "--vault", str(vault)])
+    cap_bad = capsys.readouterr()
+    assert rc_bad == 0
+    assert "images_dropped: 2" in cap_bad.out
+    assert cap_bad.err.strip() != ""
+    bad_out = Path(cap_bad.out.splitlines()[0].strip())
+    bad_text = bad_out.read_text(encoding="utf-8")
+    assert bad_text.count("![Fig [1] chart](#image-unavailable)") == 2

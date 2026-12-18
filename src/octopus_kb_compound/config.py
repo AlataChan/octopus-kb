@@ -17,6 +17,8 @@ from octopus_kb_compound.controls import (
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_MODEL = "qwen2.5:7b-instruct"
 DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DEFAULT_MAX_TOTAL_IMAGE_BYTES = 200 * 1024 * 1024
 
 
 class ConfigError(Exception):
@@ -25,6 +27,8 @@ class ConfigError(Exception):
 
 class IngestConfig(BaseModel):
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+    max_total_image_bytes: int = DEFAULT_MAX_TOTAL_IMAGE_BYTES
 
 
 class Profile(BaseModel):
@@ -139,12 +143,15 @@ def _parse_ingest_config(raw: object) -> IngestConfig:
         return IngestConfig()
     if not isinstance(raw, dict):
         raise ConfigError("Invalid [ingest] section in config.toml: must be a table")
-    if "max_file_bytes" not in raw:
-        return IngestConfig()
-    limit = raw["max_file_bytes"]
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        raise ConfigError("Invalid ingest.max_file_bytes: must be a positive integer")
-    return IngestConfig(max_file_bytes=limit)
+    kwargs: dict[str, int] = {}
+    for key in ("max_file_bytes", "max_image_bytes", "max_total_image_bytes"):
+        if key not in raw:
+            continue
+        limit = raw[key]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ConfigError(f"Invalid ingest.{key}: must be a positive integer")
+        kwargs[key] = limit
+    return IngestConfig(**kwargs)
 
 
 def _find_config_path(root: Path) -> Path | None:

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import base64
+import binascii
+from dataclasses import dataclass, field
 from datetime import datetime
+import errno
 import hashlib
 import ipaddress
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -13,19 +18,61 @@ import urllib.request
 from urllib.parse import urlparse
 
 from octopus_kb_compound import __version__
-from octopus_kb_compound.config import DEFAULT_MAX_FILE_BYTES
+from octopus_kb_compound.config import (
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_IMAGE_BYTES,
+    DEFAULT_MAX_TOTAL_IMAGE_BYTES,
+)
 from octopus_kb_compound.filenames import MAX_FILENAME_BYTES, cap_utf8_slug
 from octopus_kb_compound.frontmatter import render_frontmatter
+from octopus_kb_compound.links import parse_markdown_images
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import MANAGED_DIR, require_control_dir, require_safe_inplace_leaf
-from octopus_kb_compound.txn import guarded_replace
+from octopus_kb_compound.txn import guarded_replace, guarded_unlink
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
-_TRUNCATED_DATA_IMAGE_RE = re.compile(
-    r"\]\(data:image/[^;)\s]+;base64\.\.\.\)"
-)
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+_IMAGE_MIME_EXT: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "image/svg+xml": "svg",
+    "image/x-emf": "emf",
+    "image/x-wmf": "wmf",
+    "image/emf": "emf",
+    "image/wmf": "wmf",
+}
+_UNSUPPORTED_IMAGE_EXTS: frozenset[str] = frozenset({"emf", "wmf"})
+
+_LINK_ESCAPE_TABLE: dict[int, str] = {
+    ord("%"): "%25",
+    ord(" "): "%20",
+    ord("("): "%28",
+    ord(")"): "%29",
+    ord("<"): "%3C",
+    ord(">"): "%3E",
+    ord("\t"): "%09",
+    ord("\n"): "%0A",
+    ord("\r"): "%0D",
+}
+
+
+@dataclass(slots=True)
+class IngestResult:
+    path: Path
+    source_file: str | None = None
+    source_sha256: str | None = None
+    original_format: str | None = None
+    asset_count: int | None = None
+    images_dropped: int | str | None = None
+    images_unsupported: int = 0
+    warnings: list[str] = field(default_factory=list)
+    original_path: Path | None = None
 
 
 class OptionalDependencyMissing(RuntimeError):
@@ -122,8 +169,13 @@ def convert_file_to_markdown(
         ) from exc
 
     source_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    original_format = source_path.suffix.lstrip(".").lower()
     try:
-        result = MarkItDown().convert(str(source_path))
+        converter = MarkItDown()
+        if original_format == "docx":
+            result = converter.convert(str(source_path), keep_data_uris=True)
+        else:
+            result = converter.convert(str(source_path))
     except OptionalDependencyMissing:
         raise
     except Exception as exc:
@@ -137,9 +189,8 @@ def convert_file_to_markdown(
         ) from exc
     body = result.text_content
     title = _extract_title(body) or source_path.stem
-    original_format = source_path.suffix.lstrip(".").lower()
     if original_format == "docx":
-        images_dropped: int | str = len(_TRUNCATED_DATA_IMAGE_RE.findall(body))
+        images_dropped: int | str = 0
     else:
         images_dropped = "unknown"
     return body, {
@@ -153,7 +204,235 @@ def convert_file_to_markdown(
     }
 
 
-def generate_raw_page(
+def _escape_markdown_link_target(rel_posix: str) -> str:
+    """Escape ``%``, spaces, ``()``, and ``<>`` in a POSIX relative Markdown link target."""
+    return rel_posix.translate(_LINK_ESCAPE_TABLE)
+
+
+def _safe_source_basename(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    name = ntpath.basename(stripped.replace("\\", "/"))
+    return name or None
+
+
+def _lstat_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _read_regular_file_nofollow(path: Path, rel_label: str) -> bytes:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidateInputError(
+                f"control_tree_unsafe:{rel_label} (control_dir_symlink:{rel_label})"
+            ) from exc
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValidateInputError(f"control_tree_unsafe:{rel_label}")
+        if fst.st_nlink > 1:
+            raise ValidateInputError(f"control_tree_unsafe:{rel_label}:hardlink")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _cleanup_created_files(
+    created_files: list[tuple[Path, tuple[int, int] | None, str]],
+    created_dirs: list[Path],
+) -> None:
+    for file_path, dev_ino, sha_hex in reversed(created_files):
+        try:
+            if dev_ino is not None:
+                guarded_unlink(file_path, dev_ino, expected_sha=sha_hex)
+            else:
+                file_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for dir_path in reversed(created_dirs):
+        try:
+            dir_path.rmdir()
+        except OSError:
+            pass
+
+
+def _parse_base64_data_uri(target: str) -> tuple[str, str] | None:
+    """Return ``(mime, base64_payload)`` for ``data:<mime>[;...];base64,<payload>`` or ``None``."""
+    header, sep, payload = target.partition(",")
+    if not sep:
+        return None
+    if not header.lower().startswith("data:"):
+        return None
+    parts = header[5:].split(";")
+    if len(parts) < 2 or parts[-1].strip().lower() != "base64":
+        return None
+    mime = parts[0].strip().lower()
+    if not mime or any(ch.isspace() for ch in mime):
+        return None
+    return mime, payload
+
+
+def _validate_positive_limit(value: int | None, default: int, name: str) -> int:
+    limit = default if value is None else value
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValidateInputError(f"invalid_{name}:{limit!r}")
+    return limit
+
+
+def _extract_docx_images(
+    body: str,
+    *,
+    vault_root: Path,
+    page_path: Path,
+    doc_slug: str,
+    max_image_bytes: int,
+    max_total_image_bytes: int,
+) -> tuple[str, dict[str, bytes], int, int, list[str]]:
+    """Parse, validate, and rewrite DOCX ``data:`` image URIs.
+
+    Returns ``(rewritten_body, assets_by_filename, images_dropped, images_unsupported, warnings)``.
+    """
+    images = parse_markdown_images(body)
+    data_images = [img for img in images if img.target.strip().lower().startswith("data:")]
+    if not data_images:
+        return body, {}, 0, 0, []
+
+    warnings: list[str] = []
+    images_dropped = 0
+    total_bytes = 0
+    assets_by_filename: dict[str, bytes] = {}
+    unsupported_files: set[str] = set()
+    replacements: list[tuple[int, int, str]] = []
+
+    for img in data_images:
+        parsed_uri = _parse_base64_data_uri(img.target.strip())
+        if parsed_uri is None:
+            images_dropped += 1
+            warnings.append("warning: malformed image data URI in DOCX; replaced with placeholder")
+            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
+            continue
+        mime, payload = parsed_uri
+        if not payload:
+            images_dropped += 1
+            warnings.append(f"warning: empty base64 payload for image ({mime}); replaced with placeholder")
+            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
+            continue
+        try:
+            raw_bytes = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            images_dropped += 1
+            warnings.append(f"warning: invalid base64 payload for image ({mime}); replaced with placeholder")
+            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
+            continue
+        if not raw_bytes:
+            images_dropped += 1
+            warnings.append(f"warning: empty decoded image ({mime}); replaced with placeholder")
+            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
+            continue
+        if len(raw_bytes) > max_image_bytes:
+            images_dropped += 1
+            warnings.append(
+                f"warning: image ({mime}, {len(raw_bytes)} bytes) exceeds ingest.max_image_bytes "
+                f"({max_image_bytes} bytes); replaced with placeholder"
+            )
+            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
+            continue
+
+        ext = _IMAGE_MIME_EXT.get(mime)
+        unknown_mime = ext is None
+        if ext is None:
+            ext = "bin"
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        filename = f"{sha256_hex[:12]}.{ext}"
+
+        if filename not in assets_by_filename:
+            if total_bytes + len(raw_bytes) > max_total_image_bytes:
+                images_dropped += 1
+                warnings.append(
+                    f"warning: document total image bytes ({total_bytes + len(raw_bytes)}) exceed "
+                    f"ingest.max_total_image_bytes ({max_total_image_bytes} bytes); replaced with placeholder"
+                )
+                replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
+                continue
+            total_bytes += len(raw_bytes)
+            assets_by_filename[filename] = raw_bytes
+            if unknown_mime:
+                warnings.append(f"warning: unknown image MIME type {mime!r}; saved as {filename}")
+            if ext in _UNSUPPORTED_IMAGE_EXTS:
+                unsupported_files.add(filename)
+                warnings.append(
+                    f"warning: unsupported image format {mime!r} ({ext.upper()}); saved as {filename}"
+                )
+        elif assets_by_filename[filename] != raw_bytes:
+            raise ValidateInputError(
+                f"ingest_asset_conflict:raw/assets/{doc_slug}/{filename}"
+            )
+
+        asset_path = vault_root / "raw" / "assets" / doc_slug / filename
+        rel_posix = os.path.relpath(asset_path, page_path.parent).replace(os.sep, "/")
+        escaped_rel = _escape_markdown_link_target(rel_posix)
+        replacements.append((img.span[0], img.span[1], f"![{img.alt}]({escaped_rel}{img.title_part})"))
+
+    rewritten = body
+    for start, end, repl in reversed(replacements):
+        rewritten = rewritten[:start] + repl + rewritten[end:]
+
+    return rewritten, assets_by_filename, images_dropped, len(unsupported_files), warnings
+
+
+def _write_safe_asset_file(
+    vault_root: Path,
+    rel_parts: tuple[str, ...],
+    payload: bytes,
+    *,
+    base_dir: str = "raw",
+) -> tuple[Path, bool, tuple[int, int] | None, str]:
+    """Write ``payload`` exclusively inside ``vault_root / base_dir`` refusing links.
+
+    Returns ``(leaf_path, created_new, dev_ino, sha256_hex)``. Reuses an existing
+    identical regular file (``created_new=False``); refuses mismatched existing bytes.
+    """
+    leaf = require_safe_inplace_leaf(vault_root, *rel_parts, base_dir=base_dir)
+    rel_label = "/".join((base_dir, *rel_parts))
+    sha_hex = hashlib.sha256(payload).hexdigest()
+    outcome = guarded_replace(
+        leaf,
+        None,
+        payload,
+        temp_prefix=".okb-",
+        create_mode=0o666,
+    )
+    if outcome.ok:
+        return leaf, True, outcome.dev_ino, sha_hex
+    if outcome.reason == "target_already_exists":
+        leaf = require_safe_inplace_leaf(vault_root, *rel_parts, base_dir=base_dir)
+        existing_bytes = _read_regular_file_nofollow(leaf, rel_label)
+        if existing_bytes == payload:
+            return leaf, False, None, sha_hex
+        raise ValidateInputError(f"ingest_asset_conflict:{rel_label}")
+    raise ValidateInputError(f"ingest_asset_conflict:{rel_label}:{outcome.reason}")
+
+
+def _write_raw_page_with_result(
     body: str,
     metadata: dict[str, Any],
     dest_dir: Path,
@@ -161,7 +440,9 @@ def generate_raw_page(
     lang: str = "zh",
     tags: list[str] | None = None,
     vault: Path | None = None,
-) -> Path:
+    max_image_bytes: int | None = None,
+    max_total_image_bytes: int | None = None,
+) -> IngestResult:
     vault_root, rel_parts = _resolve_dest_parts(dest_dir, vault)
     if vault is not None and not vault_root.exists() and not vault_root.is_symlink():
         vault_root.mkdir(parents=True, exist_ok=True)
@@ -178,6 +459,53 @@ def generate_raw_page(
     else:
         full_slug = _raw_slug_from_url(metadata.get("source_url", "source"))
         title = cap_utf8_slug(full_slug, max_bytes=MAX_FILENAME_BYTES)
+
+    path = _resolve_unique_path(
+        vault_root.joinpath(*rel_parts), full_slug, vault=vault_root
+    )
+    final_stem = path.stem
+
+    original_format = metadata.get("original_format")
+    is_docx = isinstance(original_format, str) and original_format.lower() == "docx"
+
+    rewritten_body = body
+    assets_to_write: dict[str, bytes] = {}
+    asset_count: int | None = None
+    images_dropped: int | str | None = metadata.get("images_dropped")
+    images_unsupported = 0
+    warnings: list[str] = []
+
+    if is_docx:
+        per_image_limit = _validate_positive_limit(
+            max_image_bytes, DEFAULT_MAX_IMAGE_BYTES, "max_image_bytes"
+        )
+        total_image_limit = _validate_positive_limit(
+            max_total_image_bytes, DEFAULT_MAX_TOTAL_IMAGE_BYTES, "max_total_image_bytes"
+        )
+        (
+            rewritten_body,
+            assets_to_write,
+            docx_dropped,
+            images_unsupported,
+            warnings,
+        ) = _extract_docx_images(
+            body,
+            vault_root=vault_root,
+            page_path=path,
+            doc_slug=final_stem,
+            max_image_bytes=per_image_limit,
+            max_total_image_bytes=total_image_limit,
+        )
+        asset_count = len(assets_to_write)
+        images_dropped = docx_dropped
+    elif images_dropped == "unknown":
+        fmt = original_format or "file"
+        warnings.append(
+            f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)"
+        )
+
+    source_file = _safe_source_basename(metadata.get("source_file"))
+    source_sha256 = metadata.get("source_sha256")
     meta = PageMeta(
         title=title,
         page_type="raw_source",
@@ -185,32 +513,127 @@ def generate_raw_page(
         role="raw_source",
         layer="source",
         tags=tags or [],
-        summary=_first_paragraph(body),
+        summary=_first_paragraph(rewritten_body),
         source_url=metadata.get("source_url"),
-        source_file=metadata.get("source_file"),
-        source_sha256=metadata.get("source_sha256"),
-        original_format=metadata.get("original_format"),
+        source_file=source_file,
+        source_sha256=source_sha256,
+        original_format=original_format,
         ingest_method=metadata.get("ingest_method"),
-        images_dropped=metadata.get("images_dropped"),
+        asset_count=asset_count,
+        images_dropped=images_dropped,
+        images_unsupported=images_unsupported if images_unsupported > 0 else None,
         fetched_at=metadata.get("fetched_at"),
         converted_at=metadata.get("converted_at"),
     )
 
-    path = _resolve_unique_path(
-        vault_root.joinpath(*rel_parts), full_slug, vault=vault_root
+    created_files: list[tuple[Path, tuple[int, int] | None, str]] = []
+    created_dirs: list[Path] = []
+    try:
+        # Ordering & atomicity: write assets FIRST, then the raw page.
+        if assets_to_write:
+            assets_root = vault_root / "raw" / "assets"
+            doc_assets_dir = assets_root / final_stem
+            assets_root_existed = _lstat_exists(assets_root)
+            doc_assets_existed = _lstat_exists(doc_assets_dir)
+            require_control_dir(vault_root, "assets", final_stem, create=True, base_dir="raw")
+            if not assets_root_existed:
+                created_dirs.append(assets_root)
+            if not doc_assets_existed:
+                created_dirs.append(doc_assets_dir)
+
+            for filename, payload in assets_to_write.items():
+                leaf, created_new, dev_ino, sha_hex = _write_safe_asset_file(
+                    vault_root,
+                    ("assets", final_stem, filename),
+                    payload,
+                    base_dir="raw",
+                )
+                if created_new:
+                    created_files.append((leaf, dev_ino, sha_hex))
+
+        rendered_body = rewritten_body.rstrip()
+        content = (
+            f"{render_frontmatter(meta)}\n{rendered_body}\n"
+            if rendered_body
+            else f"{render_frontmatter(meta)}\n"
+        )
+        outcome = guarded_replace(
+            path,
+            None,
+            content.encode("utf-8"),
+            temp_prefix=".okb-",
+            create_mode=0o666,
+        )
+        if not outcome.ok:
+            raise ValidateInputError(f"ingest_destination_conflict:{path.name}:{outcome.reason}")
+    except BaseException:
+        _cleanup_created_files(created_files, created_dirs)
+        raise
+
+    return IngestResult(
+        path=path,
+        source_file=source_file,
+        source_sha256=source_sha256,
+        original_format=original_format,
+        asset_count=asset_count,
+        images_dropped=images_dropped,
+        images_unsupported=images_unsupported,
+        warnings=warnings,
     )
-    rendered_body = body.rstrip()
-    content = f"{render_frontmatter(meta)}\n{rendered_body}\n" if rendered_body else f"{render_frontmatter(meta)}\n"
-    outcome = guarded_replace(
-        path,
-        None,
-        content.encode("utf-8"),
-        temp_prefix=".okb-",
-        create_mode=0o666,
+
+
+def generate_raw_page(
+    body: str,
+    metadata: dict[str, Any],
+    dest_dir: Path,
+    *,
+    lang: str = "zh",
+    tags: list[str] | None = None,
+    vault: Path | None = None,
+    max_image_bytes: int | None = None,
+    max_total_image_bytes: int | None = None,
+) -> Path:
+    return _write_raw_page_with_result(
+        body,
+        metadata,
+        dest_dir,
+        lang=lang,
+        tags=tags,
+        vault=vault,
+        max_image_bytes=max_image_bytes,
+        max_total_image_bytes=max_total_image_bytes,
+    ).path
+
+
+def ingest_file(
+    file_path: str | Path,
+    vault: str | Path,
+    *,
+    dest_dir: Path | None = None,
+    lang: str = "zh",
+    tags: list[str] | None = None,
+    max_file_bytes: int | None = None,
+    max_image_bytes: int | None = None,
+    max_total_image_bytes: int | None = None,
+) -> IngestResult:
+    vault_path = Path(vault)
+    source_path = Path(file_path)
+    check_ingest_file_size(source_path, max_file_bytes=max_file_bytes)
+    body, metadata = convert_file_to_markdown(
+        str(source_path),
+        max_file_bytes=max_file_bytes,
     )
-    if not outcome.ok:
-        raise ValidateInputError(f"ingest_destination_conflict:{path.name}:{outcome.reason}")
-    return path
+    target_dir = dest_dir if dest_dir is not None else vault_path / "raw"
+    return _write_raw_page_with_result(
+        body,
+        metadata,
+        target_dir,
+        lang=lang,
+        tags=tags,
+        vault=vault_path,
+        max_image_bytes=max_image_bytes,
+        max_total_image_bytes=max_total_image_bytes,
+    )
 
 
 def _extract_title(body: str) -> str | None:

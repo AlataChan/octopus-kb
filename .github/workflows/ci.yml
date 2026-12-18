@@ -160,7 +160,7 @@ jobs:
           assert (vault / "raw" / "tiny.md").is_file()
 
           fixtures = Path("fixtures").resolve()
-          for docx_name in ("two.docx", "alt.docx"):
+          for docx_name, expected_alt in (("two.docx", ""), ("alt.docx", "Fig [1] chart")):
               docx_fixture = fixtures / docx_name
               proc = subprocess.run(
                   [kb_bin, "ingest-file", str(docx_fixture), "--vault", str(vault)],
@@ -168,12 +168,19 @@ jobs:
                   capture_output=True,
                   text=True,
               )
-              assert "images_dropped: 2" in proc.stdout, proc.stdout
-              assert proc.stderr.strip(), f"expected image-loss warning for {docx_name}"
+              assert "asset_count: 1" in proc.stdout, proc.stdout
+              assert "images_dropped: 0" in proc.stdout, proc.stdout
+              assert proc.stderr.strip() == "", f"unexpected warning for {docx_name}: {proc.stderr}"
               out_md = Path(proc.stdout.splitlines()[0].strip())
-              fm = yaml.safe_load(out_md.read_text(encoding="utf-8").split("---\n", 2)[1])
-              assert fm["images_dropped"] == 2
+              text = out_md.read_text(encoding="utf-8")
+              fm = yaml.safe_load(text.split("---\n", 2)[1])
+              assert fm["asset_count"] == 1
+              assert fm["images_dropped"] == 0
               assert fm["source_sha256"] == hashlib.sha256(docx_fixture.read_bytes()).hexdigest()
+              asset_file = vault / "raw" / "assets" / out_md.stem / "431ced6916a2.png"
+              assert asset_file.is_file()
+              assert hashlib.sha256(asset_file.read_bytes()).hexdigest()[:12] == "431ced6916a2"
+              assert text.count(f"![{expected_alt}](assets/{out_md.stem}/431ced6916a2.png)") == 2
 
           pdf_fixture = fixtures / "one.pdf"
           pdf_proc = subprocess.run(

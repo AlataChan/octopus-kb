@@ -57,6 +57,8 @@ def render_frontmatter(meta: PageMeta) -> str:
         data["original_format"] = meta.original_format
     if meta.ingest_method:
         data["ingest_method"] = meta.ingest_method
+    if meta.asset_count is not None and not isinstance(meta.asset_count, bool):
+        data["asset_count"] = int(meta.asset_count)
     if meta.images_dropped is not None:
         if isinstance(meta.images_dropped, bool):
             data["images_dropped"] = str(meta.images_dropped)
@@ -64,6 +66,12 @@ def render_frontmatter(meta: PageMeta) -> str:
             data["images_dropped"] = meta.images_dropped
         else:
             data["images_dropped"] = str(meta.images_dropped)
+    if (
+        meta.images_unsupported is not None
+        and not isinstance(meta.images_unsupported, bool)
+        and int(meta.images_unsupported) > 0
+    ):
+        data["images_unsupported"] = int(meta.images_unsupported)
     if meta.fetched_at:
         data["fetched_at"] = meta.fetched_at
     if meta.converted_at:

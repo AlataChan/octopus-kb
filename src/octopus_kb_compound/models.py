@@ -23,7 +23,9 @@ class PageMeta:
     source_sha256: str | None = None
     original_format: str | None = None
     ingest_method: str | None = None
+    asset_count: int | None = None
     images_dropped: int | str | None = None
+    images_unsupported: int | None = None
     fetched_at: str | None = None
     converted_at: str | None = None
     canonical_name: str | None = None

@@ -292,18 +292,14 @@ def _main(argv: list[str] | None = None) -> int:
 
         try:
             config = load_config(args.vault)
-            ingest.check_ingest_file_size(args.path, max_file_bytes=config.ingest.max_file_bytes)
-            body, metadata = ingest.convert_file_to_markdown(
-                str(args.path),
-                max_file_bytes=config.ingest.max_file_bytes,
-            )
-            output_path = ingest.generate_raw_page(
-                body,
-                metadata,
-                args.vault / "raw",
+            result = ingest.ingest_file(
+                args.path,
+                args.vault,
                 lang=args.lang,
                 tags=_parse_tags(args.tags),
-                vault=args.vault,
+                max_file_bytes=config.ingest.max_file_bytes,
+                max_image_bytes=config.ingest.max_image_bytes,
+                max_total_image_bytes=config.ingest.max_total_image_bytes,
             )
         except OptionalDependencyMissing as exc:
             print(str(exc), file=sys.stderr)
@@ -312,23 +308,17 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 2
 
-        print(output_path)
-        if metadata.get("source_sha256"):
-            print(f"source_sha256: {metadata['source_sha256']}")
-        images_dropped = metadata.get("images_dropped")
-        if images_dropped is not None:
-            print(f"images_dropped: {images_dropped}")
-            if images_dropped == "unknown":
-                fmt = metadata.get("original_format") or "file"
-                print(
-                    f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)",
-                    file=sys.stderr,
-                )
-            elif isinstance(images_dropped, int) and images_dropped > 0:
-                print(
-                    f"warning: {images_dropped} embedded image(s) dropped during DOCX conversion (images_dropped: {images_dropped})",
-                    file=sys.stderr,
-                )
+        print(result.path)
+        if result.source_sha256:
+            print(f"source_sha256: {result.source_sha256}")
+        if result.asset_count is not None:
+            print(f"asset_count: {result.asset_count}")
+        if result.images_unsupported > 0:
+            print(f"images_unsupported: {result.images_unsupported}")
+        if result.images_dropped is not None:
+            print(f"images_dropped: {result.images_dropped}")
+        for warning in result.warnings:
+            print(warning, file=sys.stderr)
         return 0
 
     if args.command == "ingest-envelope":
