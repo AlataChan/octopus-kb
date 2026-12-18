@@ -224,48 +224,76 @@ def _is_escaped(text: str, index: int) -> bool:
     return (backslashes % 2) == 1
 
 
-def _find_matching_bracket(masked: str, open_bracket: int) -> int:
-    """Find matching ``]`` for ``[`` at ``open_bracket``, allowing nested ``[...]``."""
-    depth = 0
-    pos = open_bracket
-    length = len(masked)
-    while pos < length:
+def _match_brackets_on_line(masked: str, line_start: int, line_end: int) -> dict[int, int]:
+    """Return ``{open_bracket_idx: close_bracket_idx}`` in a single O(L) stack pass."""
+    matches: dict[int, int] = {}
+    stack: list[int] = []
+    pos = line_start
+    while pos < line_end:
         ch = masked[pos]
-        if ch == "\\" and pos + 1 < length:
+        if ch == "\\" and pos + 1 < line_end:
             pos += 2
             continue
-        if ch == "\n":
-            return -1
         if ch == "[":
-            depth += 1
+            stack.append(pos)
         elif ch == "]":
-            depth -= 1
-            if depth == 0:
-                return pos
+            if stack:
+                matches[stack.pop()] = pos
         pos += 1
-    return -1
+    return matches
+
+
+def _match_parens_on_line(masked: str, line_start: int, line_end: int) -> dict[int, int]:
+    """Return ``{open_paren_idx: close_paren_idx}`` in a single O(L) stack pass (quote-free lines)."""
+    matches: dict[int, int] = {}
+    stack: list[int] = []
+    pos = line_start
+    while pos < line_end:
+        ch = masked[pos]
+        if ch == "\\" and pos + 1 < line_end:
+            pos += 2
+            continue
+        if ch == "\r":
+            stack.clear()
+        elif ch == "(":
+            stack.append(pos)
+        elif ch == ")":
+            if stack:
+                matches[stack.pop()] = pos
+        pos += 1
+    return matches
 
 
 def _parse_image_destination(
-    text: str, masked: str, open_paren: int
+    text: str,
+    masked: str,
+    open_paren: int,
+    line_end: int,
+    *,
+    paren_match: dict[int, int] | None,
+    last_close_paren: int,
+    last_close_angle: int,
 ) -> tuple[str, str, bool, int] | None:
-    """Parse ``(dest [title])`` starting at ``open_paren``.
+    """Parse ``(dest [title])`` starting at ``open_paren`` within ``[open_paren, line_end)``.
 
     Returns ``(target, title_part, is_angle_bracketed, close_paren_index)`` or ``None``.
     """
-    length = len(masked)
+    if last_close_paren <= open_paren:
+        return None
     pos = open_paren + 1
-    while pos < length and masked[pos] in (" ", "\t"):
+    while pos < line_end and masked[pos] in (" ", "\t"):
         pos += 1
-    if pos >= length:
+    if pos >= line_end:
         return None
 
     if masked[pos] == "<":
+        if last_close_angle <= pos:
+            return None
         dest_start = pos + 1
         cur = dest_start
-        while cur < length:
+        while cur < line_end:
             ch = masked[cur]
-            if ch == "\\" and cur + 1 < length:
+            if ch == "\\" and cur + 1 < line_end:
                 cur += 2
                 continue
             if ch in ("\n", "\r", "<"):
@@ -273,21 +301,21 @@ def _parse_image_destination(
             if ch == ">":
                 break
             cur += 1
-        if cur >= length or masked[cur] != ">":
+        if cur >= line_end or masked[cur] != ">":
             return None
         dest_end = cur
         after = cur + 1
         title_start = after
-        while after < length and masked[after] in (" ", "\t"):
+        while after < line_end and masked[after] in (" ", "\t"):
             after += 1
-        if after < length and masked[after] == ")":
+        if after < line_end and masked[after] == ")":
             return text[dest_start:dest_end], "", True, after
-        if after > title_start and after < length and masked[after] in ('"', "'"):
+        if after > title_start and after < line_end and masked[after] in ('"', "'"):
             quote = masked[after]
             qpos = after + 1
-            while qpos < length:
+            while qpos < line_end:
                 qch = masked[qpos]
-                if qch == "\\" and qpos + 1 < length:
+                if qch == "\\" and qpos + 1 < line_end:
                     qpos += 2
                     continue
                 if qch == "\n":
@@ -295,44 +323,51 @@ def _parse_image_destination(
                 if qch == quote:
                     break
                 qpos += 1
-            if qpos >= length or masked[qpos] != quote:
+            if qpos >= line_end or masked[qpos] != quote:
                 return None
             tail = qpos + 1
-            while tail < length and masked[tail] in (" ", "\t"):
+            while tail < line_end and masked[tail] in (" ", "\t"):
                 tail += 1
-            if tail < length and masked[tail] == ")":
-                return text[dest_start:dest_end], text[title_start:qpos + 1], True, tail
+            if tail < line_end and masked[tail] == ")":
+                return text[dest_start:dest_end], text[title_start : qpos + 1], True, tail
         return None
 
-    # Unbracketed destination: scan to matching ')' respecting escapes, nested (), and quoted titles
-    paren_depth = 1
-    cur = pos
-    in_quote: str | None = None
-    while cur < length:
-        ch = masked[cur]
-        if ch == "\\" and cur + 1 < length:
-            cur += 2
-            continue
-        if ch in ("\n", "\r"):
+    # Unbracketed destination: O(1) lookup via precomputed paren stack on quote-free lines;
+    # otherwise scan to matching ')' respecting escapes, nested (), and quoted titles.
+    if paren_match is not None:
+        matched_close = paren_match.get(open_paren)
+        if matched_close is None:
             return None
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
+        cur = matched_close
+    else:
+        paren_depth = 1
+        cur = pos
+        in_quote: str | None = None
+        while cur < line_end:
+            ch = masked[cur]
+            if ch == "\\" and cur + 1 < line_end:
+                cur += 2
+                continue
+            if ch in ("\n", "\r"):
+                return None
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                cur += 1
+                continue
+            if ch in ('"', "'") and cur > pos and masked[cur - 1] in (" ", "\t"):
+                in_quote = ch
+                cur += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+                if paren_depth == 0:
+                    break
             cur += 1
-            continue
-        if ch in ('"', "'") and cur > pos and masked[cur - 1] in (" ", "\t"):
-            in_quote = ch
-            cur += 1
-            continue
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            paren_depth -= 1
-            if paren_depth == 0:
-                break
-        cur += 1
-    if cur >= length or masked[cur] != ")":
-        return None
+        if cur >= line_end or masked[cur] != ")":
+            return None
 
     raw_inner = text[pos:cur]
     stripped_right = raw_inner.rstrip(" \t")
@@ -365,38 +400,66 @@ def parse_markdown_images(text: str) -> list[MarkdownImage]:
     """Parse inline Markdown images ``![alt](target [title])`` outside code blocks/spans."""
     masked = mask_markdown_code(text)
     images: list[MarkdownImage] = []
-    pos = 0
     length = len(masked)
-    while pos < length - 1:
-        bang = masked.find("![", pos)
-        if bang == -1:
+    line_start = 0
+    while line_start < length:
+        nl = masked.find("\n", line_start)
+        line_end = length if nl == -1 else nl
+        if line_end - line_start >= 4 and "![" in masked[line_start:line_end]:
+            bracket_match = _match_brackets_on_line(masked, line_start, line_end)
+            if bracket_match:
+                last_close_paren = masked.rfind(")", line_start, line_end)
+                if last_close_paren != -1:
+                    last_close_angle = masked.rfind(">", line_start, line_end)
+                    has_quotes = (
+                        masked.find('"', line_start, line_end) != -1
+                        or masked.find("'", line_start, line_end) != -1
+                    )
+                    paren_match = (
+                        None if has_quotes else _match_parens_on_line(masked, line_start, line_end)
+                    )
+                    pos = line_start
+                    while pos < line_end - 1:
+                        bang = masked.find("![", pos, line_end)
+                        if bang == -1:
+                            break
+                        if _is_escaped(masked, bang):
+                            pos = bang + 2
+                            continue
+                        close_bracket = bracket_match.get(bang + 1)
+                        if close_bracket is None:
+                            pos = bang + 2
+                            continue
+                        open_paren = close_bracket + 1
+                        if open_paren >= line_end or masked[open_paren] != "(":
+                            pos = close_bracket + 1
+                            continue
+                        parsed = _parse_image_destination(
+                            text,
+                            masked,
+                            open_paren,
+                            line_end,
+                            paren_match=paren_match,
+                            last_close_paren=last_close_paren,
+                            last_close_angle=last_close_angle,
+                        )
+                        if parsed is None:
+                            pos = open_paren + 1
+                            continue
+                        target, title_part, is_angle, close_paren = parsed
+                        images.append(
+                            MarkdownImage(
+                                alt=text[bang + 2 : close_bracket],
+                                target=target,
+                                title_part=title_part,
+                                is_angle_bracketed=is_angle,
+                                span=(bang, close_paren + 1),
+                            )
+                        )
+                        pos = close_paren + 1
+        if nl == -1:
             break
-        if _is_escaped(masked, bang):
-            pos = bang + 2
-            continue
-        close_bracket = _find_matching_bracket(masked, bang + 1)
-        if close_bracket == -1:
-            pos = bang + 2
-            continue
-        open_paren = close_bracket + 1
-        if open_paren >= length or masked[open_paren] != "(":
-            pos = close_bracket + 1
-            continue
-        parsed = _parse_image_destination(text, masked, open_paren)
-        if parsed is None:
-            pos = open_paren + 1
-            continue
-        target, title_part, is_angle, close_paren = parsed
-        images.append(
-            MarkdownImage(
-                alt=text[bang + 2 : close_bracket],
-                target=target,
-                title_part=title_part,
-                is_angle_bracketed=is_angle,
-                span=(bang, close_paren + 1),
-            )
-        )
-        pos = close_paren + 1
+        line_start = nl + 1
     return images
 
 

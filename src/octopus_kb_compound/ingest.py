@@ -32,7 +32,7 @@ from octopus_kb_compound.filenames import (
     has_overlong_path_component,
 )
 from octopus_kb_compound.frontmatter import render_frontmatter
-from octopus_kb_compound.links import parse_markdown_images
+from octopus_kb_compound.links import mask_markdown_code, parse_markdown_images
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.proposals import ValidateInputError
 from octopus_kb_compound.resolver import MANAGED_DIR, require_control_dir, require_safe_inplace_leaf
@@ -43,18 +43,41 @@ _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 _IMAGE_MIME_EXT: dict[str, str] = {
     "image/png": "png",
+    "image/x-png": "png",
     "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/pjpeg": "jpg",
     "image/gif": "gif",
     "image/webp": "webp",
     "image/bmp": "bmp",
+    "image/x-bmp": "bmp",
+    "image/x-ms-bmp": "bmp",
     "image/tiff": "tiff",
+    "image/tif": "tiff",
+    "image/x-tiff": "tiff",
     "image/svg+xml": "svg",
+    "image/x-icon": "ico",
+    "image/vnd.microsoft.icon": "ico",
+    "image/avif": "avif",
     "image/x-emf": "emf",
     "image/x-wmf": "wmf",
     "image/emf": "emf",
     "image/wmf": "wmf",
 }
 _UNSUPPORTED_IMAGE_EXTS: frozenset[str] = frozenset({"emf", "wmf"})
+
+# Strictly linear O(N) scan for data:<mime>[;params];base64,<payload> (or truncated ...).
+# Each ';' parameter branch is disjoint, so there is no exponential backtracking.
+_DATA_BASE64_URI_RE = re.compile(
+    r"data:([^;,\s)\"'>\]<]+/[^;,\s)\"'>\]<]+)"
+    r"(?:;[^;,\s)\"'>\]<]*)*"
+    r";base64(?:,([^\s)\"'>\]<]*)|(\.\.\.))",
+    re.IGNORECASE,
+)
+_DATA_IMAGE_BASE64_INVARIANT_RE = re.compile(
+    r"data:image/[^,\s)\"'>\]<]*;base64,",
+    re.IGNORECASE,
+)
 
 _LINK_ESCAPE_TABLE: dict[int, str] = {
     ord("%"): "%25",
@@ -390,6 +413,24 @@ def _validate_positive_limit(value: int | None, default: int, name: str) -> int:
     return limit
 
 
+def _max_base64_decoded_size(payload: str) -> int | None:
+    """Compute exact upper bound on strict base64 decoded byte length from encoded length & padding.
+
+    Returns ``None`` when ``payload`` is empty or its length is not a multiple of 4.
+    """
+    n = len(payload)
+    if n == 0 or (n % 4) != 0:
+        return None
+    if payload.endswith("=="):
+        pad = 2
+    elif payload.endswith("="):
+        pad = 1
+    else:
+        pad = 0
+    size = (n // 4) * 3 - pad
+    return size if size >= 0 else None
+
+
 def _extract_docx_images(
     body: str,
     *,
@@ -399,94 +440,194 @@ def _extract_docx_images(
     max_image_bytes: int,
     max_total_image_bytes: int,
 ) -> tuple[str, dict[str, bytes], int, int, list[str]]:
-    """Parse, validate, and rewrite DOCX ``data:`` image URIs.
+    """Find, bound, decode, deduplicate, and rewrite DOCX ``data:`` media URIs.
 
+    Uses a linear scan over code-masked output so converter media is processed
+    even when Markdown image syntax is unbalanced (e.g. ``[`` / ``]`` / ``\\`` in alt text).
     Returns ``(rewritten_body, assets_by_filename, images_dropped, images_unsupported, warnings)``.
     """
-    images = parse_markdown_images(body)
-    data_images = [img for img in images if img.target.strip().lower().startswith("data:")]
-    if not data_images:
+    masked = mask_markdown_code(body)
+    wf_images = [
+        img for img in parse_markdown_images(body) if img.target.strip().lower().startswith("data:")
+    ]
+    raw_uri_spans = [(m.start(), m.end()) for m in _DATA_BASE64_URI_RE.finditer(masked)]
+    if not wf_images and not raw_uri_spans:
         return body, {}, 0, 0, []
+
+    # Merge well-formed image links and standalone data-URI hits into one disjoint document-order list.
+    # Any raw URI match falling inside a well-formed image span is handled by that image hit
+    # (target URI directly, plus any pathological data URI inside its alt/title text).
+    hits: list[tuple[int, int, str, Any]] = []
+    wf_idx = 0
+    n_wf = len(wf_images)
+    for start, end in raw_uri_spans:
+        while wf_idx < n_wf and wf_images[wf_idx].span[1] <= start:
+            wf_idx += 1
+        if wf_idx < n_wf and wf_images[wf_idx].span[0] <= start and end <= wf_images[wf_idx].span[1]:
+            continue
+        hits.append((start, end, "uri", body[start:end]))
+    for img in wf_images:
+        hits.append((img.span[0], img.span[1], "image", img))
+    hits.sort(key=lambda item: item[0])
 
     warnings: list[str] = []
     images_dropped = 0
     total_bytes = 0
+    assets_by_sha256: dict[str, str] = {}
     assets_by_filename: dict[str, bytes] = {}
+    seen_payload_to_sha256: dict[str, str] = {}
     unsupported_files: set[str] = set()
     replacements: list[tuple[int, int, str]] = []
 
-    for img in data_images:
-        parsed_uri = _parse_base64_data_uri(img.target.strip())
+    def _escaped_rel_for_asset(filename: str) -> str:
+        asset_path = vault_root / "raw" / "assets" / doc_slug / filename
+        rel_posix = os.path.relpath(asset_path, page_path.parent).replace(os.sep, "/")
+        return _escape_markdown_link_target(rel_posix)
+
+    def _process_data_uri(raw_uri: str) -> str | None:
+        nonlocal images_dropped, total_bytes
+        parsed_uri = _parse_base64_data_uri(raw_uri)
         if parsed_uri is None:
             images_dropped += 1
             warnings.append("warning: malformed image data URI in DOCX; replaced with placeholder")
-            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
-            continue
+            return None
         mime, payload = parsed_uri
         if not payload:
             images_dropped += 1
-            warnings.append(f"warning: empty base64 payload for image ({mime}); replaced with placeholder")
-            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
-            continue
+            warnings.append(
+                f"warning: empty base64 payload for image ({mime}); replaced with placeholder"
+            )
+            return None
+
+        # Fast path: exact encoded payload already retained -> reuse without decoding or double-billing.
+        cached_sha = seen_payload_to_sha256.get(payload)
+        if cached_sha is not None:
+            return _escaped_rel_for_asset(assets_by_sha256[cached_sha])
+
+        # Bound maximum decoded size BEFORE allocating / calling base64.b64decode.
+        estimated_bytes = _max_base64_decoded_size(payload)
+        if estimated_bytes is None:
+            images_dropped += 1
+            warnings.append(
+                f"warning: invalid base64 payload for image ({mime}); replaced with placeholder"
+            )
+            return None
+        if estimated_bytes > max_image_bytes:
+            images_dropped += 1
+            warnings.append(
+                f"warning: image ({mime}, ~{estimated_bytes} bytes) exceeds ingest.max_image_bytes "
+                f"({max_image_bytes} bytes); replaced with placeholder"
+            )
+            return None
+        remaining_budget = max_total_image_bytes - total_bytes
+        if estimated_bytes > remaining_budget:
+            images_dropped += 1
+            warnings.append(
+                f"warning: document total image bytes ({total_bytes + estimated_bytes}) exceed "
+                f"ingest.max_total_image_bytes ({max_total_image_bytes} bytes); replaced with placeholder"
+            )
+            return None
+
         try:
             raw_bytes = base64.b64decode(payload, validate=True)
         except (binascii.Error, ValueError):
             images_dropped += 1
-            warnings.append(f"warning: invalid base64 payload for image ({mime}); replaced with placeholder")
-            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
-            continue
+            warnings.append(
+                f"warning: invalid base64 payload for image ({mime}); replaced with placeholder"
+            )
+            return None
         if not raw_bytes:
             images_dropped += 1
-            warnings.append(f"warning: empty decoded image ({mime}); replaced with placeholder")
-            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
-            continue
+            warnings.append(
+                f"warning: empty decoded image ({mime}); replaced with placeholder"
+            )
+            return None
         if len(raw_bytes) > max_image_bytes:
             images_dropped += 1
             warnings.append(
                 f"warning: image ({mime}, {len(raw_bytes)} bytes) exceeds ingest.max_image_bytes "
                 f"({max_image_bytes} bytes); replaced with placeholder"
             )
-            replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
-            continue
+            return None
+
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        existing_filename = assets_by_sha256.get(sha256_hex)
+        if existing_filename is not None:
+            seen_payload_to_sha256[payload] = sha256_hex
+            return _escaped_rel_for_asset(existing_filename)
+
+        if total_bytes + len(raw_bytes) > max_total_image_bytes:
+            images_dropped += 1
+            warnings.append(
+                f"warning: document total image bytes ({total_bytes + len(raw_bytes)}) exceed "
+                f"ingest.max_total_image_bytes ({max_total_image_bytes} bytes); replaced with placeholder"
+            )
+            return None
 
         ext = _IMAGE_MIME_EXT.get(mime)
         unknown_mime = ext is None
         if ext is None:
             ext = "bin"
-        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
         filename = f"{sha256_hex[:12]}.{ext}"
+        if filename in assets_by_filename and assets_by_filename[filename] != raw_bytes:
+            raise ValidateInputError(f"ingest_asset_conflict:raw/assets/{doc_slug}/{filename}")
 
-        if filename not in assets_by_filename:
-            if total_bytes + len(raw_bytes) > max_total_image_bytes:
-                images_dropped += 1
-                warnings.append(
-                    f"warning: document total image bytes ({total_bytes + len(raw_bytes)}) exceed "
-                    f"ingest.max_total_image_bytes ({max_total_image_bytes} bytes); replaced with placeholder"
-                )
-                replacements.append((img.span[0], img.span[1], f"![{img.alt}](#image-unavailable)"))
-                continue
-            total_bytes += len(raw_bytes)
-            assets_by_filename[filename] = raw_bytes
-            if unknown_mime:
-                warnings.append(f"warning: unknown image MIME type {mime!r}; saved as {filename}")
-            if ext in _UNSUPPORTED_IMAGE_EXTS:
-                unsupported_files.add(filename)
-                warnings.append(
-                    f"warning: unsupported image format {mime!r} ({ext.upper()}); saved as {filename}"
-                )
-        elif assets_by_filename[filename] != raw_bytes:
-            raise ValidateInputError(
-                f"ingest_asset_conflict:raw/assets/{doc_slug}/{filename}"
+        total_bytes += len(raw_bytes)
+        assets_by_sha256[sha256_hex] = filename
+        assets_by_filename[filename] = raw_bytes
+        seen_payload_to_sha256[payload] = sha256_hex
+        if unknown_mime:
+            warnings.append(f"warning: unknown image MIME type {mime!r}; saved as {filename}")
+        if ext in _UNSUPPORTED_IMAGE_EXTS:
+            unsupported_files.add(filename)
+            warnings.append(
+                f"warning: unsupported image format {mime!r} ({ext.upper()}); saved as {filename}"
             )
+        return _escaped_rel_for_asset(filename)
 
-        asset_path = vault_root / "raw" / "assets" / doc_slug / filename
-        rel_posix = os.path.relpath(asset_path, page_path.parent).replace(os.sep, "/")
-        escaped_rel = _escape_markdown_link_target(rel_posix)
-        replacements.append((img.span[0], img.span[1], f"![{img.alt}]({escaped_rel}{img.title_part})"))
+    def _rewrite_fragment_uris(fragment: str) -> str:
+        if "data:" not in fragment.lower():
+            return fragment
+        frag_masked = mask_markdown_code(fragment)
+        frag_repls: list[tuple[int, int, str]] = []
+        for match in _DATA_BASE64_URI_RE.finditer(frag_masked):
+            resolved_ref = _process_data_uri(fragment[match.start() : match.end()])
+            frag_repls.append(
+                (match.start(), match.end(), resolved_ref if resolved_ref is not None else "#image-unavailable")
+            )
+        if not frag_repls:
+            return fragment
+        out = fragment
+        for s_idx, e_idx, repl in reversed(frag_repls):
+            out = out[:s_idx] + repl + out[e_idx:]
+        return out
+
+    for start, end, kind, obj in hits:
+        if kind == "image":
+            img = obj
+            cleaned_alt = _rewrite_fragment_uris(img.alt)
+            resolved_ref = _process_data_uri(img.target.strip())
+            if resolved_ref is None:
+                replacements.append((start, end, f"![{cleaned_alt}](#image-unavailable)"))
+            else:
+                cleaned_title = _rewrite_fragment_uris(img.title_part)
+                replacements.append((start, end, f"![{cleaned_alt}]({resolved_ref}{cleaned_title})"))
+        else:
+            resolved_ref = _process_data_uri(obj)
+            replacements.append(
+                (start, end, resolved_ref if resolved_ref is not None else "#image-unavailable")
+            )
 
     rewritten = body
     for start, end, repl in reversed(replacements):
         rewritten = rewritten[:start] + repl + rewritten[end:]
+
+    masked_after = mask_markdown_code(rewritten)
+    if (
+        _DATA_IMAGE_BASE64_INVARIANT_RE.search(masked_after) is not None
+        or _DATA_BASE64_URI_RE.search(masked_after) is not None
+    ):
+        raise AssertionError("ingest_invariant_violated:data_base64_image_uri_remaining")
 
     return rewritten, assets_by_filename, images_dropped, len(unsupported_files), warnings
 
@@ -594,6 +735,11 @@ def _write_raw_page_with_result(
             )
             asset_count = len(assets_to_write)
             images_dropped = docx_dropped
+            if (
+                _DATA_IMAGE_BASE64_INVARIANT_RE.search(title) is not None
+                or _DATA_BASE64_URI_RE.search(title) is not None
+            ):
+                title = _extract_title(rewritten_body) or final_stem
         elif images_dropped == "unknown":
             fmt = original_format or "file"
             warnings.append(
@@ -680,6 +826,10 @@ def _write_raw_page_with_result(
                 if rendered_body
                 else f"{render_frontmatter(meta)}\n"
             )
+            if is_docx:
+                masked_final = mask_markdown_code(content)
+                if _DATA_IMAGE_BASE64_INVARIANT_RE.search(masked_final) is not None:
+                    raise AssertionError("ingest_invariant_violated:data_base64_image_uri_remaining")
             page_create_attempted = True
             outcome = guarded_replace(
                 path,

@@ -549,3 +549,158 @@ def test_i1_programmatic_docx_with_jpeg_and_emf_end_to_end(tmp_path: Path, capsy
     assert f"![Photo](assets/real-media/{jpeg_sha12}.jpg)" in text
     assert f"![Vector EMF](assets/real-media/{_EMF_SHA12}.emf)" in text
 
+
+@pytest.mark.parametrize(
+    ("mime", "payload", "ext"),
+    [("image/png", _PNG_BYTES, "png"), ("image/svg+xml", _SVG_BYTES, "svg")],
+)
+@pytest.mark.parametrize("alt", ["[diagram", "caption]", "end\\"])
+def test_e3_real_docx_unbalanced_alt_over_limit_and_preserved(
+    tmp_path: Path, mime: str, payload: bytes, ext: str, alt: str
+):
+    docx_path = _write_docx_with_images(
+        tmp_path / "sample.docx",
+        heading="Image",
+        images=[(f"figure.{ext}", mime, payload, alt)],
+    )
+
+    # Over-limit cap: data URI MUST be removed, counted as dropped, with warning
+    v_cap = _seed(tmp_path / "v_cap")
+    res_cap = ingest.ingest_file(docx_path, v_cap, max_image_bytes=2)
+    cap_text = res_cap.path.read_text(encoding="utf-8")
+    assert f"data:{mime};base64," not in cap_text
+    assert "#image-unavailable" in cap_text
+    assert res_cap.images_dropped == 1
+    assert res_cap.asset_count == 0
+    assert res_cap.warnings
+
+    # Default limits: asset preserved and URI replaced cleanly
+    v_ok = _seed(tmp_path / "v_ok")
+    res_ok = ingest.ingest_file(docx_path, v_ok)
+    ok_text = res_ok.path.read_text(encoding="utf-8")
+    sha12 = hashlib.sha256(payload).hexdigest()[:12]
+    assert f"data:{mime};base64," not in ok_text
+    assert f"assets/image/{sha12}.{ext}" in ok_text
+    assert res_ok.asset_count == 1
+    assert res_ok.images_dropped == 0
+    assert (v_ok / "raw" / "assets" / "image" / f"{sha12}.{ext}").read_bytes() == payload
+
+
+def test_e3_pre_decode_bounds_skip_b64decode_for_per_image_and_remaining_budget(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    big_payload = base64.b64encode(b"x" * 1_048_576).decode("ascii")
+    with patch.object(ingest.base64, "b64decode", wraps=base64.b64decode) as decode_spy:
+        res = ingest._write_raw_page_with_result(
+            f"![figure](data:image/png;base64,{big_payload})",
+            {"original_format": "docx", "title": "Limit"},
+            vault / "raw",
+            vault=vault,
+            max_image_bytes=2,
+        )
+        assert decode_spy.call_count == 0
+    assert res.images_dropped == 1
+    assert res.asset_count == 0
+    assert "data:image/png;base64," not in res.path.read_text(encoding="utf-8")
+
+    # Second distinct image exceeding remaining document budget is also skipped BEFORE decode
+    img1 = b"A" * 50
+    img2 = b"B" * 40
+    b64_1 = base64.b64encode(img1).decode("ascii")
+    b64_2 = base64.b64encode(img2).decode("ascii")
+    body = f"![one](data:image/png;base64,{b64_1})\n\n![two](data:image/png;base64,{b64_2})\n"
+    with patch.object(ingest.base64, "b64decode", wraps=base64.b64decode) as decode_spy2:
+        res2 = ingest._write_raw_page_with_result(
+            body,
+            {"original_format": "docx", "title": "Budget"},
+            vault / "raw",
+            vault=vault,
+            max_image_bytes=100,
+            max_total_image_bytes=60,
+        )
+        assert decode_spy2.call_count == 1
+    assert res2.asset_count == 1
+    assert res2.images_dropped == 1
+    assert "![two](#image-unavailable)" in res2.path.read_text(encoding="utf-8")
+
+
+def test_e3_same_bytes_other_mime_deduped_and_billed_once_with_canonical_ext(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    png_b64 = base64.b64encode(_PNG_BYTES).decode("ascii")
+    body = f"![](data:image/png;base64,{png_b64}) ![](data:image/x-png;base64,{png_b64})"
+
+    r1 = ingest._write_raw_page_with_result(
+        body, {"original_format": "docx", "title": "Dup"}, vault / "raw", vault=vault
+    )
+    assert r1.asset_count == 1
+    assert r1.images_dropped == 0
+    assert sorted(p.name for p in (vault / "raw" / "assets" / "dup").iterdir()) == [
+        f"{_PNG_SHA12}.png"
+    ]
+
+    # Budget equal to exactly one image retains BOTH placements
+    r2 = ingest._write_raw_page_with_result(
+        body,
+        {"original_format": "docx", "title": "Dup"},
+        vault / "raw",
+        vault=vault,
+        max_total_image_bytes=len(_PNG_BYTES),
+    )
+    assert r2.asset_count == 1
+    assert r2.images_dropped == 0
+    _, r2_body = parse_document(r2.path.read_text(encoding="utf-8"))
+    assert r2_body.count(f"assets/dup-2/{_PNG_SHA12}.png") == 2
+
+    # First occurrence image/pjpeg -> canonical .jpg, second image/jpeg reuses it
+    jpg_bytes = b"\xff\xd8\xff\xe0canonical-jpg"
+    jpg_b64 = base64.b64encode(jpg_bytes).decode("ascii")
+    jpg_sha12 = hashlib.sha256(jpg_bytes).hexdigest()[:12]
+    r3 = ingest._write_raw_page_with_result(
+        f"![](data:image/pjpeg;base64,{jpg_b64}) ![](data:image/jpeg;base64,{jpg_b64})",
+        {"original_format": "docx", "title": "JpegAlias"},
+        vault / "raw",
+        vault=vault,
+        max_total_image_bytes=len(jpg_bytes),
+    )
+    assert r3.asset_count == 1
+    assert r3.images_dropped == 0
+    assert (vault / "raw" / "assets" / "jpegalias" / f"{jpg_sha12}.jpg").read_bytes() == jpg_bytes
+
+
+def test_e3_bare_and_html_data_uris_replaced_uri_only_and_code_examples_preserved(tmp_path: Path):
+    vault = _seed(tmp_path / "vault")
+    body = (
+        "# Code And Raw URIs\n\n"
+        f'<img src="data:image/png;base64,{_PNG_B64}">\n\n'
+        f"Bare bad: data:image/png;base64,!!!invalid!!!\n\n"
+        f"Inline code kept: `![code](data:image/png;base64,{_PNG_B64})`\n\n"
+        "```markdown\n"
+        f"![fenced](data:image/png;base64,{_PNG_B64})\n"
+        "```\n"
+    )
+    res = ingest._write_raw_page_with_result(
+        body, {"original_format": "docx", "title": "Code And Raw URIs"}, vault / "raw", vault=vault
+    )
+    text = res.path.read_text(encoding="utf-8")
+    assert res.asset_count == 1
+    assert res.images_dropped == 1
+    assert f'<img src="assets/code-and-raw-uris/{_PNG_SHA12}.png">' in text
+    assert "Bare bad: #image-unavailable" in text
+    # Code examples stay verbatim
+    assert f"`![code](data:image/png;base64,{_PNG_B64})`" in text
+    assert f"![fenced](data:image/png;base64,{_PNG_B64})" in text
+
+
+def test_s11_parse_markdown_images_4000_unmatched_openers_under_0_05s():
+    from time import perf_counter
+    from octopus_kb_compound.links import parse_markdown_images
+
+    for pattern in ("![" * 4000, "![a](" * 4000, "![a](" * 4000 + ")"):
+        t0 = perf_counter()
+        res = parse_markdown_images(pattern)
+        elapsed = perf_counter() - t0
+        assert elapsed < 0.05, f"parse_markdown_images took {elapsed:.4f}s (expected < 0.05s)"
+        if pattern.endswith(")"):
+            assert len(res) == 1
+        else:
+            assert res == []
+
