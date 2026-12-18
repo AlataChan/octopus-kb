@@ -5,8 +5,9 @@ from typing import Any
 
 from octopus_kb_compound.apply import validate_proposal_file
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.config import load_config
 from octopus_kb_compound.envelope import ingest_envelope as _ingest_envelope
-from octopus_kb_compound.export import _edges, _nodes
+from octopus_kb_compound.export import _edges, _nodes, export_wiki_pages
 from octopus_kb_compound.ingest import generate_raw_page
 from octopus_kb_compound.links import build_alias_index
 from octopus_kb_compound.lookup import lookup_term
@@ -31,6 +32,16 @@ def export_graph(vault: str | Path) -> dict[str, Any]:
         "edges": _edges(pages, aliases, node_ids),
         "provenance": {page.path: store.provenance_for(page.path) for page in pages},
     }
+
+
+def export_wiki(vault: str | Path, out_dir: str | Path) -> dict[str, Any]:
+    root = resolve_vault(vault)
+    config = load_config(root)
+    return export_wiki_pages(
+        root,
+        out_dir,
+        asset_base_url=config.export.asset_base_url,
+    ).to_dict()
 
 
 def retrieve_bundle(

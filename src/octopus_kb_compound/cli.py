@@ -15,7 +15,7 @@ from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.envelope import ingest_envelope
-from octopus_kb_compound.export import export_graph_artifacts
+from octopus_kb_compound.export import export_graph_artifacts, export_wiki_pages
 from octopus_kb_compound.frontmatter import (
     FrontmatterError,
     has_frontmatter_delimiter,
@@ -122,6 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser = subparsers.add_parser("export-graph", help="Export graph-aware JSON artifacts for retrieval systems.")
     export_parser.add_argument("vault", type=Path)
     export_parser.add_argument("--out", required=True, type=Path)
+
+    export_wiki_parser = subparsers.add_parser(
+        "export-wiki",
+        help="Export a copy of wiki/**.md, optionally rewriting image links to export.asset_base_url.",
+    )
+    export_wiki_parser.add_argument("--vault", required=True, type=Path)
+    export_wiki_parser.add_argument("--out", required=True, type=Path)
 
     validate_frontmatter_parser = subparsers.add_parser(
         "validate-frontmatter",
@@ -422,6 +429,32 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         print(args.out)
+        return 0
+
+    if args.command == "export-wiki":
+        rc = _validate_vault_dir(args.vault)
+        if rc is not None:
+            return rc
+        try:
+            config = load_config(args.vault)
+            result = export_wiki_pages(
+                args.vault,
+                args.out,
+                asset_base_url=config.export.asset_base_url,
+            )
+        except (ConfigError, ValidateInputError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(result.out_dir)
+        print(f"pages_exported: {result.pages_exported}")
+        print(f"links_rewritten: {result.links_rewritten}")
+        if result.note:
+            print(f"note: {result.note}")
+        for warning in result.warnings:
+            print(warning, file=sys.stderr)
         return 0
 
     if args.command == "validate-frontmatter":
