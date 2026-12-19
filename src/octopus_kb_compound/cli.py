@@ -414,7 +414,7 @@ def _main(argv: list[str] | None = None) -> int:
             return rc
         report = inspect_vault_for_migration(args.vault)
         print(render_migration_report(report))
-        return 2 if report.parse_failures else 0
+        return 2 if (report.parse_failures or report.inspection_failures) else 0
 
     if args.command == "normalize-vault":
         rc = _validate_vault_dir(args.vault)
@@ -434,7 +434,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         print(render_migration_report(report))
-        return 2 if report.parse_failures else 0
+        return 2 if (report.parse_failures or report.inspection_failures) else 0
 
     if args.command == "export-graph":
         rc = _validate_vault_dir(args.vault)
