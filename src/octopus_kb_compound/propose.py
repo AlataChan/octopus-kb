@@ -706,13 +706,19 @@ def _source_requires_lineage(root: Path, canonical: str | None) -> bool:
     if canonical.startswith(".octopus-kb/part-propose/"):
         digest = Path(canonical).name.removesuffix(".md")
         has_staged = _staged_part_evidence_exists(root, digest)
-        binding = trusted_part_binding(root, canonical)
+        try:
+            binding = trusted_part_binding(root, canonical)
+        except UnicodeDecodeError as exc:
+            raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
         if has_staged and binding is None:
             raise ProposeRuntimeError(
                 f"staging_unreadable: staged record for {digest} has no trusted binding"
             )
         return binding is not None
-    return trusted_part_binding(root, canonical) is not None
+    try:
+        return trusted_part_binding(root, canonical) is not None
+    except UnicodeDecodeError as exc:
+        raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
 
 
 def _stamp_proposal(
@@ -764,6 +770,8 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
         binding = trusted_part_binding(root, relpath, proposed=part)
     except PartBindingError as exc:
         raise ProposeInputError(exc.reason) from exc
+    except UnicodeDecodeError as exc:
+        raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
     if has_staged and binding is None:
         raise ProposeRuntimeError(
             f"staging_unreadable: staged record for {claimed} has no trusted binding"
