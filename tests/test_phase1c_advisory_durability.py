@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 
@@ -34,15 +33,20 @@ def world(tmp_path, monkeypatch):
     return vault, private
 
 
+def _dir_ident(path) -> tuple[int, int]:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino)
+
+
 def test_new_revision_ancestors_are_fsynced_before_the_pointer(world, monkeypatch):
     vault, private = world
-    order: list[tuple[str, str]] = []
+    order: list[tuple[str, object]] = []
     real_fsync = os.fsync
     real_replace = os.replace
 
     def spy_fsync(fd):
-        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
-        order.append(("fsync", raw.split(b"\x00", 1)[0].decode("utf-8")))
+        st = os.fstat(fd)
+        order.append(("fsync", (st.st_dev, st.st_ino)))
         return real_fsync(fd)
 
     def spy_replace(src, dst):
@@ -55,10 +59,10 @@ def test_new_revision_ancestors_are_fsynced_before_the_pointer(world, monkeypatc
     logical = published["logical_document_id"]
     replace_at = next(
         index
-        for index, (kind, path) in enumerate(order)
-        if kind == "replace" and path.endswith(f"/{logical}")
+        for index, (kind, target) in enumerate(order)
+        if kind == "replace" and isinstance(target, str) and target.endswith(f"/{logical}")
     )
-    fsynced = {path for kind, path in order[:replace_at] if kind == "fsync"}
-    assert str(vault / ".octopus-kb" / "revisions") in fsynced
-    assert str(vault / ".octopus-kb") in fsynced
-    assert str(vault) in fsynced
+    fsynced = {ident for kind, ident in order[:replace_at] if kind == "fsync"}
+    assert _dir_ident(vault / ".octopus-kb" / "revisions") in fsynced
+    assert _dir_ident(vault / ".octopus-kb") in fsynced
+    assert _dir_ident(vault) in fsynced
