@@ -470,3 +470,45 @@ def test_r4_unreadable_ordinary_file_is_failed_inspection_not_skip_and_keeps_dry
     assert "inspection_failure\tA.md" in out_dry
     assert "missing_frontmatter\tB.md" in out_dry
     assert "skipped_file\tlink.md" in out_dry
+
+
+def test_r3_later_backup_failure_unwinds_previously_published_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v, a = _vault(tmp_path)
+    b = v / "B.md"
+    b.write_text("Second original", encoding="utf-8")
+    real_replace = m.guarded_replace
+
+    def _fail_second_backup(path: Path, expected, data, *args, **kwargs):
+        if expected == "absent" and path.name == "B.md" and ".octopus-kb-migration" in path.parts:
+            raise _eio()
+        return real_replace(path, expected, data, *args, **kwargs)
+
+    monkeypatch.setattr(m, "guarded_replace", _fail_second_backup)
+    with pytest.raises(OSError, match="synthetic failure"):
+        m.normalize_vault(v, apply=True, in_place=True)
+
+    assert a.read_text(encoding="utf-8") == "Original"
+    assert b.read_text(encoding="utf-8") == "Second original"
+
+
+def test_r3_ensure_exact_mode_failure_after_publish_unwinds_published_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v, a = _vault(tmp_path)
+    real_ensure = m._ensure_exact_mode
+    failed = {"hit": False}
+
+    def _fail_on_live_a(path: Path, *args, **kwargs):
+        if path == a and not failed["hit"]:
+            failed["hit"] = True
+            raise _eio()
+        return real_ensure(path, *args, **kwargs)
+
+    monkeypatch.setattr(m, "_ensure_exact_mode", _fail_on_live_a)
+    with pytest.raises(OSError, match="synthetic failure"):
+        m.normalize_vault(v, apply=True, in_place=True)
+
+    assert failed["hit"]
+    assert a.read_text(encoding="utf-8") == "Original"

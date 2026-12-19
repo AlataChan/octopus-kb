@@ -286,10 +286,13 @@ def _walk_safe_dir(root: Path, rel_dir: Path, *, create: bool, checked: set[Path
         try:
             st = os.lstat(cur)
         except FileNotFoundError:
-            if create:
+            if not create:
+                break
+            try:
                 os.mkdir(cur)
                 continue
-            break
+            except FileExistsError:
+                st = os.lstat(cur)
         except OSError as exc:
             raise MigrationBoundaryError(
                 f"migration_unsafe_ancestor:{rel_acc.as_posix()}: {exc}"
