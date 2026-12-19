@@ -21,6 +21,10 @@ DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 DEFAULT_MAX_TOTAL_IMAGE_BYTES = 200 * 1024 * 1024
 DEFAULT_MAX_CATALOG_BYTES = 32 * 1024
+DEFAULT_SEND_TEMPERATURE = True
+DEFAULT_JSON_MODE = "json_object"
+DEFAULT_MAX_OUTPUT_TOKENS = 4000
+_VALID_JSON_MODES = frozenset({"json_object", "none"})
 
 
 class ConfigError(Exception):
@@ -78,6 +82,9 @@ class Profile(BaseModel):
     api_key: str | None = None
     timeout: int = 60
     max_retries: int = 2
+    send_temperature: bool = DEFAULT_SEND_TEMPERATURE
+    json_mode: str = DEFAULT_JSON_MODE
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
 
     def as_client_kwargs(self) -> dict:
         return {
@@ -95,6 +102,30 @@ class _ProfileConfig(BaseModel):
     api_key_env: str | None = None
     timeout: int = 60
     max_retries: int = 2
+    send_temperature: bool = DEFAULT_SEND_TEMPERATURE
+    json_mode: str = DEFAULT_JSON_MODE
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def _validate_profile_request_settings(name: str, value: dict) -> None:
+    if "send_temperature" in value:
+        send_temp = value["send_temperature"]
+        if not isinstance(send_temp, bool):
+            raise ConfigError(
+                f"Invalid LLM profile '{name}' send_temperature: must be a boolean"
+            )
+    if "json_mode" in value:
+        json_mode = value["json_mode"]
+        if not isinstance(json_mode, str) or json_mode not in _VALID_JSON_MODES:
+            raise ConfigError(
+                f"Invalid LLM profile '{name}' json_mode: must be 'json_object' or 'none'"
+            )
+    if "max_output_tokens" in value:
+        max_out = value["max_output_tokens"]
+        if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0:
+            raise ConfigError(
+                f"Invalid LLM profile '{name}' max_output_tokens: must be a positive integer"
+            )
 
 
 class Config:
@@ -129,6 +160,9 @@ class Config:
             api_key=api_key or None,
             timeout=raw.timeout,
             max_retries=raw.max_retries,
+            send_temperature=raw.send_temperature,
+            json_mode=raw.json_mode,
+            max_output_tokens=raw.max_output_tokens,
         )
 
 
@@ -161,6 +195,8 @@ def load_config(vault_root: str | Path) -> Config:
     for name, value in profiles_raw.items():
         if isinstance(value, dict) and "text_f4" in value:
             raise ConfigError(f"LLM profile '{name}': set text_f4 in OCTOPUS_KB_MODEL_POLICY")
+        if isinstance(value, dict):
+            _validate_profile_request_settings(name, value)
         try:
             cfg = _ProfileConfig.model_validate(value)
         except ValidationError as exc:

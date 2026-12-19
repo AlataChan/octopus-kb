@@ -18,7 +18,13 @@ from typing import Any
 
 from octopus_kb_compound import txn
 from octopus_kb_compound.catalog import build_wiki_catalog
-from octopus_kb_compound.config import ConfigError, load_config
+from octopus_kb_compound.config import (
+    DEFAULT_JSON_MODE,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_SEND_TEMPERATURE,
+    ConfigError,
+    load_config,
+)
 from octopus_kb_compound.profile import ProfileError
 from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
@@ -70,6 +76,7 @@ from octopus_kb_compound.llm import (
     LLMError,
     LLMInvalidOutputError,
     LLMNetworkError,
+    LLMOutputTruncatedError,
     LLMRateLimitError,
 )
 from octopus_kb_compound.proposals import (
@@ -260,6 +267,9 @@ def propose_from_raw(
                 prompt_segments=prompt_segments,
                 budget=budget,
                 policy=policy,
+                send_temperature=profile.send_temperature,
+                json_mode=profile.json_mode,
+                max_output_tokens=profile.max_output_tokens,
             )
         except LLMError as exc:
             raise ProposeRuntimeError(str(exc)) from None
@@ -809,6 +819,36 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
     )
 
 
+def _identity_response_format(
+    *,
+    send_temperature: bool,
+    json_mode: str,
+    max_output_tokens: int,
+) -> dict[str, Any]:
+    """Return the identity object passed to ``controls.request_digest``.
+
+    Default settings keep the exact legacy ``{"type": "json_object"}`` shape so
+    saved replies and proposal IDs stay valid without touching ``controls.py``.
+    Non-default settings are included injectively so replies never replay across them.
+    """
+    if (
+        send_temperature == DEFAULT_SEND_TEMPERATURE
+        and json_mode == DEFAULT_JSON_MODE
+        and max_output_tokens == DEFAULT_MAX_OUTPUT_TOKENS
+    ):
+        return {"type": "json_object"}
+    ident: dict[str, Any] = {}
+    if json_mode == "json_object":
+        ident["type"] = "json_object"
+    else:
+        ident["json_mode"] = json_mode
+    if send_temperature != DEFAULT_SEND_TEMPERATURE:
+        ident["send_temperature"] = send_temperature
+    if max_output_tokens != DEFAULT_MAX_OUTPUT_TOKENS:
+        ident["max_output_tokens"] = max_output_tokens
+    return ident
+
+
 def _request_proposal_json(
     client: ChatClient,
     prompt: str,
@@ -827,6 +867,9 @@ def _request_proposal_json(
     prompt_segments: tuple[str, str, str] | None = None,
     budget=None,
     policy=None,
+    send_temperature: bool = DEFAULT_SEND_TEMPERATURE,
+    json_mode: str = DEFAULT_JSON_MODE,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> tuple[Any, str, str, bool, int, str, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
@@ -838,7 +881,12 @@ def _request_proposal_json(
             raise ProposeInputError(str(exc)) from None
     last_body_len = 0
     last_body_sha = hashlib.sha256(b"").hexdigest()
-    response_format = {"type": "json_object"}
+    response_format = _identity_response_format(
+        send_temperature=send_temperature,
+        json_mode=json_mode,
+        max_output_tokens=max_output_tokens,
+    )
+    wire_response_format = {"type": "json_object"} if json_mode == "json_object" else None
     store = InterpretationStore(vault)
     large_warned = [False]
     display_path = raw_rel_path or provenance
@@ -856,6 +904,10 @@ def _request_proposal_json(
             model=model,
             profile_name=profile_name,
             response_format=response_format,
+            wire_response_format=wire_response_format,
+            send_temperature=send_temperature,
+            json_mode=json_mode,
+            max_output_tokens=max_output_tokens,
             source_path=provenance,
             source_sha256=source_sha256,
             raw_body=raw_body,
@@ -917,6 +969,9 @@ def _request_proposal_json(
     raise ProposeRuntimeError("LLM returned non-JSON output")
 
 
+_UNSET = object()
+
+
 def _controlled_send(
     client: ChatClient,
     messages: list[dict],
@@ -939,6 +994,10 @@ def _controlled_send(
     catalog_text: str = "",
     max_catalog_bytes: int = 0,
     prompt_segments: tuple[str, str, str] | None = None,
+    wire_response_format: Any = _UNSET,
+    send_temperature: bool = DEFAULT_SEND_TEMPERATURE,
+    json_mode: str = DEFAULT_JSON_MODE,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> _Send:
     base = _bind_request(
         policy,
@@ -1035,18 +1094,23 @@ def _controlled_send(
             diagnostic=detail,
             message=detail,
         )
+    accounted_schema = (
+        ({"type": "json_object"} if json_mode == "json_object" else None)
+        if wire_response_format is _UNSET
+        else wire_response_format
+    )
     measured = accounted_input(
         [item["content"] for item in redacted],
-        response_format,
+        accounted_schema,
         [],
         decision.accounting or {},
     )
-    output_allowance = 4000
+    output_allowance = max_output_tokens
     reservation = Reservation(calls=1, input_tokens=measured, output_tokens=output_allowance, images=0)
     request = ChatRequest(
         messages=redacted,
-        json_object=True,
-        temperature=0.1,
+        json_object=(json_mode == "json_object"),
+        temperature=(0.1 if send_temperature else None),
         max_tokens=output_allowance,
     )
     attempts = client.max_retries + 1
@@ -1098,6 +1162,20 @@ def _controlled_send(
                 body_length=exc.body_length,
                 body_sha256=exc.body_sha256,
             )
+        except LLMOutputTruncatedError as exc:
+            budget.settle(reservation, _observed_usage(exc, reservation))
+            safe_profile = safe_diag(profile_name, limit=128)
+            raise LLMOutputTruncatedError(
+                f"LLM response was cut off at max_output_tokens ({output_allowance}); "
+                f"raise max_output_tokens under [llm.profiles.{safe_profile}] in .octopus-kb/config.toml",
+                status_code=exc.status_code,
+                content_type=exc.content_type,
+                body_length=exc.body_length,
+                body_sha256=exc.body_sha256,
+                max_tokens=output_allowance,
+                input_tokens=exc.input_tokens,
+                output_tokens=exc.output_tokens,
+            ) from None
         except (LLMRateLimitError, LLMNetworkError) as exc:
             budget.settle(reservation, None, timeout=True)
             last_error = exc

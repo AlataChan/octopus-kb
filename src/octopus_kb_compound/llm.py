@@ -39,7 +39,7 @@ _sleep = time.sleep
 class ChatRequest(BaseModel):
     messages: list[dict]
     json_object: bool = False
-    temperature: float = 0.1
+    temperature: float | None = 0.1
     max_tokens: int = 2000
 
 
@@ -126,6 +126,33 @@ class LLMRateLimitError(LLMError):
 
 class LLMInvalidOutputError(LLMError):
     """JSON mode was requested but the model response was not JSON."""
+
+
+class LLMOutputTruncatedError(LLMError):
+    """Model response was cut off at max_tokens (finish_reason == 'length')."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        content_type: str | None = None,
+        body_length: int | None = None,
+        body_sha256: str | None = None,
+        max_tokens: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status_code,
+            content_type=content_type,
+            body_length=body_length,
+            body_sha256=body_sha256,
+        )
+        self.max_tokens = max_tokens
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 class LLMCredentialLeakError(LLMError):
@@ -440,9 +467,10 @@ class ChatClient:
             body: dict[str, Any] = {
                 "model": self.default_model,
                 "messages": _scrub_messages(req.messages, known),
-                "temperature": req.temperature,
-                "max_tokens": req.max_tokens,
             }
+            if req.temperature is not None:
+                body["temperature"] = req.temperature
+            body["max_tokens"] = req.max_tokens
             if req.json_object:
                 body["response_format"] = {"type": "json_object"}
             response = self._send_with_retries(
@@ -470,6 +498,19 @@ class ChatClient:
                     status_code=200,
                     body_length=len(raw_bytes),
                     body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                ) from None
+            if parsed.finish_reason == "length":
+                raw_bytes = parsed.content.encode("utf-8")
+                raise LLMOutputTruncatedError(
+                    f"LLM response was cut off at max_output_tokens ({req.max_tokens}); "
+                    "raise max_output_tokens under [llm.profiles.<name>] in .octopus-kb/config.toml",
+                    status_code=200,
+                    content_type="application/json",
+                    body_length=len(raw_bytes),
+                    body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                    max_tokens=req.max_tokens,
+                    input_tokens=parsed.input_tokens,
+                    output_tokens=parsed.output_tokens,
                 ) from None
             if invalid_json:
                 raw_bytes = parsed.content.encode("utf-8")

@@ -190,11 +190,22 @@ api_key_env = "DEEPSEEK_API_KEY"
 
 [llm.profiles.cloud-strong]
 base_url = "https://api.anthropic.com/v1"
-model = "claude-haiku-4-5"
+model = "claude-sonnet-5-5"
 api_key_env = "ANTHROPIC_API_KEY"
+send_temperature = false
+json_mode = "none"
+max_output_tokens = 16000
+timeout = 300
 ```
 
 Override per-call: `octopus-kb propose raw/foo.md --vault . --profile cloud-cheap`.
+
+Optional per-profile request settings under `[llm.profiles.*]`:
+- `send_temperature` (boolean, default `true`): set `false` to omit `temperature` (required by models such as Claude 4.7+ that reject low temperatures).
+- `json_mode` (`"json_object"` or `"none"`, default `"json_object"`): set `"none"` to omit `response_format` for endpoints that reject `json_object`; replies are still validated strictly as raw JSON without stripping Markdown fences.
+- `max_output_tokens` (positive integer, default `4000`): sets `max_tokens` and the output budget reservation; if a provider returns `finish_reason: "length"`, `propose` exits with a one-line truncation error explaining how to raise it.
+
+Non-default values are part of the stored request identity so replies are not reused across settings; defaults keep existing saved replies and proposal IDs valid.
 
 Loopback endpoints (`localhost`, `127.0.0.1`, `[::1]`) ignore environment proxy variables (`trust_env=False`) so local prompts never leak to an HTTP/SOCKS proxy. Non-loopback endpoints use `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (including SOCKS via `httpx[socks]`), and proxy setup failures report a single-line credential-free error with exit `1`.
 
@@ -217,6 +228,18 @@ export OCTOPUS_KB_MODEL_POLICY='{
       "name": "local-large",
       "base_url": "http://localhost:11434/v1",
       "model": "qwen2.5:32b-instruct",
+      "accounting": {
+        "byte_bounded": true,
+        "per_message_overhead": 8,
+        "per_request_overhead": 16,
+        "image_cost": 1105,
+        "max_image_dimension": 2048
+      }
+    },
+    {
+      "name": "cloud-strong",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-sonnet-5-5",
       "accounting": {
         "byte_bounded": true,
         "per_message_overhead": 8,
