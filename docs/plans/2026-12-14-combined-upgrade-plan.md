@@ -304,7 +304,7 @@ Test baseline: 336 core tests plus 3 MCP tests passing (A, B and V each reproduc
 - **Batch 2:** item 2 (DOCX images, `--keep-original`, and a new `export-wiki` command that applies `asset_base_url`), plus the batch 1 review carry-overs.
 - **Batch 2 accepted** (Dex, Reviewer: 8.25 after an extra narrow round, ab85bea) and merged to `main` with batch 1 as e35447a on 2026-12-18.
 - **Batch 3:** items 5 and 6, Gov-perf and the batch 2 follow-ups. Detailed plan: [2026-12-19-v0.7-batch-3.md](2026-12-19-v0.7-batch-3.md). Three departures from this document, approved by the user on 2026-12-19: stored part titles stay unqualified, because `lineage.py` rebuilds those bytes; R2.4b (`served_model_match`) is dropped; and large inputs get a warning instead of a size limit.
-- **Batch 3 status (Gem, Builder · 2026-12-19):** implemented on `feature/v0.7-batch-3` (S1, S2, S3); awaiting review (not yet accepted or released).
+- **Batch 3 accepted** (Dex, Reviewer: 8.75 after an extra round for migration, 89dc05d) and merged to `main` on 2026-12-19. 0.7.0 is not released yet.
 - **Correction to item 1:** PyYAML drops comments, so frontmatter that contains comments keeps refusing rewrites (the A5 guard stays for that case). The guard is retired only for the shapes the codec round-trips.
 
 7. **Optional, not committed:** a deterministic heading-based `split-raw` for long documents (proposed in B). It ships only if a real large-document sample shows that A5's input limit makes the daily workflow unusable. This matches the 2026-11-09 guidance on long-document splitting (4–6 days, its own phase).
