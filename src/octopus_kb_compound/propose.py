@@ -175,8 +175,15 @@ def propose_from_raw(
     prompt_template = prompt_bytes.decode("utf-8")
 
     source_provenance = provenance or raw_rel_path
+    lineage_required = _require_lineage or _source_requires_lineage(root, raw_rel_path, canonical)
     max_catalog_bytes = config.propose.max_catalog_bytes
     with secret_scope((profile.api_key,)):
+        _assert_local_fields_credential_free(
+            source_path=raw_rel_path,
+            provenance=source_provenance,
+            profile_name=profile_key,
+            model=profile.model,
+        )
         try:
             budget = load_budget()
             policy = load_policy()
@@ -288,15 +295,6 @@ def propose_from_raw(
                         root, winner_text, parsed=_UNPARSED, **stamp_kwargs
                     )
                 from_store = True
-                if not replayed:
-                    store.record_attempt(
-                        response_key,
-                        provenance=source_provenance,
-                        request_digest_hex=attempt_digest,
-                        attempt=producing_attempt,
-                        served_model=served_model,
-                        reason="accepted",
-                    )
             else:
                 # Step 6.3: no winner — compare candidate with any saved proposal before publish.
                 if existing_present:
@@ -321,15 +319,15 @@ def propose_from_raw(
                         root, stored, parsed=_UNPARSED, **stamp_kwargs
                     )
                     from_store = True
-                if not replayed:
-                    store.record_attempt(
-                        response_key,
-                        provenance=source_provenance,
-                        request_digest_hex=attempt_digest,
-                        attempt=producing_attempt,
-                        served_model=served_model,
-                        reason="accepted",
-                    )
+            if not replayed:
+                store.record_attempt(
+                    response_key,
+                    provenance=source_provenance,
+                    request_digest_hex=attempt_digest,
+                    attempt=producing_attempt,
+                    served_model=served_model,
+                    reason="accepted",
+                )
 
             # Step 6.4: compare selected reply with saved proposal; reuse or save fresh UTC time.
             if existing_present:
@@ -346,27 +344,12 @@ def propose_from_raw(
                 selected["created_at"] = _now_utc_iso()
                 error_paths = validate_proposal_error_paths(selected, check_formats=True)
                 if error_paths:
-                    raw_out_bytes = normalized_reply.encode("utf-8")
-                    _write_rejection(
-                        root,
-                        "schema_invalid",
-                        {
-                            "reason": "schema_invalid",
-                            "status_code": 200,
-                            "content_type": "application/json",
-                            "byte_length": len(raw_out_bytes),
-                            "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
-                            "error_paths": error_paths,
-                        },
-                    )
+                    _reject_schema_invalid(root, normalized_reply.encode("utf-8"), error_paths)
                     raise ProposeRuntimeError("proposal schema invalid")
                 saved = save_proposal(selected, root)
                 final_proposal = selected
 
             # Step 6.5: write lineage from the saved proposal on every path, including reuse.
-            lineage_required = _lineage_is_required(
-                root, final_proposal, bound_part=_require_lineage
-            )
             lineage_path = write_lineage(root, final_proposal)
             if lineage_required and lineage_path is None:
                 raise ProposeRuntimeError(
@@ -386,8 +369,33 @@ _IGNORED_BOOKKEEPING_FIELDS = frozenset({"id", "created_at", "source", "produced
 LARGE_SOURCE_WARNING_BYTES = 128 * 1024
 
 
+class _DuplicateJsonKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys at any nesting level."""
+
+
 def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _assert_local_fields_credential_free(
+    *,
+    source_path: str,
+    provenance: str,
+    profile_name: str,
+    model: str,
+) -> None:
+    for field_name, field_value in (
+        ("source_path", source_path),
+        ("provenance", provenance),
+        ("profile_name", profile_name),
+        ("model", model),
+    ):
+        try:
+            assert_no_active_secret(field_value)
+        except ActiveSecretLeakError:
+            raise ProposeInputError(
+                f"local_field_contains_credential: {field_name} contains an active credential"
+            ) from None
 
 
 def _reject_credential_leak(vault: Path, byte_length: int, sha256_hex: str) -> None:
@@ -400,6 +408,45 @@ def _reject_credential_leak(vault: Path, byte_length: int, sha256_hex: str) -> N
             "sha256": sha256_hex,
         },
     )
+
+
+def _reject_duplicate_json_key(vault: Path, byte_length: int, sha256_hex: str) -> None:
+    _write_rejection(
+        vault,
+        "duplicate_json_key",
+        {
+            "reason": "duplicate_json_key",
+            "byte_length": byte_length,
+            "sha256": sha256_hex,
+        },
+    )
+
+
+def _decode_json_strict_keys(raw_text: str) -> Any:
+    """Decode JSON rejecting duplicate keys at every nesting level.
+
+    Inspects every decoded key and value (including shadowed duplicates) for active
+    credentials before raising ``_DuplicateJsonKeyError``.
+    """
+    seen_values: list[Any] = []
+    has_dup = False
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal has_dup
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            seen_values.append(key)
+            seen_values.append(value)
+            if key in obj:
+                has_dup = True
+            obj[key] = value
+        return obj
+
+    decoded = json.loads(raw_text, object_pairs_hook=_pairs_hook)
+    if has_dup:
+        assert_no_active_secret(raw_text, seen_values)
+        raise _DuplicateJsonKeyError("duplicate_json_key")
+    return decoded
 
 
 def _reject_schema_invalid(root: Path, raw_out_bytes: bytes, error_paths: list[str]) -> None:
@@ -429,17 +476,28 @@ def _validate_selected_proposal(
     model: str,
     prompt_sha: str,
 ) -> tuple[dict[str, Any], list[Any], str]:
+    raw_out_bytes = raw_response.encode("utf-8")
+    raw_out_sha = hashlib.sha256(raw_out_bytes).hexdigest()
     decoded = parsed
     if decoded is _UNPARSED:
         try:
-            decoded = json.loads(raw_response)
+            decoded = _decode_json_strict_keys(raw_response)
+        except ActiveSecretLeakError:
+            _reject_credential_leak(root, len(raw_out_bytes), raw_out_sha)
+            raise ProposeRuntimeError(
+                "model_output_contains_credential: model response contained an active credential"
+            ) from None
+        except _DuplicateJsonKeyError:
+            _reject_duplicate_json_key(root, len(raw_out_bytes), raw_out_sha)
+            raise ProposeRuntimeError(
+                "duplicate_json_key: model response contained duplicate JSON keys"
+            ) from None
         except (ValueError, RecursionError):
             decoded = _UNPARSED
-    raw_out_bytes = raw_response.encode("utf-8")
     try:
         assert_no_active_secret(raw_response, None if decoded is _UNPARSED else decoded)
     except ActiveSecretLeakError:
-        _reject_credential_leak(root, len(raw_out_bytes), hashlib.sha256(raw_out_bytes).hexdigest())
+        _reject_credential_leak(root, len(raw_out_bytes), raw_out_sha)
         raise ProposeRuntimeError(
             "model_output_contains_credential: model response contained an active credential"
         ) from None
@@ -483,6 +541,14 @@ def _validate_selected_proposal(
         raise ProposeRuntimeError("proposal schema invalid")
 
     normalized_reply = json.dumps({"operations": stamped_ops}, ensure_ascii=False, sort_keys=True)
+    try:
+        assert_no_active_secret(normalized_reply, candidate)
+    except ActiveSecretLeakError:
+        norm_bytes = normalized_reply.encode("utf-8")
+        _reject_credential_leak(root, len(norm_bytes), hashlib.sha256(norm_bytes).hexdigest())
+        raise ProposeRuntimeError(
+            "model_output_contains_credential: normalized proposal contained an active credential"
+        ) from None
     return candidate, raw_ops, normalized_reply
 
 
@@ -551,20 +617,92 @@ def _load_existing_proposal(root: Path, proposal_id: str) -> tuple[dict[str, Any
     return (parsed if isinstance(parsed, dict) else None), True
 
 
+def _staged_part_evidence_exists(root: Path, digest: str) -> bool:
+    """Strictly check whether ``.octopus-kb/staging/*/*/<digest>.json`` exists.
+
+    Returns ``False`` only when ``.octopus-kb/staging`` is absent or every directory
+    along depth 0/1/2 was enumerated cleanly with no matching record. Any ``OSError``
+    while checking directories or opening a matching record raises ``ProposeRuntimeError``.
+    """
+    if not digest:
+        return False
+    staging = root / ".octopus-kb" / "staging"
+    try:
+        st = os.lstat(staging)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+
+    target_name = f"{digest}.json"
+    found_any = False
+    try:
+        with os.scandir(staging) as it_l1:
+            l1_entries = list(it_l1)
+    except OSError as exc:
+        raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+
+    for l1 in l1_entries:
+        try:
+            st1 = l1.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+        if not stat.S_ISDIR(st1.st_mode):
+            continue
+        try:
+            with os.scandir(l1.path) as it_l2:
+                l2_entries = list(it_l2)
+        except OSError as exc:
+            raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+        for l2 in l2_entries:
+            try:
+                st2 = l2.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+            if not stat.S_ISDIR(st2.st_mode):
+                continue
+            candidate = Path(l2.path) / target_name
+            try:
+                cst = os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+            if not stat.S_ISREG(cst.st_mode):
+                raise ProposeRuntimeError(
+                    f"staging_unreadable: non-regular staging record {candidate.name}"
+                )
+            try:
+                with open(candidate, "rb") as fh:
+                    fh.read(1)
+            except OSError as exc:
+                raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+            found_any = True
+    return found_any
+
+
+def _source_requires_lineage(root: Path, raw_rel_path: str, canonical: str | None) -> bool:
+    if canonical is None:
+        return False
+    if is_revision_tree(canonical):
+        return True
+    if canonical.startswith(".octopus-kb/part-propose/"):
+        digest = Path(canonical).name.removesuffix(".md")
+        if _staged_part_evidence_exists(root, digest):
+            return True
+    return trusted_part_binding(root, canonical) is not None
+
+
 def _lineage_is_required(root: Path, proposal: dict[str, Any], *, bound_part: bool) -> bool:
     if bound_part:
         return True
-    staging = root / ".octopus-kb" / "staging"
     for item in proposal_sources(proposal):
         managed = managed_source(root, item["path"])
         if managed is None:
             continue
-        if is_revision_tree(managed):
-            return True
-        if trusted_part_binding(root, managed) is not None:
-            return True
-        digest = Path(managed).name.removesuffix(".md")
-        if digest and staging.is_dir() and any(staging.glob(f"*/*/{digest}.json")):
+        if _source_requires_lineage(root, item["path"], managed):
             return True
     return False
 
@@ -613,6 +751,7 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
     if not isinstance(claimed, str) or not _PART_DIGEST_RE.fullmatch(claimed):
         raise ProposeInputError("part_digest_mismatch")
     relpath = f".octopus-kb/part-propose/{claimed}.md"
+    has_staged = _staged_part_evidence_exists(root, claimed)
     try:
         binding = trusted_part_binding(root, relpath, proposed=part)
     except PartBindingError as exc:
@@ -646,7 +785,7 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
         root,
         profile_name=profile_name,
         provenance=provenance,
-        _require_lineage=binding is not None,
+        _require_lineage=(binding is not None or has_staged),
     )
 
 
@@ -710,8 +849,20 @@ def _request_proposal_json(
             return _UNPARSED, sent.content, sent.key, True, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
         parsed = _UNPARSED
         if sent.content:
+            raw_bytes = sent.content.encode("utf-8")
+            raw_sha_hex = hashlib.sha256(raw_bytes).hexdigest()
             try:
-                parsed = json.loads(sent.content)
+                parsed = _decode_json_strict_keys(sent.content)
+            except ActiveSecretLeakError:
+                _reject_credential_leak(vault, len(raw_bytes), raw_sha_hex)
+                raise ProposeRuntimeError(
+                    "model_output_contains_credential: model response contained an active credential"
+                ) from None
+            except _DuplicateJsonKeyError:
+                _reject_duplicate_json_key(vault, len(raw_bytes), raw_sha_hex)
+                raise ProposeRuntimeError(
+                    "duplicate_json_key: model response contained duplicate JSON keys"
+                ) from None
             except (ValueError, RecursionError):
                 pass
         if parsed is not _UNPARSED:
@@ -833,10 +984,16 @@ def _controlled_send(
         prompt_segments=prompt_segments,
     )
     if not lines_ok:
-        detail = (
-            f"redaction_changes_lines: source line count changed from {expected_lines} to {actual_lines}; "
-            "source_span line numbers would not match the original file"
-        )
+        if actual_lines is None:
+            detail = (
+                "redaction_changes_lines: source boundary in redacted prompt could not be verified; "
+                "source_span line numbers may not match the original file"
+            )
+        else:
+            detail = (
+                f"redaction_changes_lines: source line count changed from {expected_lines} to {actual_lines}; "
+                "source_span line numbers would not match the original file"
+            )
         _defer(
             vault,
             "redaction_changes_lines",
@@ -1117,7 +1274,7 @@ def _check_redaction_line_preservation(
     max_catalog_bytes: int,
     redacted_messages: list[dict],
     prompt_segments: tuple[str, str, str] | None,
-) -> tuple[bool, int, int, bool, int]:
+) -> tuple[bool, int, int | None, bool, int]:
     expected_lines = len(raw_body.splitlines())
     if prompt_segments is not None and redacted_messages:
         part0, part1, part2 = prompt_segments
@@ -1127,7 +1284,7 @@ def _check_redaction_line_preservation(
             texts=[raw_body, catalog_text, part0, part1, part2],
         )
         if not check.allowed:
-            return False, expected_lines, -1, True, 0
+            return False, expected_lines, None, True, 0
         r_raw, r_cat, r_p0, r_p1, r_p2 = check.texts
         raw_lines = len(r_raw.splitlines())
         cat_bytes = len(r_cat.encode("utf-8"))
@@ -1146,10 +1303,10 @@ def _check_redaction_line_preservation(
             transmitted_raw = final_msg[len(r_p0) : len(final_msg) - len(tail)]
             actual_lines = len(transmitted_raw.splitlines())
             return actual_lines == expected_lines, expected_lines, actual_lines, cat_ok, cat_bytes
-        return False, expected_lines, -1, cat_ok, cat_bytes
+        return False, expected_lines, None, cat_ok, cat_bytes
     check = policy.apply(endpoint=endpoint, model=model, texts=[raw_body, catalog_text])
     if not check.allowed:
-        return False, expected_lines, -1, True, 0
+        return False, expected_lines, None, True, 0
     r_raw, r_cat = check.texts
     actual_lines = len(r_raw.splitlines())
     cat_bytes = len(r_cat.encode("utf-8"))
@@ -1185,10 +1342,12 @@ def _render_prompt_segments(
     if len(raw_split) == 2:
         cat_split = re.split(r"\{\{\s*existing_catalog\s*\}\}", raw_split[1], maxsplit=1)
         if len(cat_split) == 2:
+            raw_body = values.get("raw_body", "")
+            sep = "\n" if (raw_body and not raw_body.endswith("\n")) else ""
             part0 = _render_template(raw_split[0], values)
-            part1 = _render_template(cat_split[0], values)
+            part1 = sep + _render_template(cat_split[0], values)
             part2 = _render_template(cat_split[1], values)
-            full = part0 + values.get("raw_body", "") + part1 + values.get("existing_catalog", "") + part2
+            full = part0 + raw_body + part1 + values.get("existing_catalog", "") + part2
             return full, (part0, part1, part2)
     return _render_template(template, values), None
 
