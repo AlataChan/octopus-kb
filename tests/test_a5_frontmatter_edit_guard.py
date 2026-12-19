@@ -69,7 +69,45 @@ def _assert_deferred_and_unchanged(vault: Path, page_rel: str, content: str, cas
     assert page.read_bytes() == before
 
 
-def test_v_probe_c3_inline_aliases_tags_and_unindented_list_deferred_unchanged(tmp_path):
+def _assert_applied_losslessly(
+    vault: Path,
+    page_rel: str,
+    content: str,
+    case_id: str,
+    *,
+    alias: str = "RAG Ops",
+    expected_aliases: list[str],
+    check_tags: list[str] | None = None,
+) -> None:
+    page = vault / page_rel
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text(content, encoding="utf-8")
+    had_bom = content.startswith("\ufeff")
+    before_fm = _extract_fm_baseloader(content[1:] if had_bom else content)
+    before_body = (content[1:] if had_bom else content).split("---\n", 2)[2]
+
+    p_path = _alias_prop(vault, page_rel, alias, f"p-{case_id}")
+    dry = validate_proposal_file(p_path, vault, apply=False)
+    assert dry.status == "pass", f"{case_id}: expected pass on dry validate, got {dry}"
+
+    applied = validate_proposal_file(p_path, vault, apply=True)
+    assert applied.status == "applied", f"{case_id}: expected applied, got {applied}"
+
+    after_text = page.read_text(encoding="utf-8")
+    assert after_text.startswith("\ufeff") == had_bom
+    after_fm = _extract_fm_baseloader(after_text[1:] if had_bom else after_text)
+    after_body = (after_text[1:] if had_bom else after_text).split("---\n", 2)[2]
+
+    assert after_fm["aliases"] == expected_aliases
+    assert {k: v for k, v in after_fm.items() if k != "aliases"} == {
+        k: v for k, v in before_fm.items() if k != "aliases"
+    }
+    if check_tags is not None:
+        assert after_fm["tags"] == check_tags and isinstance(after_fm["tags"], list)
+    assert after_body == before_body
+
+
+def test_v_probe_c3_inline_aliases_tags_and_unindented_list_apply_losslessly(tmp_path):
     vault = _seed_with_raw(tmp_path, "c3")
     inline_page = (
         "---\n"
@@ -84,31 +122,45 @@ def test_v_probe_c3_inline_aliases_tags_and_unindented_list_deferred_unchanged(t
         "---\n"
         "text\n"
     )
-    _assert_deferred_and_unchanged(vault, "wiki/inline.md", inline_page, "c3-inline")
+    _assert_applied_losslessly(
+        vault,
+        "wiki/inline.md",
+        inline_page,
+        "c3-inline",
+        expected_aliases=["检索增强生成", "Retrieval-Augmented Generation", "RAG Ops"],
+        check_tags=["ai", "rag"],
+    )
 
     zero_indent_page = (
         "---\n"
-        "title: RAG\n"
+        "title: Zero\n"
         "type: concept\n"
         "lang: en\n"
         "role: concept\n"
         "layer: wiki\n"
-        "summary: RAG\n"
+        "summary: Zero\n"
         "aliases:\n"
         "- First\n"
         "- Second\n"
         "---\n"
         "text\n"
     )
-    _assert_deferred_and_unchanged(vault, "wiki/zero.md", zero_indent_page, "c3-zero")
+    _assert_applied_losslessly(
+        vault,
+        "wiki/zero.md",
+        zero_indent_page,
+        "c3-zero",
+        alias="Zero Ops",
+        expected_aliases=["First", "Second", "Zero Ops"],
+    )
 
 
-def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
+def test_f6_round_trippable_constructs_apply_and_comments_remain_deferred(tmp_path):
     vault = _seed_with_raw(tmp_path, "f6")
-    constructs = {
+    round_trippable = {
         "four-space-list": (
             "---\n"
-            "title: RAG\n"
+            "title: FourSpace\n"
             "type: concept\n"
             "lang: en\n"
             "role: concept\n"
@@ -122,7 +174,7 @@ def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
         ),
         "blank-line-in-block": (
             "---\n"
-            "title: RAG\n"
+            "title: BlankBlock\n"
             "type: concept\n"
             "lang: en\n"
             "role: concept\n"
@@ -136,7 +188,7 @@ def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
         ),
         "wrapped-plain-scalar": (
             "---\n"
-            "title: RAG\n"
+            "title: WrappedPlain\n"
             "type: concept\n"
             "lang: en\n"
             "role: concept\n"
@@ -148,7 +200,7 @@ def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
         ),
         "flow-map": (
             "---\n"
-            "title: RAG\n"
+            "title: FlowMap\n"
             "type: concept\n"
             "lang: en\n"
             "role: concept\n"
@@ -158,6 +210,19 @@ def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
             "---\n"
             "text\n"
         ),
+    }
+    for name, content in round_trippable.items():
+        alias = f"Alias-{name}"
+        _assert_applied_losslessly(
+            vault,
+            f"wiki/{name}.md",
+            content,
+            name,
+            alias=alias,
+            expected_aliases=[alias],
+        )
+
+    commented_outside_aliases = {
         "trailing-comment": (
             "---\n"
             "title: RAG # trailing comment\n"
@@ -167,7 +232,8 @@ def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
             "layer: wiki\n"
             "summary: RAG\n"
             "---\n"
-            "text\n"
+            "text\n",
+            "# trailing comment",
         ),
         "quoted-trailing-comment": (
             "---\n"
@@ -178,36 +244,112 @@ def test_f6_five_constructs_deferred_and_unchanged(tmp_path):
             "layer: wiki\n"
             "summary: RAG\n"
             "---\n"
+            "text\n",
+            "# keep comment",
+        ),
+    }
+    for name, (content, expected_comment) in commented_outside_aliases.items():
+        alias = f"Alias-{name}"
+        _assert_applied_losslessly(
+            vault,
+            f"wiki/{name}.md",
+            content,
+            name,
+            alias=alias,
+            expected_aliases=[alias],
+        )
+        assert expected_comment in (vault / f"wiki/{name}.md").read_text(encoding="utf-8")
+
+    commented_inside_aliases = {
+        "alias-inline-comment": (
+            "---\n"
+            "title: RAG\n"
+            "type: concept\n"
+            "lang: en\n"
+            "role: concept\n"
+            "layer: wiki\n"
+            "summary: RAG\n"
+            "aliases:\n"
+            "  - Existing # comment inside aliases\n"
+            "---\n"
+            "text\n"
+        ),
+        "alias-flow-comment": (
+            "---\n"
+            "title: RAG\n"
+            "type: concept\n"
+            "lang: en\n"
+            "role: concept\n"
+            "layer: wiki\n"
+            "summary: RAG\n"
+            "aliases: [\n"
+            "  Existing, # keep\n"
+            "  Second\n"
+            "]\n"
+            "---\n"
             "text\n"
         ),
     }
-    for name, content in constructs.items():
+    for name, content in commented_inside_aliases.items():
         _assert_deferred_and_unchanged(vault, f"wiki/{name}.md", content, name)
 
 
-def test_bom_full_line_comment_and_invalid_yaml_deferred_unchanged(tmp_path):
+def test_bom_applies_losslessly_while_full_line_comment_and_invalid_yaml_defer(tmp_path):
     vault = _seed_with_raw(tmp_path, "bom_comments")
+    bom_page = (
+        "\ufeff---\n"
+        "title: BomPage\n"
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        "summary: RAG\n"
+        "---\n"
+        "text\n"
+    )
+    _assert_applied_losslessly(
+        vault,
+        "wiki/bom.md",
+        bom_page,
+        "bom",
+        expected_aliases=["RAG Ops"],
+    )
+
+    full_line_comment_page = (
+        "---\n"
+        "# top-level comment\n"
+        "title: RAG\n"
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        "summary: RAG\n"
+        "---\n"
+        "text\n"
+    )
+    _assert_applied_losslessly(
+        vault,
+        "wiki/full-line-comment.md",
+        full_line_comment_page,
+        "full-line-comment",
+        alias="RAG Ops Comment",
+        expected_aliases=["RAG Ops Comment"],
+    )
+    assert "# top-level comment" in (vault / "wiki/full-line-comment.md").read_text(encoding="utf-8")
+
     cases = {
-        "bom": (
-            "\ufeff---\n"
+        "comment-between-aliases": (
+            "---\n"
             "title: RAG\n"
             "type: concept\n"
             "lang: en\n"
             "role: concept\n"
             "layer: wiki\n"
             "summary: RAG\n"
-            "---\n"
-            "text\n"
-        ),
-        "full-line-comment": (
-            "---\n"
-            "# top-level comment\n"
-            "title: RAG\n"
-            "type: concept\n"
-            "lang: en\n"
-            "role: concept\n"
-            "layer: wiki\n"
-            "summary: RAG\n"
+            "aliases:\n"
+            "  - First\n"
+            "  # comment inside aliases\n"
+            "  - Second\n"
             "---\n"
             "text\n"
         ),

@@ -22,7 +22,7 @@ from octopus_kb_compound.adapters.obsidian.paths import (
 from octopus_kb_compound.ckr.models import CanonicalPage, CanonicalRef, StorageRef
 from octopus_kb_compound.ckr.operations import AddAliasOp, AppendLogOp, CanonicalOp, CreatePageOp
 from octopus_kb_compound.frontmatter import parse_document
-from octopus_kb_compound.links import build_alias_index, normalize_page_name
+from octopus_kb_compound.links import build_page_link_index, normalize_page_name
 from octopus_kb_compound.models import PageRecord, VaultProfile
 from octopus_kb_compound.profile import load_vault_profile
 from octopus_kb_compound.active import UNLEDGERED, load_view
@@ -34,6 +34,13 @@ from octopus_kb_compound.resolver import (
     require_inside,
     stat_stamp,
     vault_relative,
+)
+from octopus_kb_compound.yamlcodec import (
+    compose_frontmatter,
+    dump_alias_sequence,
+    load_frontmatter,
+    span_has_yaml_anchor_or_alias,
+    span_has_yaml_comments,
 )
 
 
@@ -94,14 +101,10 @@ class ObsidianStore:
 
     def resolve_alias(self, term: str) -> CanonicalRef | None:
         pages = self.list_page_records()
-        alias_index = build_alias_index(pages)
-        title = alias_index.get(normalize_page_name(term))
-        if title is None:
+        resolved = build_page_link_index(pages).resolve_target(term)
+        if resolved is None:
             return None
-        candidates = [page for page in pages if page.title == title]
-        if len(candidates) != 1:
-            return None
-        return page_record_to_canonical(candidates[0]).ref
+        return page_record_to_canonical(resolved).ref
 
     def read_markdown(self, locator: str) -> str:
         pinned = self.view().text_by_path.get(locator)
@@ -246,46 +249,6 @@ class ObsidianStore:
         )
 
 
-class _UniqueKeyBaseLoader(yaml.BaseLoader):
-    """PyYAML BaseLoader subclass that rejects duplicate or unhashable mapping keys."""
-
-    def construct_mapping(self, node, deep: bool = False):
-        if not isinstance(node, yaml.MappingNode):
-            raise yaml.constructor.ConstructorError(
-                None,
-                None,
-                f"expected a mapping node, but found {node.id}",
-                node.start_mark,
-            )
-        mapping: dict = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                hash(key)
-            except TypeError as exc:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found unacceptable key (unhashable)",
-                    key_node.start_mark,
-                ) from exc
-            if key in mapping:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {key!r}",
-                    key_node.start_mark,
-                )
-            mapping[key] = self.construct_object(value_node, deep=deep)
-        return mapping
-
-
-_UniqueKeyBaseLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _UniqueKeyBaseLoader.construct_mapping,
-)
-
-
 def read_utf8_raw(path: Path) -> str:
     """Read UTF-8 text without universal-newline translation so CRLF is preserved."""
     try:
@@ -294,7 +257,8 @@ def read_utf8_raw(path: Path) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
 
 
-def _split_frontmatter_raw(text: str) -> tuple[str, str]:
+def _split_frontmatter_spans(text: str) -> tuple[int, int]:
+    """Return ``(fm_start, fm_end)`` offsets of the YAML body inside ``text``."""
     if text.startswith("---\r\n"):
         pos = 5
     elif text.startswith("---\n"):
@@ -307,74 +271,102 @@ def _split_frontmatter_raw(text: str) -> tuple[str, str]:
         nl = text.find("\n", pos)
         if nl == -1:
             if text[pos:] == "---":
-                return text[fm_start:pos], ""
+                return fm_start, pos
             raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
         line_end = nl - 1 if nl > pos and text[nl - 1] == "\r" else nl
         if text[pos:line_end] == "---":
-            return text[fm_start:pos], text[nl + 1 :]
+            return fm_start, pos
         pos = nl + 1
 
 
-def _has_yaml_comments(fm_text: str) -> bool:
-    block_indent: int | None = None
-    for line in fm_text.splitlines():
-        if block_indent is not None:
-            if line == "" or (len(line) - len(line.lstrip(" ")) > block_indent):
-                continue
-            block_indent = None
+def _typed_equal(left: object, right: object) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if list(left.keys()) != list(right.keys()):
+            return False
+        return all(_typed_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _typed_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
 
+
+def _block_seq_replace_end(
+    fm_text: str,
+    val_node: yaml.SequenceNode,
+    *,
+    root_col: int,
+) -> int:
+    """Compute replacement end offset for a block sequence value node.
+
+    Preserves trailing blank lines and top-level comments belonging to subsequent
+    keys (indented strictly less than the sequence's column), while keeping any
+    inline or block-indented comments inside the replaced span so they are refused.
+    """
+    raw_end = val_node.end_mark.index
+    if not val_node.value:
+        return raw_end
+    last_item = val_node.value[-1]
+    last_end = last_item.end_mark.index
+    if last_end >= raw_end:
+        return raw_end
+
+    if (
+        isinstance(last_item, yaml.ScalarNode)
+        and last_item.style in ("|", ">")
+        and last_end > 0
+        and fm_text[last_end - 1] == "\n"
+    ):
+        line_end = last_end
+    else:
+        nl = fm_text.find("\n", last_end, raw_end)
+        line_end = (nl + 1) if nl != -1 else raw_end
+
+    if line_end >= raw_end:
+        return raw_end
+
+    val_col = val_node.start_mark.column
+    tail = fm_text[line_end:raw_end]
+    for line in tail.splitlines():
         stripped = line.lstrip(" ")
         if not stripped:
             continue
-        if stripped.startswith("#"):
-            return True
+        indent = len(line) - len(stripped)
+        if not stripped.startswith("#"):
+            return raw_end
+        if val_col <= root_col or indent >= val_col:
+            return raw_end
+    return line_end
 
-        in_single = False
-        in_double = False
-        escaped = False
-        for idx, ch in enumerate(line):
-            if in_double:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                continue
-            if in_single:
-                if ch == "'":
-                    in_single = False
-                continue
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
-                return True
 
-        if ":" in line:
-            _, rest = line.split(":", 1)
-            val = rest.strip()
-            if val and val[0] in ("|", ">"):
-                block_indent = len(line) - len(stripped)
-    return False
+def _find_root_key_pair(
+    root: yaml.MappingNode | None,
+    target_key: str,
+) -> tuple[yaml.Node, yaml.Node] | None:
+    if root is None:
+        return None
+    for key_node, value_node in root.value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == target_key:
+            return key_node, value_node
+    return None
 
 
 def safe_add_alias_render(original: str, alias: str) -> str:
-    """Render an add_alias update and verify round-trip fidelity via PyYAML BaseLoader."""
-    if original.startswith("\ufeff"):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    """Surgically update only the ``aliases`` span in frontmatter without re-dumping."""
+    has_bom = original.startswith("\ufeff")
+    raw_text = original[1:] if has_bom else original
 
-    orig_fm_text, orig_body = _split_frontmatter_raw(original)
-    if _has_yaml_comments(orig_fm_text):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+    fm_start, fm_end = _split_frontmatter_spans(raw_text)
+    orig_fm_text = raw_text[fm_start:fm_end]
+    eol = "\r\n" if ("\r\n" in raw_text[:fm_start] or "\r\n" in orig_fm_text) else "\n"
 
     try:
-        orig_fm = yaml.load(orig_fm_text, Loader=_UniqueKeyBaseLoader)
-    except yaml.YAMLError as exc:
+        list(yaml.scan(orig_fm_text, Loader=yaml.BaseLoader))
+        root, orig_fm, _ = compose_frontmatter(orig_fm_text, empty_value_as_list=True)
+    except (yaml.YAMLError, ValueError) as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
-    if not isinstance(orig_fm, dict):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     orig_aliases = orig_fm.get("aliases")
     if orig_aliases is None:
@@ -385,81 +377,100 @@ def safe_add_alias_render(original: str, alias: str) -> str:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
     expected_aliases = list(old_aliases) if alias in old_aliases else [*old_aliases, alias]
 
-    parsed_fm, _ = parse_document(original)
-    for key, orig_val in orig_fm.items():
-        if (
-            isinstance(orig_val, str)
-            and orig_val.endswith("\n")
-            and isinstance(parsed_fm.get(key), str)
-            and parsed_fm[key] + "\n" == orig_val
-        ):
-            parsed_fm[key] = orig_val
+    pair = _find_root_key_pair(root, "aliases")
+    root_col = root.start_mark.column if root is not None else 0
 
-    aliases = parsed_fm.get("aliases")
-    if not isinstance(aliases, list):
-        aliases = []
-    if alias not in aliases:
-        aliases.append(alias)
-    parsed_fm["aliases"] = aliases
+    if pair is None:
+        if root is not None and root.flow_style:
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+        span_start = span_end = len(orig_fm_text)
+        indent = " " * root_col
+        item_indent = " " * (root_col + 2)
+        block_lines = dump_alias_sequence(expected_aliases, flow_style=False).split("\n")
+        prefix_nl = (
+            eol
+            if orig_fm_text and not orig_fm_text.endswith(("\n", "\r"))
+            else ""
+        )
+        replacement = (
+            f"{prefix_nl}{indent}aliases:{eol}"
+            + eol.join(f"{item_indent}{line}" for line in block_lines)
+            + eol
+        )
+    else:
+        key_node, val_node = pair
+        if val_node.start_mark.index < key_node.end_mark.index:
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
-    candidate = f"---\n{_render_yaml_floor(parsed_fm)}---\n{orig_body}"
+        if isinstance(val_node, yaml.ScalarNode):
+            if val_node.style is not None or val_node.value != "":
+                raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+            if root is not None and root.flow_style:
+                span_start = val_node.start_mark.index
+                span_end = val_node.end_mark.index
+                replacement = dump_alias_sequence(expected_aliases, flow_style=True)
+            else:
+                nl = orig_fm_text.find("\n", val_node.end_mark.index)
+                key_col = key_node.start_mark.column
+                item_indent = " " * (key_col + 2)
+                block_lines = dump_alias_sequence(expected_aliases, flow_style=False).split("\n")
+                rendered_items = eol.join(f"{item_indent}{line}" for line in block_lines) + eol
+                if nl != -1:
+                    span_start = span_end = nl + 1
+                    replacement = rendered_items
+                else:
+                    span_start = span_end = len(orig_fm_text)
+                    replacement = eol + rendered_items
+        elif isinstance(val_node, yaml.SequenceNode) and val_node.flow_style:
+            span_start = val_node.start_mark.index
+            span_end = val_node.end_mark.index
+            replacement = dump_alias_sequence(expected_aliases, flow_style=True)
+        elif isinstance(val_node, yaml.SequenceNode):
+            if not val_node.value:
+                raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+            span_start = val_node.start_mark.index
+            span_end = _block_seq_replace_end(orig_fm_text, val_node, root_col=root_col)
+            val_col = val_node.start_mark.column
+            ends_with_nl = orig_fm_text[span_start:span_end].endswith("\n")
+            block_lines = dump_alias_sequence(expected_aliases, flow_style=False).split("\n")
+            replacement = eol.join(
+                [block_lines[0], *(" " * val_col + line for line in block_lines[1:])]
+            )
+            if ends_with_nl:
+                replacement += eol
+        else:
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
-    cand_fm_text, cand_body = _split_frontmatter_raw(candidate)
     try:
-        cand_fm = yaml.load(cand_fm_text, Loader=_UniqueKeyBaseLoader)
+        if span_has_yaml_comments(orig_fm_text, span_start, span_end):
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
+        if span_has_yaml_anchor_or_alias(orig_fm_text, span_start, span_end):
+            raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
     except yaml.YAMLError as exc:
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
-    if not isinstance(cand_fm, dict):
+
+    new_fm_text = orig_fm_text[:span_start] + replacement + orig_fm_text[span_end:]
+    prefix = "\ufeff" if has_bom else ""
+    candidate = f"{prefix}{raw_text[:fm_start]}{new_fm_text}{raw_text[fm_end:]}"
+
+    cand_raw = candidate[1:] if has_bom else candidate
+    cand_fm_start, cand_fm_end = _split_frontmatter_spans(cand_raw)
+    cand_fm_text = cand_raw[cand_fm_start:cand_fm_end]
+    try:
+        list(yaml.scan(cand_fm_text, Loader=yaml.BaseLoader))
+        cand_fm = load_frontmatter(cand_fm_text, empty_value_as_list=True)
+    except (yaml.YAMLError, ValueError) as exc:
+        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable") from exc
+
+    if cand_raw[cand_fm_end:].encode("utf-8") != raw_text[fm_end:].encode("utf-8"):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
-    if cand_body.encode("utf-8") != orig_body.encode("utf-8"):
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
-    if cand_fm.get("aliases") != expected_aliases:
-        raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
-
-    orig_other = {k: v for k, v in orig_fm.items() if k != "aliases"}
-    cand_other = {k: v for k, v in cand_fm.items() if k != "aliases"}
-    if cand_other != orig_other:
+    expected_fm = dict(orig_fm)
+    expected_fm["aliases"] = list(expected_aliases)
+    if not _typed_equal(cand_fm, expected_fm):
         raise FrontmatterNotRoundTrippableError("frontmatter_not_round_trippable")
 
     return candidate
-
-
-def _render_page(frontmatter: dict, body: str) -> str:
-    payload = _render_yaml_floor(frontmatter)
-    if body and not body.endswith("\n"):
-        body += "\n"
-    return f"---\n{payload}---\n{body}"
-
-
-def _render_yaml_floor(frontmatter: dict) -> str:
-    lines: list[str] = []
-    for key, value in frontmatter.items():
-        if value is None:
-            continue
-        if isinstance(value, list):
-            if not value:
-                lines.append(f"{key}: []")
-            else:
-                lines.append(f"{key}:")
-                for item in value:
-                    lines.append(f"  - {_quote_scalar(item)}")
-            continue
-        text = str(value)
-        if "\n" in text:
-            body_text = text[:-1] if text.endswith("\n") else text
-            lines.append(f"{key}: |")
-            for subline in body_text.split("\n"):
-                lines.append(f"  {subline}" if subline else "")
-            continue
-        lines.append(f"{key}: {_quote_scalar(text)}")
-    return "\n".join(lines) + "\n"
-
-
-def _quote_scalar(value) -> str:
-    text = str(value)
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
 
 
 _HARDLINK_FALLBACK_ERRNOS = frozenset(
@@ -540,7 +551,12 @@ def _destination_exists(dest: Path) -> bool:
     return False
 
 
-def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int]:
+def _exclusive_create_bytes(
+    destination: Path,
+    payload: bytes,
+    *,
+    on_created: Callable[[tuple[int, int] | None], None] | None = None,
+) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -550,7 +566,11 @@ def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int
         dev_ino = (opened_stat.st_dev, opened_stat.st_ino)
     except Exception:
         os.close(fd)
+        if on_created is not None:
+            on_created(None)
         raise
+    if on_created is not None:
+        on_created(dev_ino)
     written_stamp: tuple[int, int, int, int, int] | None = None
     with os.fdopen(fd, "wb") as handle:
         try:
@@ -559,7 +579,7 @@ def _exclusive_create_bytes(destination: Path, payload: bytes) -> tuple[int, int
             written_stamp = stat_stamp(os.fstat(handle.fileno()))
             os.fsync(handle.fileno())
         except Exception:
-            if written_stamp is not None:
+            if on_created is None and written_stamp is not None:
                 try:
                     fd_now = os.fstat(handle.fileno())
                     current_stat = os.lstat(destination)

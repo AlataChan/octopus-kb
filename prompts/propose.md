@@ -10,6 +10,7 @@ EXISTING CONTEXT:
 
 Return ONLY a valid JSON proposal following this shape. Do NOT include any extra fields, prose, or markdown fences.
 Operations supported: create_page, add_alias, append_log. Each op requires: rationale, confidence (0..1).
+Keep proposed filenames under 120 UTF-8 bytes.
 
 PROPOSAL SCHEMA:
 {{ proposal_schema }}

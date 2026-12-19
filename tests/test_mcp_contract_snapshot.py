@@ -51,6 +51,7 @@ def test_mcp_tool_names_and_signatures_match_the_snapshot():
     expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
     assert list(current) == [
         "kb_export_graph",
+        "kb_export_wiki",
         "kb_retrieve_bundle",
         "kb_ingest",
         "kb_ingest_envelope",

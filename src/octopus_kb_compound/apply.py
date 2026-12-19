@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ from octopus_kb_compound.ckr.operations import (
     CreatePageOp,
     operations_from_proposal,
 )
+from octopus_kb_compound.filenames import has_overlong_path_component
 from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lineage import (
     assess_lineage,
@@ -282,6 +284,15 @@ def preflight(
                 open_transaction=open_transaction,
             ),
         )
+
+    rejecting_ids = {r.rule_id for r in evaluated.rule_results if r.verdict == "reject"}
+    if not (
+        rejecting_ids
+        & {"schema.proposal_invalid", "safety.path_escape", "safety.forbidden_area"}
+    ):
+        length_error = _proposal_path_length_error(working)
+        if length_error is not None:
+            return _fail("rejected_write_boundary", message=length_error)
 
     if evaluated.final == "reject":
         return _fail("rejected", include_rules=True, is_hard_reject=True)
@@ -629,9 +640,11 @@ def _build_vault_state(vault: Path) -> VaultState:
 
 
 def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool:
-    before = _severe_lint_signature(lint_pages(ObsidianStore(vault).list_page_records()))
+    before = _severe_lint_signature(
+        lint_pages(ObsidianStore(vault).list_page_records(), vault_root=vault)
+    )
     after_pages = _overlay_pages(vault, staged_content)
-    after = _severe_lint_signature(lint_pages(after_pages))
+    after = _severe_lint_signature(lint_pages(after_pages, vault_root=vault))
     return bool(after - before)
 
 
@@ -678,15 +691,44 @@ def _unledgered_source_error(root: Path, proposal: dict[str, Any]) -> str | None
     return None
 
 
+def _proposal_path_length_error(proposal: dict[str, Any]) -> str | None:
+    """Reject any proposal path field (source, target, or source_span) with a >255-byte component."""
+    source = proposal.get("source")
+    if isinstance(source, dict):
+        source_path = source.get("path")
+        if isinstance(source_path, str) and has_overlong_path_component(source_path):
+            return f"path_component_too_long:{source_path}"
+    for op in proposal.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        target = _op_target(op)
+        if target and has_overlong_path_component(target):
+            return f"path_component_too_long:{target}"
+        span = op.get("source_span")
+        if isinstance(span, dict):
+            span_path = span.get("path")
+            if isinstance(span_path, str) and has_overlong_path_component(span_path):
+                return f"path_component_too_long:{span_path}"
+    return None
+
+
 def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
     targets: list[str] = []
     for op in proposal.get("operations", []):
         target = _op_target(op)
         if not target:
             continue
-        err = _path_write_boundary_error(vault, target)
+        overlong = has_overlong_path_component(target)
+        try:
+            err = _path_write_boundary_error(vault, target)
+        except OSError as exc:
+            if overlong and exc.errno == errno.ENAMETOOLONG:
+                return f"path_component_too_long:{target}"
+            raise
         if err is not None:
             return err
+        if overlong:
+            return f"path_component_too_long:{target}"
         if not is_canonical_rel_path(target):
             return f"noncanonical_path:{target}"
         targets.append(target)
@@ -698,7 +740,9 @@ def _write_boundary_error(vault: Path, proposal: dict[str, Any]) -> str | None:
 
 def _op_target(op: dict[str, Any]) -> str | None:
     target = op.get("path") or op.get("target_page")
-    return target if isinstance(target, str) else None
+    if not isinstance(target, str):
+        return None
+    return target
 
 
 def _handle_hard_reject(

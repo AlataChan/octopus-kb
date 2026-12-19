@@ -486,6 +486,9 @@ def require_control_dir(
 
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise _control_symlink_error(rel_str)
+        if created_here and (stat.S_IMODE(st.st_mode) & stat.S_IRWXU) != stat.S_IRWXU:
+            os.chmod(cur, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+            st = os.lstat(cur)
         try:
             resolved_cur = cur.resolve(strict=True)
         except OSError as exc:

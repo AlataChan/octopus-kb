@@ -133,6 +133,7 @@ def test_ci_workflow_covers_matrix_mcp_ruff_and_wheel_smoke():
     assert {"3.11", "3.12", "3.13"}.issubset(all_versions), all_versions
 
     for needle in (
+        ".[dev,ingest]",
         "pytest mcp/tests",
         "ruff check --select F",
         "setuptools>=68",
@@ -140,7 +141,8 @@ def test_ci_workflow_covers_matrix_mcp_ruff_and_wheel_smoke():
         "two.docx",
         "alt.docx",
         "one.pdf",
-        "images_dropped: 2",
+        "asset_count: 1",
+        "images_dropped: 0",
         "images_dropped: unknown",
         "--help",
         "lint",

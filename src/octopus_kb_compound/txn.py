@@ -15,7 +15,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from octopus_kb_compound import audit
 from octopus_kb_compound.adapters.base import PreparedWrite
@@ -229,32 +229,137 @@ def _legacy_txn_evidence_missing_error(root: Path, proposal_id: str) -> Validate
     )
 
 
-def _legacy_txn_superseded_error(root: Path, proposal_id: str, attempt: int) -> ValidateInputError:
+def _txn_superseded_error(
+    root: Path,
+    proposal_id: str,
+    attempt: int,
+    *,
+    is_legacy: bool,
+    detail: str | None = None,
+) -> ValidateInputError:
+    code = "legacy_txn_superseded" if is_legacy else "txn_superseded"
     q_hint = _quarantine_hint(root, proposal_id)
+    reason = (
+        detail
+        if detail is not None
+        else f"apply-log.jsonl already records {proposal_id} attempt {attempt} as applied in {root}"
+    )
     return ValidateInputError(
-        f"legacy_txn_superseded:{proposal_id}@a{attempt} "
-        f"(apply-log.jsonl already records {proposal_id} attempt {attempt} as applied in {root}; "
-        f"let replicas finish syncing, then recover again{q_hint}; see {_RECOVERY_GUIDE})"
+        f"{code}:{proposal_id}@a{attempt} "
+        f"({reason}; let replicas finish syncing, then recover again{q_hint}; see {_RECOVERY_GUIDE})"
     )
 
 
-def _check_legacy_txn_not_superseded(root: Path, proposal_id: str, attempt_num: int) -> None:
-    """Refuse pending legacy bare-folder recovery when ``apply-log.jsonl`` already records an applied attempt >= ``attempt_num``."""
-    superseding: int | None = None
-    for item in read_apply_log(root):
-        if item.get("proposal_id") != proposal_id or item.get("outcome") != "applied":
+def _validate_log_row_attempt(item: dict[str, Any], proposal_id: str) -> int | None:
+    """Validate ``attempt`` on a matching apply-log row.
+
+    An absent ``attempt`` field stays compatible with historical logs (returns ``None``).
+    A present field that is not a positive integer refuses with ``apply_log_invalid_attempt:<id>``.
+    """
+    if "attempt" not in item:
+        return None
+    raw_att = item["attempt"]
+    if isinstance(raw_att, bool) or not isinstance(raw_att, int) or raw_att <= 0:
+        raise ValidateRuntimeError(
+            f"apply_log_invalid_attempt:{proposal_id} "
+            f"(invalid attempt value in .octopus-kb/apply-log.jsonl; see {_RECOVERY_GUIDE})"
+        )
+    return raw_att
+
+
+def _require_log_consistent(
+    vault: Path,
+    proposal_id: str,
+    audit: Mapping[str, Any],
+    *,
+    attempts_map: Mapping[int, tuple[Path, dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Shared apply-log consistency check run first in every recovery branch.
+
+    (a) Reads ``.octopus-kb/apply-log.jsonl`` via the shared byte-level reader.
+    (b) Validates EVERY row whose ``proposal_id`` matches regardless of row order or
+        outcome: any present ``attempt`` that is not a positive integer refuses with
+        ``apply_log_invalid_attempt:<id>`` (absent ``attempt`` and unrelated rows stay
+        compatible).
+    (c) For a ``pending`` audit of attempt ``N``, refuses with
+        ``txn_superseded:<id>@a<M>`` (or ``legacy_txn_superseded:<id>@a<M>`` for
+        legacy bare ``txn/<id>`` / ``staging/<id>`` layouts) if a valid ``applied``
+        log row has attempt ``M >= N`` or a later closed audit attempt ``M > N`` is
+        already visible.
+    """
+    try:
+        records = read_apply_log(vault)
+    except ValidateRuntimeError as exc:
+        if str(exc) == "apply_log_torn":
+            raise ValidateRuntimeError(
+                f"apply_log_torn (see {_RECOVERY_GUIDE})"
+            ) from exc
+        raise
+
+    status = audit.get("status")
+    raw_attempt = audit.get("attempt")
+    if raw_attempt is None:
+        attempt_num = 1
+    elif isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt <= 0:
+        raise ValidateRuntimeError(f"audit_malformed:{proposal_id}")
+    else:
+        attempt_num = raw_attempt
+
+    staging_path = audit.get("staging_path")
+    is_legacy = staging_path in (
+        f".octopus-kb/txn/{proposal_id}",
+        f".octopus-kb/staging/{proposal_id}",
+    )
+
+    superseding_log: int | None = None
+    for item in records:
+        if item.get("proposal_id") != proposal_id:
             continue
-        raw_att = item.get("attempt")
-        if raw_att is None:
-            logged_att = 1
-        elif isinstance(raw_att, int) and not isinstance(raw_att, bool):
-            logged_att = raw_att
-        else:
-            continue
-        if logged_att >= attempt_num and (superseding is None or logged_att > superseding):
-            superseding = logged_att
-    if superseding is not None:
-        raise _legacy_txn_superseded_error(root, proposal_id, superseding)
+        validated_att = _validate_log_row_attempt(item, proposal_id)
+        if status == "pending" and item.get("outcome") == "applied":
+            logged_att = 1 if validated_att is None else validated_att
+            if logged_att >= attempt_num and (
+                superseding_log is None or logged_att > superseding_log
+            ):
+                superseding_log = logged_att
+
+    if status == "pending":
+        later_closed_att: int | None = None
+        later_closed_status: str | None = None
+        if attempts_map is not None:
+            for att, (_, data) in sorted(attempts_map.items()):
+                if att <= attempt_num:
+                    continue
+                att_status = data.get("status")
+                if (
+                    att_status in ("applied", "rolled_back", "rolled_back_with_conflicts")
+                    and not bool(data.get("cleanup_pending", False))
+                ):
+                    later_closed_att = att
+                    later_closed_status = str(att_status)
+
+        if later_closed_att is not None and (
+            superseding_log is None or later_closed_att >= superseding_log
+        ):
+            raise _txn_superseded_error(
+                vault,
+                proposal_id,
+                later_closed_att,
+                is_legacy=is_legacy,
+                detail=(
+                    f"later attempt {later_closed_att} for {proposal_id} is already visible "
+                    f"and closed ({later_closed_status}) in {vault}"
+                ),
+            )
+        if superseding_log is not None:
+            raise _txn_superseded_error(
+                vault,
+                proposal_id,
+                superseding_log,
+                is_legacy=is_legacy,
+            )
+
+    return records
 
 
 def _fsync_legacy_quarantine_parents(root: Path) -> None:
@@ -613,6 +718,7 @@ def guarded_replace(
     *,
     temp_prefix: str | None = None,
     create_mode: int | None = None,
+    on_created: Callable[[tuple[int, int] | None], None] | None = None,
 ) -> MutationOutcome:
     """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
 
@@ -638,7 +744,7 @@ def guarded_replace(
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        tmp_stat = os.lstat(tmp_path)
+            tmp_stat = os.fstat(handle.fileno())
 
         if expected is None or expected == "absent":
             if _destination_exists(path):
@@ -652,9 +758,12 @@ def guarded_replace(
                 if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
                     raise
                 try:
-                    dev_ino = _exclusive_create_bytes(path, data)
+                    dev_ino = _exclusive_create_bytes(path, data, on_created=on_created)
                 except FileExistsError:
                     return MutationOutcome(ok=False, reason="target_already_exists")
+            else:
+                if on_created is not None:
+                    on_created(dev_ino)
             fsync_dir(path.parent)
             return MutationOutcome(ok=True, dev_ino=dev_ino)
 
@@ -759,13 +868,13 @@ def _held_vault_locks() -> set[tuple[int, int]]:
 
 
 @contextmanager
-def _vault_apply_lock(root: Path) -> Iterator[None]:
-    """Acquire an exclusive per-vault flock. Must be called ONLY in public entry points.
-
-    Pre-lock validation guards ONLY ``.octopus-kb/locks/apply.lock`` so cooperating
-    cleanups in sibling namespaces never fail pre-lock; full ``check_control_tree``
-    runs immediately after acquiring ``flock``.
-    """
+def _vault_lock(
+    root: Path,
+    lock_name: str,
+    *,
+    check_tree: bool = True,
+) -> Iterator[None]:
+    """Acquire an exclusive per-vault flock under ``.octopus-kb/locks/<lock_name>``."""
     vault_root = Path(root).resolve()
     try:
         lock_dir = require_control_dir(vault_root, "locks", create=True, sync_parent=True)
@@ -774,7 +883,8 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
     except OSError as exc:
         raise ValidateRuntimeError(str(exc)) from exc
 
-    lock_path = lock_dir / "apply.lock"
+    rel_lock = f".octopus-kb/locks/{lock_name}"
+    lock_path = lock_dir / lock_name
     try:
         st = os.lstat(lock_path)
     except FileNotFoundError:
@@ -782,13 +892,12 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
     if st is not None:
         if stat.S_ISLNK(st.st_mode):
             raise ValidateInputError(
-                "control_tree_unsafe:.octopus-kb/locks/apply.lock "
-                "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+                f"control_tree_unsafe:{rel_lock} (control_dir_symlink:{rel_lock})"
             )
         if not stat.S_ISREG(st.st_mode):
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}")
         if st.st_nlink > 1:
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}:hardlink")
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -796,8 +905,7 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         fd = os.open(lock_path, flags, 0o666)
     except OSError as exc:
         raise ValidateInputError(
-            "control_tree_unsafe:.octopus-kb/locks/apply.lock "
-            "(control_dir_symlink:.octopus-kb/locks/apply.lock)"
+            f"control_tree_unsafe:{rel_lock} (control_dir_symlink:{rel_lock})"
         ) from exc
     if st is None:
         try:
@@ -808,9 +916,9 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}")
         if fst.st_nlink > 1:
-            raise ValidateInputError("control_tree_unsafe:.octopus-kb/locks/apply.lock:hardlink")
+            raise ValidateInputError(f"control_tree_unsafe:{rel_lock}:hardlink")
         lock_key = (fst.st_dev, fst.st_ino)
         held = _held_vault_locks()
         if lock_key in held:
@@ -818,18 +926,38 @@ def _vault_apply_lock(root: Path) -> Iterator[None]:
         fcntl.flock(fd, fcntl.LOCK_EX)
         held.add(lock_key)
         try:
-            try:
-                check_control_tree(vault_root)
-            except ValidateInputError:
-                raise
-            except OSError as exc:
-                raise ValidateRuntimeError(str(exc)) from exc
+            if check_tree:
+                try:
+                    check_control_tree(vault_root)
+                except ValidateInputError:
+                    raise
+                except OSError as exc:
+                    raise ValidateRuntimeError(str(exc)) from exc
             yield
         finally:
             held.discard(lock_key)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _vault_apply_lock(root: Path) -> Iterator[None]:
+    """Acquire an exclusive per-vault apply flock. Must be called ONLY in public entry points.
+
+    Pre-lock validation guards ONLY ``.octopus-kb/locks/apply.lock`` so cooperating
+    cleanups in sibling namespaces never fail pre-lock; full ``check_control_tree``
+    runs immediately after acquiring ``flock``.
+    """
+    with _vault_lock(root, "apply.lock", check_tree=True):
+        yield
+
+
+@contextmanager
+def _vault_ingest_lock(root: Path) -> Iterator[None]:
+    """Acquire an exclusive per-vault ingest flock under ``.octopus-kb/locks/ingest.lock``."""
+    with _vault_lock(root, "ingest.lock", check_tree=False):
+        yield
 
 
 def _walk_tree_scandir(root_dir: Path) -> tuple[list[Path], list[tuple[Path, os.stat_result]]]:
@@ -1161,18 +1289,22 @@ def _fsync_tree_dirs(root_dir: Path) -> None:
         fsync_dir(directory)
 
 
-def _apply_log_has_record(
-    root: Path,
+def _records_have_entry(
+    records: list[dict[str, Any]],
     proposal_id: str,
     attempt: object,
     outcome: str,
 ) -> bool:
-    return any(
-        item.get("proposal_id") == proposal_id
-        and item.get("outcome") == outcome
-        and item.get("attempt") == attempt
-        for item in read_apply_log(root)
-    )
+    for item in records:
+        if item.get("proposal_id") != proposal_id or item.get("outcome") != outcome:
+            continue
+        if outcome == "applied":
+            effective_att = 1 if "attempt" not in item else item["attempt"]
+            if effective_att == attempt:
+                return True
+        elif item.get("attempt") == attempt:
+            return True
+    return False
 
 
 def _cleanup_conflicting_txn_dir(
@@ -1326,6 +1458,7 @@ def _run_terminal_cleanup(
     is_legacy_bare_txn = not is_legacy_dir and txn_dir.name == proposal_id
 
     try:
+        records = _require_log_consistent(root, proposal_id, entry)
         if is_legacy_bare_txn:
             if status == "rolled_back":
                 _verify_legacy_rollback_reflected_on_disk(
@@ -1348,6 +1481,13 @@ def _run_terminal_cleanup(
                 conflicting_paths=conflicting_paths,
             )
 
+        if status == "applied":
+            attempt_val = entry.get("attempt")
+            has_applied_log = _records_have_entry(records, proposal_id, attempt_num, "applied")
+        else:
+            attempt_val = None
+            has_applied_log = False
+
         # B7 minimal mitigation: re-fsync key durability barriers before dropping evidence.
         meta_dir = root / ".octopus-kb"
         if meta_dir.is_dir() and not meta_dir.is_symlink():
@@ -1359,8 +1499,7 @@ def _run_terminal_cleanup(
                 fsync_dir(ctrl_dir)
 
         if status == "applied":
-            attempt_val = entry.get("attempt")
-            if not _apply_log_has_record(root, proposal_id, attempt_val, "applied"):
+            if not has_applied_log:
                 record_apply(
                     root,
                     proposal_id,
@@ -1408,6 +1547,7 @@ def reconcile_terminal_cleanup(
 ) -> ApplyResult:
     """Finish any pending terminal audit sync or post-transition cleanup on recovery."""
     if not entry.get("cleanup_pending"):
+        _require_log_consistent(root, proposal_id, entry)
         return audit_status_result(root, audit_path, entry, cleanup_pending=False)
 
     # First ensure the terminal audit directory itself is durably synced (never lie about terminal state).
@@ -1779,8 +1919,8 @@ def recover_locked(
     verified_backups: dict[str, bytes] = {}
     preflight_conflicts: set[str] = set()
     try:
+        _require_log_consistent(root, proposal_id, entry, attempts_map=attempts_map)
         if is_legacy_bare_txn:
-            _check_legacy_txn_not_superseded(root, proposal_id, attempt_num)
             _verify_legacy_txn_ownership(
                 root,
                 txn_dir,

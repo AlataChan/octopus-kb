@@ -1,29 +1,81 @@
 from __future__ import annotations
 
-import re
+import os
+from pathlib import Path, PurePosixPath
 
-from octopus_kb_compound.links import build_alias_index, extract_wikilinks, normalize_page_name
+from octopus_kb_compound.links import (
+    build_page_link_index,
+    is_asset_embed,
+    is_explicit_path_target,
+    parse_wikilinks,
+)
 from octopus_kb_compound.models import LintFinding, PageRecord
 
+_IGNORED_ASSET_DIRS = frozenset({".octopus-kb", ".git", ".venv", "__pycache__"})
 
-def lint_obsidian_pages(pages: list[PageRecord]) -> list[LintFinding]:
-    """Return Obsidian-specific wikilink and orphan findings."""
+
+def lint_obsidian_pages(
+    pages: list[PageRecord],
+    *,
+    vault_root: Path | None = None,
+) -> list[LintFinding]:
+    """Return Obsidian-specific wikilink, embed asset, and orphan findings."""
 
     findings: list[LintFinding] = []
-    alias_index = build_alias_index(pages)
-    title_lookup = {page.title: page for page in pages}
+    page_index = build_page_link_index(pages)
     inbound_counts = {page.path: 0 for page in pages}
+    asset_rel_paths, asset_basenames = _index_vault_assets(vault_root)
 
     for page in pages:
-        for link in extract_wikilinks(_strip_code_blocks(page.body)):
-            if _should_ignore_link_target(link):
+        for link in parse_wikilinks(page.body):
+            # Same-page heading/block reference (e.g. [[#Overview]], [[#^b1]])
+            if not link.target:
                 continue
-            key = normalize_page_name(link)
-            canonical_title = alias_index.get(key)
-            if canonical_title is None:
-                findings.append(LintFinding("BROKEN_LINK", page.path, f"Broken wikilink: [[{link}]]"))
+
+            if is_asset_embed(link):
+                status = _check_asset_embed(link.target, asset_rel_paths, asset_basenames)
+                if status == "ok":
+                    continue
+                if status == "ambiguous":
+                    findings.append(
+                        LintFinding(
+                            "BROKEN_LINK",
+                            page.path,
+                            f"Missing embed (ambiguous basename): ![[{link.target}]]",
+                        )
+                    )
+                else:
+                    findings.append(
+                        LintFinding(
+                            "BROKEN_LINK",
+                            page.path,
+                            f"Missing embed: ![[{link.target}]]",
+                        )
+                    )
                 continue
-            target = title_lookup[canonical_title]
+
+            if not link.is_embed and _should_ignore_link_target(link.target):
+                continue
+
+            target = page_index.resolve_link(link, source_page=page)
+            if target is None:
+                if link.is_embed:
+                    findings.append(
+                        LintFinding(
+                            "BROKEN_LINK",
+                            page.path,
+                            f"Missing embed: ![[{link.target}]]",
+                        )
+                    )
+                else:
+                    findings.append(
+                        LintFinding(
+                            "BROKEN_LINK",
+                            page.path,
+                            f"Broken wikilink: [[{link.target}]]",
+                        )
+                    )
+                continue
             inbound_counts[target.path] += 1
 
     for page in pages:
@@ -33,15 +85,68 @@ def lint_obsidian_pages(pages: list[PageRecord]) -> list[LintFinding]:
     return findings
 
 
-def _strip_code_blocks(text: str) -> str:
-    text = re.sub(r"```[\s\S]*?```", "", text)
-    text = re.sub(r"`[^`\n]+`", "", text)
-    return text
+def _index_vault_assets(vault_root: Path | None) -> tuple[set[str], dict[str, int]]:
+    if vault_root is None:
+        return set(), {}
+    root = Path(vault_root)
+    if not root.is_dir():
+        return set(), {}
+    root_resolved = root.resolve()
+    rel_paths: set[str] = set()
+    basenames: dict[str, int] = {}
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in _IGNORED_ASSET_DIRS and not (Path(dirpath) / d).is_symlink()
+        ]
+        current_dir = Path(dirpath)
+        for filename in filenames:
+            candidate = current_dir / filename
+            try:
+                resolved = candidate.resolve(strict=True)
+                if not resolved.is_file() or not resolved.is_relative_to(root_resolved):
+                    continue
+            except OSError:
+                continue
+            rel = candidate.relative_to(root).as_posix()
+            rel_paths.add(rel)
+            basenames[filename] = basenames.get(filename, 0) + 1
+
+    return rel_paths, basenames
+
+
+def _check_asset_embed(
+    raw_target: str,
+    rel_paths: set[str],
+    basenames: dict[str, int],
+) -> str:
+    cleaned = raw_target.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    if not cleaned:
+        return "missing"
+    parts = PurePosixPath(cleaned).parts
+    if ".." in parts:
+        return "missing"
+    if cleaned in rel_paths:
+        return "ok"
+    if "/" not in cleaned:
+        count = basenames.get(cleaned, 0)
+        if count == 1:
+            return "ok"
+        if count > 1:
+            return "ambiguous"
+    return "missing"
 
 
 def _should_ignore_link_target(target: str) -> bool:
     if target.endswith("/"):
         return True
+    if is_explicit_path_target(target):
+        return False
     if "[" in target or "]" in target:
         return True
     if '"' in target or "'" in target:
@@ -55,4 +160,3 @@ def _should_ignore_link_target(target: str) -> bool:
     if not any(char.isalpha() for char in target):
         return True
     return False
-

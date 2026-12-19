@@ -17,6 +17,9 @@ def main(argv: list[str] | None = None) -> int:
     _vault_parser(sub, "healthcheck")
     _vault_parser(sub, "export-graph")
 
+    export_wiki = _vault_parser(sub, "export-wiki")
+    export_wiki.add_argument("--out", required=True)
+
     retrieve = _vault_parser(sub, "retrieve-bundle")
     retrieve.add_argument("--query", required=True)
     retrieve.add_argument("--max-tokens", type=int, default=1500)
@@ -64,6 +67,8 @@ def _dispatch(args: argparse.Namespace):
         raise ValueError("--vault is required")
     if args.command == "export-graph":
         return tools.export_graph(vault)
+    if args.command == "export-wiki":
+        return tools.export_wiki(vault, args.out)
     if args.command == "retrieve-bundle":
         return tools.retrieve_bundle(
             vault,

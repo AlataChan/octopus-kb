@@ -15,6 +15,11 @@ def kb_export_graph(vault: str) -> dict:
 
 
 @mcp.tool()
+def kb_export_wiki(vault: str, out_dir: str) -> dict:
+    return tools.export_wiki(vault, out_dir)
+
+
+@mcp.tool()
 def kb_retrieve_bundle(vault: str, query: str, max_tokens: int = 1500, max_text_chars: int = 4000) -> dict:
     return tools.retrieve_bundle(vault, query, max_tokens=max_tokens, max_text_chars=max_text_chars)
 

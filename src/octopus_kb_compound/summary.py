@@ -24,7 +24,7 @@ def summarize_vault(root: str | Path) -> VaultSummary:
     root_path = Path(root)
     profile = load_vault_profile(root_path)
     pages = ObsidianStore(root_path, profile).list_page_records()
-    findings = lint_pages(pages)
+    findings = lint_pages(pages, vault_root=root_path)
     return VaultSummary(
         total_pages=len(pages),
         types=Counter(_field(page, "type") for page in pages),

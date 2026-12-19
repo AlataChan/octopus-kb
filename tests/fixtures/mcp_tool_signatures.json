@@ -9,6 +9,21 @@
     ],
     "returns": "dict"
   },
+  "kb_export_wiki": {
+    "parameters": [
+      {
+        "name": "vault",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "out_dir",
+        "annotation": "str",
+        "default": null
+      }
+    ],
+    "returns": "dict"
+  },
   "kb_retrieve_bundle": {
     "parameters": [
       {

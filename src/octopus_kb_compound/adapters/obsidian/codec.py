@@ -11,6 +11,7 @@ from octopus_kb_compound.canonical import _canonical_key
 from octopus_kb_compound.ckr.models import CanonicalPage, CanonicalRef
 from octopus_kb_compound.links import frontmatter_aliases, normalize_page_name
 from octopus_kb_compound.models import PageRecord
+from octopus_kb_compound.yamlcodec import dump_frontmatter_styled
 
 
 def page_record_to_canonical(page: PageRecord) -> CanonicalPage:
@@ -98,29 +99,5 @@ def _fallback_ref_id(page: PageRecord) -> str:
 
 
 def _render_frontmatter(frontmatter: dict[str, Any]) -> str:
-    lines: list[str] = []
-    for key, value in frontmatter.items():
-        if value is None:
-            continue
-        if isinstance(value, list):
-            if not value:
-                lines.append(f"{key}: []")
-                continue
-            lines.append(f"{key}:")
-            for item in value:
-                lines.append(f"  - {_quote_scalar(item)}")
-            continue
-        if isinstance(value, str) and "\n" in value:
-            lines.append(f"{key}: |")
-            for line in value.splitlines():
-                lines.append(f"  {line}")
-            continue
-        lines.append(f"{key}: {_quote_scalar(value)}")
-    return "\n".join(lines) + "\n"
-
-
-def _quote_scalar(value: Any) -> str:
-    text = str(value)
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return dump_frontmatter_styled(frontmatter, quote_strings=True)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
@@ -16,10 +17,54 @@ from octopus_kb_compound.controls import (
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_MODEL = "qwen2.5:7b-instruct"
+DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DEFAULT_MAX_TOTAL_IMAGE_BYTES = 200 * 1024 * 1024
 
 
 class ConfigError(Exception):
     """Raised when `.octopus-kb/config.toml` is invalid."""
+
+
+class IngestConfig(BaseModel):
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+    max_total_image_bytes: int = DEFAULT_MAX_TOTAL_IMAGE_BYTES
+
+
+class ExportConfig(BaseModel):
+    asset_base_url: str | None = None
+
+
+def validate_asset_base_url(value: object) -> str:
+    """Validate ``export.asset_base_url``: http/https only, no query/fragment/credentials."""
+    if not isinstance(value, str):
+        raise ConfigError("Invalid export.asset_base_url: must be a string")
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ConfigError("Invalid export.asset_base_url: must be a non-empty URL without whitespace")
+    cred_err = endpoint_credential_error(value)
+    if cred_err is not None:
+        raise ConfigError(f"Invalid export.asset_base_url: {cred_err}")
+    if "?" in value:
+        raise ConfigError("Invalid export.asset_base_url: query strings are not allowed")
+    if "#" in value:
+        raise ConfigError("Invalid export.asset_base_url: fragments are not allowed")
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"Invalid export.asset_base_url: {safe_diag(exc, limit=200)}") from None
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ConfigError("Invalid export.asset_base_url: only http and https schemes are allowed")
+    if not parsed.hostname:
+        raise ConfigError("Invalid export.asset_base_url: hostname is required")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ConfigError("Invalid export.asset_base_url: must not contain URL userinfo credentials")
+    if parsed.query:
+        raise ConfigError("Invalid export.asset_base_url: query strings are not allowed")
+    if parsed.fragment:
+        raise ConfigError("Invalid export.asset_base_url: fragments are not allowed")
+    return value.rstrip("/")
 
 
 class Profile(BaseModel):
@@ -48,9 +93,17 @@ class _ProfileConfig(BaseModel):
 
 
 class Config:
-    def __init__(self, default_profile: str, profiles: dict[str, _ProfileConfig]) -> None:
+    def __init__(
+        self,
+        default_profile: str,
+        profiles: dict[str, _ProfileConfig],
+        ingest: IngestConfig | None = None,
+        export: ExportConfig | None = None,
+    ) -> None:
         self.default_profile = default_profile
         self.profiles = profiles
+        self.ingest = ingest or IngestConfig()
+        self.export = export or ExportConfig()
 
     def resolve_profile(self, name: str | None = None) -> Profile:
         profile_name = name or self.default_profile
@@ -119,7 +172,41 @@ def load_config(vault_root: str | Path) -> Config:
         default_profile = "default"
     if default_profile not in profiles:
         raise ConfigError(f"Default LLM profile not found: {default_profile}")
-    return Config(default_profile=default_profile, profiles=profiles)
+    ingest_cfg = _parse_ingest_config(data.get("ingest"))
+    export_cfg = _parse_export_config(data.get("export"))
+    return Config(
+        default_profile=default_profile,
+        profiles=profiles,
+        ingest=ingest_cfg,
+        export=export_cfg,
+    )
+
+
+def _parse_export_config(raw: object) -> ExportConfig:
+    if raw is None:
+        return ExportConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("Invalid [export] section in config.toml: must be a table")
+    if "asset_base_url" not in raw:
+        return ExportConfig()
+    normalized = validate_asset_base_url(raw["asset_base_url"])
+    return ExportConfig(asset_base_url=normalized)
+
+
+def _parse_ingest_config(raw: object) -> IngestConfig:
+    if raw is None:
+        return IngestConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("Invalid [ingest] section in config.toml: must be a table")
+    kwargs: dict[str, int] = {}
+    for key in ("max_file_bytes", "max_image_bytes", "max_total_image_bytes"):
+        if key not in raw:
+            continue
+        limit = raw[key]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ConfigError(f"Invalid ingest.{key}: must be a positive integer")
+        kwargs[key] = limit
+    return IngestConfig(**kwargs)
 
 
 def _find_config_path(root: Path) -> Path | None:

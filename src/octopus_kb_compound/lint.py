@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from octopus_kb_compound.adapters.obsidian.codec import page_record_to_canonical
 from octopus_kb_compound.adapters.obsidian.lint_obsidian import lint_obsidian_pages
 from octopus_kb_compound.ckr.lint import lint_ckr_pages
 from octopus_kb_compound.models import LintFinding, PageRecord
 
 
-def lint_pages(pages: list[PageRecord]) -> list[LintFinding]:
+def lint_pages(
+    pages: list[PageRecord],
+    *,
+    vault_root: Path | None = None,
+) -> list[LintFinding]:
     """Return CKR-level findings plus Obsidian-specific wikilink findings.
 
     `MISSING_ROLE` and `MISSING_SUMMARY` remain for backward compatibility;
@@ -14,5 +20,7 @@ def lint_pages(pages: list[PageRecord]) -> list[LintFinding]:
     """
 
     canonical_pages = [page_record_to_canonical(page) for page in pages]
-    return lint_ckr_pages(canonical_pages) + lint_obsidian_pages(pages)
+    return lint_ckr_pages(canonical_pages) + lint_obsidian_pages(
+        pages, vault_root=vault_root
+    )
 

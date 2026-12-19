@@ -347,11 +347,11 @@ def test_r12_6_overlay_lint_parity_broken_link_and_duplicate_canonical(tmp_path)
 def test_d7_dry_validate_performs_no_writes_for_all_outcomes(tmp_path):
     vault = _seed(tmp_path)
     _seed_concept(vault, "wiki/concepts/Topic.md", title="Topic")
-    # Also create a non-round-trippable page (inline aliases + comment)
+    # Also create a non-round-trippable page (comment inside the replaced aliases span)
     lossy = vault / "wiki" / "concepts" / "Lossy.md"
     lossy.write_text(
-        '---\n# comment\ntitle: "Lossy"\ntype: concept\nlang: en\nrole: concept\n'
-        'layer: wiki\nsource_of_truth: canonical\naliases: [A, B]\ntags: []\nsummary: "s"\n---\n# Lossy\n',
+        '---\ntitle: "Lossy"\ntype: concept\nlang: en\nrole: concept\n'
+        'layer: wiki\nsource_of_truth: canonical\naliases: [A, # comment\n  B]\ntags: []\nsummary: "s"\n---\n# Lossy\n',
         encoding="utf-8",
     )
 

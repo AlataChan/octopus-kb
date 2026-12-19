@@ -156,12 +156,18 @@ def _write_minimal_one_image_pdf(path: Path) -> Path:
 def _install_fake_markitdown(monkeypatch, text_by_name: dict[str, str]) -> None:
     fake_module = types.ModuleType("markitdown")
 
+    class FakeStreamInfo:
+        def __init__(self, *, extension=None, filename=None, **_kw):
+            self.extension = extension
+            self.filename = filename
+
     class FakeMarkItDown:
-        def convert(self, file_path: str):
-            name = Path(file_path).name
+        def convert_stream(self, stream, *, stream_info=None, **kwargs):
+            name = stream_info.filename if stream_info is not None else ""
             return types.SimpleNamespace(text_content=text_by_name[name])
 
     fake_module.MarkItDown = FakeMarkItDown
+    fake_module.StreamInfo = FakeStreamInfo
     monkeypatch.setitem(sys.modules, "markitdown", fake_module)
 
 
@@ -226,48 +232,90 @@ def test_v_probe_c2_one_image_two_placement_docx_reports_images_dropped_2_and_so
     docx_path = _write_minimal_docx(tmp_path / "sample.docx", image_placements=2)
     plain_docx = _write_minimal_docx(tmp_path / "plain.docx", image_placements=0)
     expected_sha = hashlib.sha256(docx_path.read_bytes()).hexdigest()
+    expected_png_sha12 = hashlib.sha256(_TINY_PNG).hexdigest()[:12]
 
     has_real_docx = (
         importlib.util.find_spec("markitdown") is not None
         and importlib.util.find_spec("mammoth") is not None
     )
     if not has_real_docx:
+        tiny_b64 = base64.b64encode(_TINY_PNG).decode("ascii")
         _install_fake_markitdown(
             monkeypatch,
             {
                 "sample.docx": (
-                    "# Sample\n\nBefore\n\n![](data:image/png;base64...)\n\n"
-                    "Middle\n\n![](data:image/png;base64...)\n\nAfter\n"
+                    f"# Sample\n\nBefore\n\n![](data:image/png;base64,{tiny_b64})\n\n"
+                    f"Middle\n\n![](data:image/png;base64,{tiny_b64})\n\nAfter\n"
                 ),
                 "plain.docx": "# Plain\n\nText only.\n",
             },
         )
 
+    # v0.7 I1: valid DOCX images are preserved and deduplicated (asset_count: 1, images_dropped: 0)
     rc = main(["ingest-file", str(docx_path), "--vault", str(vault)])
     captured = capsys.readouterr()
     assert rc == 0
     assert f"source_sha256: {expected_sha}" in captured.out
-    assert "images_dropped: 2" in captured.out
-    assert captured.err.strip(), "must warn when DOCX images are dropped"
-    assert "2" in captured.err
+    assert "asset_count: 1" in captured.out
+    assert "images_dropped: 0" in captured.out
+    assert captured.err.strip() == ""
 
     output_path = Path(captured.out.splitlines()[0].strip())
     assert output_path.is_file()
     fm = _parse_frontmatter_yaml(output_path)
     assert fm["source_file"] == "sample.docx"
     assert fm["source_sha256"] == expected_sha
-    assert fm["images_dropped"] == 2
+    assert fm["asset_count"] == 1
+    assert fm["images_dropped"] == 0
+    asset_file = vault / "raw" / "assets" / "sample" / f"{expected_png_sha12}.png"
+    assert asset_file.read_bytes() == _TINY_PNG
+    assert output_path.read_text(encoding="utf-8").count(f"![](assets/sample/{expected_png_sha12}.png)") == 2
 
-    # Control: DOCX with zero images reports images_dropped: 0 without warning
+    # Control: DOCX with zero images reports asset_count: 0, images_dropped: 0 without warning
     rc2 = main(["ingest-file", str(plain_docx), "--vault", str(vault)])
     cap2 = capsys.readouterr()
     assert rc2 == 0
+    assert "asset_count: 0" in cap2.out
     assert "images_dropped: 0" in cap2.out
     assert cap2.err.strip() == ""
     out2 = Path(cap2.out.splitlines()[0].strip())
     fm2 = _parse_frontmatter_yaml(out2)
+    assert fm2["asset_count"] == 0
     assert fm2["images_dropped"] == 0
     assert fm2["source_sha256"] == hashlib.sha256(plain_docx.read_bytes()).hexdigest()
+
+    # Unpreserved placeholder coverage: malformed + oversize images report images_dropped: 2 with warning
+    (vault / ".octopus-kb").mkdir(exist_ok=True)
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        "version = 1\n\n[ingest]\nmax_image_bytes = 32\n",
+        encoding="utf-8",
+    )
+    over_b64 = base64.b64encode(_TINY_PNG).decode("ascii")
+    broken_docx = tmp_path / "broken.docx"
+    broken_docx.write_bytes(b"synthetic-broken-docx")
+    _install_fake_markitdown(
+        monkeypatch,
+        {
+            "broken.docx": (
+                "# Broken\n\n"
+                "![Bad](data:image/png;base64,!!!not-b64!!!)\n\n"
+                f"![Big](data:image/png;base64,{over_b64})\n"
+            ),
+        },
+    )
+    rc3 = main(["ingest-file", str(broken_docx), "--vault", str(vault)])
+    cap3 = capsys.readouterr()
+    assert rc3 == 0
+    assert "asset_count: 0" in cap3.out
+    assert "images_dropped: 2" in cap3.out
+    assert cap3.err.strip(), "must warn when DOCX images cannot be preserved"
+    out3 = Path(cap3.out.splitlines()[0].strip())
+    fm3 = _parse_frontmatter_yaml(out3)
+    assert fm3["asset_count"] == 0
+    assert fm3["images_dropped"] == 2
+    body3 = out3.read_text(encoding="utf-8")
+    assert "![Bad](#image-unavailable)" in body3
+    assert "![Big](#image-unavailable)" in body3
 
 
 def test_f8_one_image_pdf_reports_images_dropped_unknown_with_warning(

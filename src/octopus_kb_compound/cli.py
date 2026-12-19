@@ -13,9 +13,14 @@ from octopus_kb_compound.apply import (
 )
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound import __version__, ingest
+from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.envelope import ingest_envelope
-from octopus_kb_compound.export import export_graph_artifacts
-from octopus_kb_compound.frontmatter import FrontmatterError, parse_document
+from octopus_kb_compound.export import export_graph_artifacts, export_wiki_pages
+from octopus_kb_compound.frontmatter import (
+    FrontmatterError,
+    has_frontmatter_delimiter,
+    parse_document,
+)
 from octopus_kb_compound.impact import find_impacted_pages
 from octopus_kb_compound.ingest import OptionalDependencyMissing
 from octopus_kb_compound.inbox import (
@@ -30,7 +35,7 @@ from octopus_kb_compound.lookup import lookup_term
 from octopus_kb_compound.migrate import inspect_vault_for_migration, normalize_vault, render_migration_report
 from octopus_kb_compound.neighbors import compute_neighbors
 from octopus_kb_compound.planner import plan_maintenance, render_plan
-from octopus_kb_compound.profile import load_vault_profile
+from octopus_kb_compound.profile import ProfileError, load_vault_profile
 from octopus_kb_compound.propose import (
     ProposeInputError,
     ProposeRuntimeError,
@@ -88,6 +93,11 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_file_parser.add_argument("--vault", required=True, type=Path)
     ingest_file_parser.add_argument("--tags", default="")
     ingest_file_parser.add_argument("--lang", default="zh")
+    ingest_file_parser.add_argument(
+        "--keep-original",
+        action="store_true",
+        help="Copy the original binary into raw/originals/<final-stem>.<ext>.",
+    )
 
     summary_parser = subparsers.add_parser("vault-summary", help="Summarize vault structure, entries, and lint findings.")
     summary_parser.add_argument("vault", type=Path)
@@ -112,6 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser = subparsers.add_parser("export-graph", help="Export graph-aware JSON artifacts for retrieval systems.")
     export_parser.add_argument("vault", type=Path)
     export_parser.add_argument("--out", required=True, type=Path)
+
+    export_wiki_parser = subparsers.add_parser(
+        "export-wiki",
+        help="Export a copy of wiki/**.md, optionally rewriting image links to export.asset_base_url.",
+    )
+    export_wiki_parser.add_argument("--vault", required=True, type=Path)
+    export_wiki_parser.add_argument("--out", required=True, type=Path)
 
     validate_frontmatter_parser = subparsers.add_parser(
         "validate-frontmatter",
@@ -202,6 +219,9 @@ def main(argv: list[str] | None = None) -> int:
     except VaultRootError as exc:
         print(exc.reason, file=sys.stderr)
         return 2
+    except ProfileError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -217,7 +237,7 @@ def _main(argv: list[str] | None = None) -> int:
         profile = load_vault_profile(args.vault)
         store = ObsidianStore(args.vault, profile)
         pages = store.list_page_records()
-        findings = lint_pages(pages)
+        findings = lint_pages(pages, vault_root=args.vault)
         if args.json:
             rows = []
             for finding in findings:
@@ -240,7 +260,12 @@ def _main(argv: list[str] | None = None) -> int:
         profile = load_vault_profile(args.vault)
         pages = ObsidianStore(args.vault, profile).list_page_records()
         target_page = load_page(args.vault / page_rel, root=args.vault)
-        suggestions = suggest_links(target_page.body, pages, current_title=target_page.title)
+        suggestions = suggest_links(
+            target_page.body,
+            pages,
+            current_title=target_page.title,
+            current_path=target_page.path,
+        )
         for suggestion in suggestions:
             print(f"{suggestion.target_title}\t{suggestion.anchor_text}\t{suggestion.reason}")
         return 0
@@ -278,39 +303,37 @@ def _main(argv: list[str] | None = None) -> int:
             require_inside(args.vault, args.path)
 
         try:
-            body, metadata = ingest.convert_file_to_markdown(str(args.path))
-            output_path = ingest.generate_raw_page(
-                body,
-                metadata,
-                args.vault / "raw",
+            config = load_config(args.vault)
+            result = ingest.ingest_file(
+                args.path,
+                args.vault,
                 lang=args.lang,
                 tags=_parse_tags(args.tags),
-                vault=args.vault,
+                max_file_bytes=config.ingest.max_file_bytes,
+                max_image_bytes=config.ingest.max_image_bytes,
+                max_total_image_bytes=config.ingest.max_total_image_bytes,
+                keep_original=args.keep_original,
             )
         except OptionalDependencyMissing as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (ConfigError, OSError, RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
 
-        print(output_path)
-        if metadata.get("source_sha256"):
-            print(f"source_sha256: {metadata['source_sha256']}")
-        images_dropped = metadata.get("images_dropped")
-        if images_dropped is not None:
-            print(f"images_dropped: {images_dropped}")
-            if images_dropped == "unknown":
-                fmt = metadata.get("original_format") or "file"
-                print(
-                    f"warning: image loss cannot be detected for .{fmt}; images may be missing (images_dropped: unknown)",
-                    file=sys.stderr,
-                )
-            elif isinstance(images_dropped, int) and images_dropped > 0:
-                print(
-                    f"warning: {images_dropped} embedded image(s) dropped during DOCX conversion (images_dropped: {images_dropped})",
-                    file=sys.stderr,
-                )
+        print(result.path)
+        if result.source_sha256:
+            print(f"source_sha256: {result.source_sha256}")
+        if result.asset_count is not None:
+            print(f"asset_count: {result.asset_count}")
+        if result.images_unsupported > 0:
+            print(f"images_unsupported: {result.images_unsupported}")
+        if result.images_dropped is not None:
+            print(f"images_dropped: {result.images_dropped}")
+        if result.original_path is not None:
+            print(f"original_path: {result.original_path}")
+        for warning in result.warnings:
+            print(warning, file=sys.stderr)
         return 0
 
     if args.command == "ingest-envelope":
@@ -406,6 +429,32 @@ def _main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         print(args.out)
+        return 0
+
+    if args.command == "export-wiki":
+        rc = _validate_vault_dir(args.vault)
+        if rc is not None:
+            return rc
+        try:
+            config = load_config(args.vault)
+            result = export_wiki_pages(
+                args.vault,
+                args.out,
+                asset_base_url=config.export.asset_base_url,
+            )
+        except (ConfigError, ValidateInputError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except (ValidateRuntimeError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(result.out_dir)
+        print(f"pages_exported: {result.pages_exported}")
+        print(f"links_rewritten: {result.links_rewritten}")
+        if result.note:
+            print(f"note: {result.note}")
+        for warning in result.warnings:
+            print(warning, file=sys.stderr)
         return 0
 
     if args.command == "validate-frontmatter":
@@ -863,7 +912,7 @@ def _collect_frontmatter_findings(path: Path) -> list[dict[str, str]]:
 
 def _validate_frontmatter_file(path: Path, display_path: str) -> list[dict[str, str]]:
     raw = path.read_text(encoding="utf-8", errors="replace")
-    if not raw.replace("\r\n", "\n").replace("\r", "\n").startswith("---\n"):
+    if not has_frontmatter_delimiter(raw):
         return []
     try:
         frontmatter, _ = parse_document(raw, strict=True)

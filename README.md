@@ -105,6 +105,11 @@ raw source ──propose──▶ .proposals/<id>.json
 
 Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`update_body`, `delete_page`, `rename_page`) deferred to v0.7+.
 
+> **Behavior guarantees (v0.7.0):**
+> - **Frontmatter & comment preservation:** `add_alias` surgically edits only the `aliases` value span (or appends an `aliases:` block in a block-style root mapping), preserving every byte outside `aliases` — including comments elsewhere, quotes, CRLF, and raw scalar spellings. Comments or anchors inside the replaced `aliases` span, and flow-style root mappings (`{...}`) without an existing `aliases` key, safely refuse with `FrontmatterNotRoundTrippableError` (a flow-style root mapping with an existing `aliases` key is updated in place).
+> - **Explicit path resolution:** Across wikilink resolution and `lookup`, any target containing `/`, starting with `./` or `/`, or ending in `.md` (classified before stripping) strips at most one leading `./` or `/` and matches an exact, case-sensitive vault-relative path as given and then with `.md` appended — with no title, alias, or case-fold fallback. The sole exception is verbatim `page.title` lookup of active delivery-envelope revision part identifiers on `.octopus-kb/revisions/<rev>/<part>.md` pages when the target has no leading `./` or `/` and does not end in `.md`.
+> - **Recovery apply-log consistency check:** Every recovery branch (pending rollback and terminal cleanup, scoped `.octopus-kb/txn/<id>.a<N>/` and legacy bare `.octopus-kb/txn/<id>/`, across `pending`, `applied`, `rolled_back`, and `rolled_back_with_conflicts`) validates `.octopus-kb/apply-log.jsonl` at the byte level before any page mutation, deletion, or quarantine — refusing malformed `attempt` fields on any matching row (`apply_log_invalid_attempt:<id>`) regardless of order, and refusing `pending` audits superseded by a valid `applied` log row at `attempt >= N` or a visible later closed audit (`txn_superseded:<id>@a<M>` for scoped, `legacy_txn_superseded:<id>@a<M>` for legacy layouts). Finish syncing replicas before running recovery: recovery still judges only locally present evidence (missing, empty, or lagging logs remain a documented limitation; see [docs/recovery.md](docs/recovery.md)).
+
 ### Maintenance
 
 | Command | Purpose |
@@ -120,9 +125,9 @@ Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`updat
 | Command | Purpose |
 |---|---|
 | `octopus-kb ingest-url <url> --vault <v> [--tags t1,t2] [--lang zh]` | Fetch a public URL via Jina Reader → `raw/*.md`. Rejects localhost and private IPs |
-| `octopus-kb ingest-file <path> --vault <v> [--tags t1,t2] [--lang zh]` | Convert a local file via `markitdown` → `raw/*.md` |
+| `octopus-kb ingest-file <path> --vault <v> [--tags t1,t2] [--lang zh] [--keep-original]` | Convert a local file via `markitdown` → `raw/*.md` (preserving DOCX images in `raw/assets/`; `--keep-original` copies original binary to `raw/originals/`) |
 
-> **Note:** The `[ingest]` extra (`markitdown[docx,pdf]>=0.1.5`) supports DOCX and PDF only; `.pptx` files are unsupported and fail with a missing-dependency error.
+> **Note:** The `[ingest]` extra (`markitdown[docx,pdf]>=0.1.5`) supports DOCX and PDF only; `.pptx` files are unsupported and fail with a missing-dependency error. Generated ingest slugs and filenames (ingest titles and URL fallback slugs, carried uncapped from fetch to write on `ingest-url`) are capped at **120 UTF-8 bytes** on a character boundary with a `-<sha256[:8]>` suffix hashed once from the full source slug when truncated (short names stay unchanged). Proposal paths are never rewritten on apply; validation checks component length across every proposal path field (`source.path`, operation targets, and `source_span.path`) before rule deferral or inbox placement and refuses any component longer than **255 UTF-8 bytes** as `path_component_too_long:<path>`. `ingest-file` enforces a configurable input file size limit via `ingest.max_file_bytes` in `.octopus-kb/config.toml` (default **64 MiB** / `67108864` bytes) and forwards it to conversion, refusing larger files before conversion with `ingest_file_too_large:<bytes>><limit>`. Converter exceptions (including `markitdown`'s internal archive limits such as `ArchiveLimitExceeded`) are caught at the ingest boundary and reported as `ingest_conversion_failed:<ExcName>: <short message>` with exit `2` and no traceback while preserving the converter's own limits.
 
 ### Migration / Export
 
@@ -131,6 +136,7 @@ Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`updat
 | `octopus-kb inspect-vault <vault>` | Read-only migration preview: malformed frontmatter, missing entry files |
 | `octopus-kb normalize-vault <vault> [--apply] [--in-place]` | Staged-by-default migration. `--in-place` requires `--apply` and uses backup+rollback |
 | `octopus-kb export-graph <vault> --out <dir>` | Atomic export: `nodes.json` + `edges.json` + `manifest.json` + `aliases.json` |
+| `octopus-kb export-wiki --vault <v> --out <dir>` | Copy `wiki/**.md` into a brand-new `<dir>` (refuses existing paths); rewrites local image links/embeds to `export.asset_base_url` when configured |
 
 ### Eval Harness
 
@@ -142,6 +148,18 @@ Deterministic benchmark: pure-Python grep vs `octopus-kb` path, no subprocess, b
 | `octopus-kb eval report --run <dir> [--format markdown]` | Re-render `summary.md` from prior run artifacts |
 
 See `docs/benchmarks/v1.md` for the committed v1 baseline under `eval/runs/2026-04-18-baseline/`.
+
+---
+
+## Images
+
+`octopus-kb` stays lightweight (no OCR, no VLM, no vector database) and handles DOCX images locally:
+
+- **Local preservation (`ingest-file`):** Embedded images in `.docx` files are located by scanning code-masked converter output for image data URIs only (`data:image/<subtype>[;params];base64,<payload>`, independent of balanced Markdown image syntax, while respecting backslash-escaped backticks and preserving real fenced/inline code examples). Strict base64 payload boundaries replace only the image URI span so surrounding punctuation/prose stays byte-identical, and non-image `data:` URIs (such as `data:text/plain;base64,...`) are left untouched and do not count against the image budget. The parenthesis-matching table in the Markdown image parser is linear, while long malformed MIME parameter chains, many inline code spans in a single paragraph, and many replacements in a single page are not yet linear; line-wrapped base64 image data is not supported and may be saved truncated. Images are checked against per-image and per-document bounds *before* base64 decoding from encoded length and padding, strictly decoded, deduplicated and accounted once by full SHA-256 into `raw/assets/<doc-slug>/<sha256[:12]>.<ext>` (matching the raw page's T3-capped final stem, including collision suffixes, with canonical MIME-to-extension mapping from the first occurrence), and referenced via standard escaped relative Markdown links (`![alt](assets/<doc-slug>/<file>)`; standalone image URI hits replace only the URI). Configurable limits in `.octopus-kb/config.toml` cap **retained image files** (`ingest.max_image_bytes`, default **20 MiB** per retained image, and `ingest.max_total_image_bytes`, default **200 MiB** total retained images per document; converter text is materialized in memory and very long single-line data URIs need significantly more memory than their own size); malformed or over-limit images leave `#image-unavailable` placeholders counted in `images_dropped` with warnings printed to stderr, and an in-code invariant verifies no `data:image/...;base64,` URI remains outside real code. EMF/WMF images are saved and counted in `images_unsupported` with a warning; unknown `image/*` MIME types are saved as `.bin` with a warning; SVG is saved as a file and never inlined. Passing `--keep-original` also copies the source binary (from the same single file snapshot used for hashing and conversion) to `raw/originals/<final-stem>.<ext>`; `source_sha256` and basename-only `source_file` are always recorded. On ingest failure, cleanup removes newly created dependencies only when the page is proven absent and both file identity (`(st_dev, st_ino)`) and SHA-256 content still match; any mismatch, missing identity, or visible/uncertain page retains the files and reports `ingest_retained:<paths>`. PDF, HTML, and URLs keep their existing behavior (`images_dropped: unknown` for PDF/other local formats).
+- **Reaching Dify and other downstream tools (`export-wiki`):** Because downstream tools such as Dify fetch only `http://` or `https://` image URLs (and ignore local relative paths), images preserved locally in `raw/assets/` do **not** render in Dify by default. To deliver images to Dify:
+  1. Host your vault's `raw/assets/` tree over HTTP(S) and configure `export.asset_base_url` (HTTP/HTTPS only, no query string, fragment, or URL credentials) in `.octopus-kb/config.toml`.
+  2. Run `octopus-kb export-wiki --vault <v> --out <dir>`. This writes a mirrored copy of `wiki/**.md` under `<dir>/wiki/` (never modifying the vault) and rewrites in-vault Markdown image links and Obsidian image embeds (`![[file.ext]]`) to `<asset_base_url>/<vault-relative path>` with RFC 3986 segment percent-encoding. `export-wiki` always writes a new directory and never deletes anything: if an ordinary error occurs after creating `<dir>`, the partial export is left in `<dir>` with `export_incomplete:<dir>` so you can inspect or delete it and run again (an interrupt also leaves the partial tree intact, without that message); to re-export, choose a new path or delete the old export. Without `export.asset_base_url`, `export-wiki` writes a byte-identical copy and notes that relative images will not render in downstream tools.
+- **Verification status:** The `asset_base_url` + `export-wiki` workflow for Dify has **not yet been verified end-to-end on a live Dify deployment**; treat live Dify image rendering as pending verification with a real deployment.
 
 ---
 
@@ -177,6 +195,10 @@ api_key_env = "ANTHROPIC_API_KEY"
 ```
 
 Override per-call: `octopus-kb propose raw/foo.md --vault . --profile cloud-cheap`.
+
+Optional `[ingest]` section in `.octopus-kb/config.toml` sets `max_file_bytes` (positive integer, default `67108864` = 64 MiB), `max_image_bytes` (default `20971520` = 20 MiB limit on each retained DOCX image file), and `max_total_image_bytes` (default `209715200` = 200 MiB limit on total retained DOCX image files per document; checked before base64 decoding, while converter output is still held in memory and very long single-line data URIs need significantly more memory than their own size) for `ingest-file`; `max_file_bytes` is forwarded into file conversion so raising or lowering it takes effect, refusing larger files before conversion with `ingest_file_too_large:<bytes>><limit>`.
+
+Optional `[export]` section sets `asset_base_url` (HTTP or HTTPS URL without query string, fragment, or credentials) used by `octopus-kb export-wiki` (and MCP `kb_export_wiki`) to rewrite local image links and embeds to absolute URLs without modifying the vault.
 
 ### Model Policy (`OCTOPUS_KB_MODEL_POLICY`)
 

@@ -1,0 +1,758 @@
+{
+  "baseline_commit": "68dd5e4560762c7fb8bda5edf8aaf9d0befe335b",
+  "case_count": 74,
+  "cases": {
+    "example:examples/expanded-vault/AGENTS.md": {
+      "example_path": "examples/expanded-vault/AGENTS.md",
+      "old_frontmatter": {
+        "title": "AGENTS",
+        "type": "meta",
+        "lang": "en",
+        "role": "schema",
+        "layer": "wiki",
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Expanded schema for team-oriented octopus-kb workflows."
+      },
+      "old_body": "\n# Expanded Vault Schema\n\nUse this vault to exercise retrieval, maintenance, migration, and export flows.\n\n## Retrieval\n\nFollow `schema -> index -> concept -> raw source`. Prefer synthesized wiki pages for orientation and raw sources for verification.\n\n## Maintenance\n\nRun `plan-maintenance` before editing durable wiki pages, update [[INDEX]] and [[LOG]] together, and run lint after changes."
+    },
+    "example:examples/expanded-vault/raw/rag-operations-source.md": {
+      "example_path": "examples/expanded-vault/raw/rag-operations-source.md",
+      "old_frontmatter": {
+        "title": "RAG Operations Source",
+        "type": "raw_source",
+        "lang": "en",
+        "role": "raw_source",
+        "layer": "source",
+        "tags": [
+          "AI/LLM/RAG"
+        ],
+        "summary": "Source note describing persistent RAG operations."
+      },
+      "old_body": "\n# RAG Operations Source\n\nPersistent RAG systems need raw evidence, synthesized wiki pages, maintenance logs, and retrieval paths that make uncertainty visible."
+    },
+    "example:examples/expanded-vault/wiki/INDEX.md": {
+      "example_path": "examples/expanded-vault/wiki/INDEX.md",
+      "old_frontmatter": {
+        "title": "INDEX",
+        "type": "meta",
+        "lang": "en",
+        "role": "index",
+        "layer": "wiki",
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Navigation hub for the expanded example vault."
+      },
+      "old_body": "\n# INDEX\n\n- [[RAG Operations]]: concept page for operating a persistent knowledge base.\n- [[Vector Store]] and [[Knowledge Graph]]: canonical entity pages.\n- [[Vector Store vs Knowledge Graph]]: comparison page for retrieval architecture trade-offs.\n- [[RAG Knowledge Base Timeline]]: timeline page for operational evolution.\n- [[LOG]]: maintenance history."
+    },
+    "example:examples/expanded-vault/wiki/LOG.md": {
+      "example_path": "examples/expanded-vault/wiki/LOG.md",
+      "old_frontmatter": {
+        "title": "LOG",
+        "type": "meta",
+        "lang": "en",
+        "role": "log",
+        "layer": "wiki",
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Maintenance trail for the expanded example vault.",
+        "changelog": [
+          "2026-04-14: created expanded vault"
+        ]
+      },
+      "old_body": "\n# LOG\n\n- Created [[RAG Operations]] from [[RAG Operations Source]].\n- Added [[Vector Store vs Knowledge Graph]] to document architecture trade-offs.\n- Added [[RAG Knowledge Base Timeline]] for workflow evolution."
+    },
+    "example:examples/expanded-vault/wiki/comparisons/Vector Store vs Knowledge Graph.md": {
+      "example_path": "examples/expanded-vault/wiki/comparisons/Vector Store vs Knowledge Graph.md",
+      "old_frontmatter": {
+        "title": "Vector Store vs Knowledge Graph",
+        "type": "comparison",
+        "lang": "en",
+        "role": "comparison",
+        "layer": "wiki",
+        "canonical_name": "Vector Store vs Knowledge Graph",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "related_entities": [
+          "Vector Store",
+          "Knowledge Graph"
+        ],
+        "tags": [
+          "AI/LLM/RAG"
+        ],
+        "summary": "Vector stores optimize similarity lookup while knowledge graphs optimize explicit relationship traversal."
+      },
+      "old_body": "\n# Vector Store vs Knowledge Graph\n\n[[Vector Store]] is useful for semantic recall. [[Knowledge Graph]] is useful when the retrieval path must expose explicit relationships."
+    },
+    "example:examples/expanded-vault/wiki/concepts/RAG Operations.md": {
+      "example_path": "examples/expanded-vault/wiki/concepts/RAG Operations.md",
+      "old_frontmatter": {
+        "title": "RAG Operations",
+        "type": "concept",
+        "lang": "en",
+        "role": "concept",
+        "layer": "wiki",
+        "canonical_name": "RAG Operations",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "related_entities": [
+          "Vector Store",
+          "Knowledge Graph"
+        ],
+        "aliases": [
+          "knowledge base operations"
+        ],
+        "tags": [
+          "AI/LLM/RAG"
+        ],
+        "summary": "Operating a persistent RAG knowledge base requires evidence capture, wiki maintenance, lint, and retrieval discipline."
+      },
+      "old_body": "\n# RAG Operations\n\nRAG operations connect [[Vector Store]], [[Knowledge Graph]], and durable wiki pages.\n\nThe raw evidence lives in [[RAG Operations Source]]. The comparison page [[Vector Store vs Knowledge Graph]] captures the primary architecture trade-off."
+    },
+    "example:examples/expanded-vault/wiki/entities/Knowledge Graph.md": {
+      "example_path": "examples/expanded-vault/wiki/entities/Knowledge Graph.md",
+      "old_frontmatter": {
+        "title": "Knowledge Graph",
+        "type": "entity",
+        "lang": "en",
+        "role": "entity",
+        "layer": "wiki",
+        "canonical_name": "Knowledge Graph",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "aliases": [
+          "Graph Knowledge Base"
+        ],
+        "tags": [
+          "AI/Knowledge-Graph"
+        ],
+        "summary": "Knowledge graphs preserve explicit entity and relationship structure."
+      },
+      "old_body": "\n# Knowledge Graph\n\nA knowledge graph makes relationships explicit for [[RAG Operations]] and graph-aware retrieval."
+    },
+    "example:examples/expanded-vault/wiki/entities/Vector Store.md": {
+      "example_path": "examples/expanded-vault/wiki/entities/Vector Store.md",
+      "old_frontmatter": {
+        "title": "Vector Store",
+        "type": "entity",
+        "lang": "en",
+        "role": "entity",
+        "layer": "wiki",
+        "canonical_name": "Vector Store",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "aliases": [
+          "Vector Database"
+        ],
+        "tags": [
+          "AI/LLM/RAG"
+        ],
+        "summary": "Vector stores support similarity search over embedded chunks."
+      },
+      "old_body": "\n# Vector Store\n\nA vector store helps retrieve semantically similar chunks for [[RAG Operations]]."
+    },
+    "example:examples/expanded-vault/wiki/timelines/RAG Knowledge Base Timeline.md": {
+      "example_path": "examples/expanded-vault/wiki/timelines/RAG Knowledge Base Timeline.md",
+      "old_frontmatter": {
+        "title": "RAG Knowledge Base Timeline",
+        "type": "timeline",
+        "lang": "en",
+        "role": "timeline",
+        "layer": "wiki",
+        "canonical_name": "RAG Knowledge Base Timeline",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "related_entities": [
+          "RAG Operations"
+        ],
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Timeline of the expanded vault's knowledge-base operating workflow."
+      },
+      "old_body": "\n# RAG Knowledge Base Timeline\n\n- 2026-04-14: Established [[RAG Operations]] and linked core entities.\n- 2026-04-15: Added graph export and migration planning workflow."
+    },
+    "example:examples/minimal-vault/AGENTS.md": {
+      "example_path": "examples/minimal-vault/AGENTS.md",
+      "old_frontmatter": {
+        "title": "AGENTS",
+        "type": "meta",
+        "lang": "en",
+        "role": "schema",
+        "layer": "wiki",
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Example schema for retrieval and maintenance in the minimal vault."
+      },
+      "old_body": "\n# Example Vault Schema\n\nThis schema defines how the LLM should operate on the vault.\n\n## Retrieval\n\nAlways read:\n\n1. `wiki/INDEX.md`\n2. relevant `wiki/concepts/*.md`\n3. raw sources only for verification\n\n## Maintenance\n\n- Keep raw sources immutable\n- Update concept pages before creating duplicates\n- Add wikilinks to canonical pages\n- Update `wiki/INDEX.md` when a durable page is added\n- Run lint after meaningful edits"
+    },
+    "example:examples/minimal-vault/raw/example-source.md": {
+      "example_path": "examples/minimal-vault/raw/example-source.md",
+      "old_frontmatter": {
+        "title": "Example Source",
+        "type": "raw_source",
+        "lang": "en",
+        "role": "raw_source",
+        "layer": "source",
+        "tags": [],
+        "summary": "Minimal raw source used for CLI smoke checks."
+      },
+      "old_body": "\n# Example Source\n\nThis source explains retrieval augmented generation and chunking trade-offs."
+    },
+    "example:examples/minimal-vault/wiki/INDEX.md": {
+      "example_path": "examples/minimal-vault/wiki/INDEX.md",
+      "old_frontmatter": {
+        "title": "INDEX",
+        "type": "meta",
+        "lang": "en",
+        "role": "index",
+        "layer": "wiki",
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Entry point for the example vault."
+      },
+      "old_body": "\n# INDEX\n\n- [[RAG and Knowledge Augmentation]]: retrieval, chunking, and graph-based knowledge support\n- [[Vector Store]]: canonical storage primitive used by many RAG systems\n- [[Chunking]]: segmentation policy that shapes retrieval quality\n- [[LOG]]: maintenance history for durable wiki updates"
+    },
+    "example:examples/minimal-vault/wiki/LOG.md": {
+      "example_path": "examples/minimal-vault/wiki/LOG.md",
+      "old_frontmatter": {
+        "title": "LOG",
+        "type": "meta",
+        "lang": "en",
+        "role": "log",
+        "layer": "wiki",
+        "tags": [
+          "AI/Wiki"
+        ],
+        "summary": "Lightweight maintenance log for durable wiki changes in the example vault."
+      },
+      "old_body": "\n# LOG\n\n- Added [[RAG and Knowledge Augmentation]] as the first concept page.\n- Registered [[Vector Store]] and [[Chunking]] as canonical entity pages.\n- Kept `raw/example-source.md` as the evidence layer for smoke checks."
+    },
+    "example:examples/minimal-vault/wiki/concepts/RAG and Knowledge Augmentation.md": {
+      "example_path": "examples/minimal-vault/wiki/concepts/RAG and Knowledge Augmentation.md",
+      "old_frontmatter": {
+        "title": "RAG and Knowledge Augmentation",
+        "type": "concept",
+        "lang": "en",
+        "role": "concept",
+        "layer": "wiki",
+        "tags": [
+          "AI/LLM/RAG",
+          "AI/LLM/RAG/Retrieval"
+        ],
+        "summary": "RAG combines retrieval with generation and benefits from strong chunking, indexing, and evidence handling.",
+        "aliases": [
+          "RAG",
+          "retrieval augmented generation"
+        ]
+      },
+      "old_body": "\n# RAG and Knowledge Augmentation\n\nSee [[INDEX]], [[Vector Store]], and [[Chunking]].\n\nRAG is not just retrieval. It is a structured evidence path from raw sources into answer synthesis.\n\nIn this minimal vault, [[Chunking]] defines segment quality, [[Vector Store]] anchors retrieval infrastructure, and `raw/example-source.md` remains the underlying evidence layer."
+    },
+    "example:examples/minimal-vault/wiki/entities/Chunking.md": {
+      "example_path": "examples/minimal-vault/wiki/entities/Chunking.md",
+      "old_frontmatter": {
+        "title": "Chunking",
+        "type": "entity",
+        "lang": "en",
+        "role": "entity",
+        "layer": "wiki",
+        "tags": [
+          "AI/LLM/RAG",
+          "AI/LLM/RAG/Chunking"
+        ],
+        "summary": "Chunking defines how source material is segmented before indexing and strongly affects retrieval quality."
+      },
+      "old_body": "\n# Chunking\n\nSee [[INDEX]] and [[RAG and Knowledge Augmentation]].\n\nChunking controls segment boundaries before documents enter a [[Vector Store]]. Weak chunking increases retrieval noise and lowers answer quality."
+    },
+    "example:examples/minimal-vault/wiki/entities/Vector Store.md": {
+      "example_path": "examples/minimal-vault/wiki/entities/Vector Store.md",
+      "old_frontmatter": {
+        "title": "Vector Store",
+        "type": "entity",
+        "lang": "en",
+        "role": "entity",
+        "layer": "wiki",
+        "tags": [
+          "AI/LLM/RAG",
+          "AI/LLM/RAG/Vector-Stores"
+        ],
+        "summary": "Vector stores persist embeddings for similarity search and are common building blocks in RAG systems.",
+        "aliases": [
+          "Vector Database"
+        ]
+      },
+      "old_body": "\n# Vector Store\n\nSee [[INDEX]] and [[RAG and Knowledge Augmentation]].\n\nA vector store is a persistence layer for embeddings. It is useful when [[Chunking]] and retrieval pipelines need fast nearest-neighbor lookup over document segments."
+    },
+    "plain_octal_title": {
+      "raw": "---\ntitle: 0123\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "0123"
+      },
+      "old_body": "body"
+    },
+    "plain_octal_code": {
+      "raw": "---\ncode: 0012\n---\nbody\n",
+      "old_frontmatter": {
+        "code": "0012"
+      },
+      "old_body": "body"
+    },
+    "plain_sexagesimal_time": {
+      "raw": "---\ntime: 12:34\n---\nbody\n",
+      "old_frontmatter": {
+        "time": "12:34"
+      },
+      "old_body": "body"
+    },
+    "plain_bool_true_lower": {
+      "raw": "---\nok: true\n---\nbody\n",
+      "old_frontmatter": {
+        "ok": "true"
+      },
+      "old_body": "body"
+    },
+    "plain_bool_false_lower": {
+      "raw": "---\nok: false\n---\nbody\n",
+      "old_frontmatter": {
+        "ok": "false"
+      },
+      "old_body": "body"
+    },
+    "plain_bool_true_title": {
+      "raw": "---\nok: True\n---\nbody\n",
+      "old_frontmatter": {
+        "ok": "True"
+      },
+      "old_body": "body"
+    },
+    "plain_bool_false_upper": {
+      "raw": "---\nok: FALSE\n---\nbody\n",
+      "old_frontmatter": {
+        "ok": "FALSE"
+      },
+      "old_body": "body"
+    },
+    "plain_bool_yes_no_on_off": {
+      "raw": "---\nlang: no\na: yes\nb: on\nc: off\nd: y\ne: n\n---\nbody\n",
+      "old_frontmatter": {
+        "lang": "no",
+        "a": "yes",
+        "b": "on",
+        "c": "off",
+        "d": "y",
+        "e": "n"
+      },
+      "old_body": "body"
+    },
+    "plain_integers": {
+      "raw": "---\nn: 2\nimages_dropped: 0\nneg: -42\n---\nbody\n",
+      "old_frontmatter": {
+        "n": "2",
+        "images_dropped": "0",
+        "neg": "-42"
+      },
+      "old_body": "body"
+    },
+    "plain_floats": {
+      "raw": "---\nf: 1.20\nsci: 1e5\nzero_f: 0.00\n---\nbody\n",
+      "old_frontmatter": {
+        "f": "1.20",
+        "sci": "1e5",
+        "zero_f": "0.00"
+      },
+      "old_body": "body"
+    },
+    "plain_null_and_tilde": {
+      "raw": "---\nx: null\ny: Null\nz: ~\nw: NULL\n---\nbody\n",
+      "old_frontmatter": {
+        "x": "null",
+        "y": "Null",
+        "z": "~",
+        "w": "NULL"
+      },
+      "old_body": "body"
+    },
+    "plain_iso_dates": {
+      "raw": "---\npublished: 2026-12-16\nfetched_at: 2026-12-16T15:30:00+08:00\nutc: 2026-12-16T00:00:00Z\n---\nbody\n",
+      "old_frontmatter": {
+        "published": "2026-12-16",
+        "fetched_at": "2026-12-16T15:30:00+08:00",
+        "utc": "2026-12-16T00:00:00Z"
+      },
+      "old_body": "body"
+    },
+    "review_numbers_bundle": {
+      "raw": "---\ntitle: 0123\ncode: 0012\ntime: 12:34\namount: 1.20\nimages_dropped: 2\noptional: null\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "0123",
+        "code": "0012",
+        "time": "12:34",
+        "amount": "1.20",
+        "images_dropped": "2",
+        "optional": "null"
+      },
+      "old_body": "body"
+    },
+    "empty_value_eof": {
+      "raw": "---\ntitle: Topic\ne:\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Topic",
+        "e": []
+      },
+      "old_body": "body"
+    },
+    "empty_value_before_next_key": {
+      "raw": "---\ne:\ntitle: Topic\n---\nbody\n",
+      "old_frontmatter": {
+        "e": [],
+        "title": "Topic"
+      },
+      "old_body": "body"
+    },
+    "empty_value_trailing_spaces": {
+      "raw": "---\ntitle: Topic\ne:   \ntags: []\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Topic",
+        "e": [],
+        "tags": []
+      },
+      "old_body": "body"
+    },
+    "empty_double_quoted_string": {
+      "raw": "---\nsummary: \"\"\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": ""
+      },
+      "old_body": "body"
+    },
+    "empty_single_quoted_string": {
+      "raw": "---\nsummary: ''\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": ""
+      },
+      "old_body": "body"
+    },
+    "empty_inline_list": {
+      "raw": "---\ntags: []\naliases: []\n---\nbody\n",
+      "old_frontmatter": {
+        "tags": [],
+        "aliases": []
+      },
+      "old_body": "body"
+    },
+    "indented_two_space_list": {
+      "raw": "---\naliases:\n  - First\n  - Second\n---\nbody\n",
+      "old_frontmatter": {
+        "aliases": [
+          "First",
+          "Second"
+        ]
+      },
+      "old_body": "body"
+    },
+    "indented_quoted_list_cjk": {
+      "raw": "---\naliases:\n  - \"检索增强生成\"\n  - \"RAG Ops\"\n---\nbody\n",
+      "old_frontmatter": {
+        "aliases": [
+          "检索增强生成",
+          "RAG Ops"
+        ]
+      },
+      "old_body": "body"
+    },
+    "single_quoted_apostrophe": {
+      "raw": "---\ntitle: 'O''Reilly'\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "O'Reilly"
+      },
+      "old_body": "body"
+    },
+    "double_quoted_escapes": {
+      "raw": "---\ntitle: \"say \\\"hi\\\"\"\npath: \"C:\\\\Users\\\\demo\"\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "say \"hi\"",
+        "path": "C:\\Users\\demo"
+      },
+      "old_body": "body"
+    },
+    "plain_cjk_and_lang_symbols": {
+      "raw": "---\ntitle: 知识库\nlang_name: C#\ncpp: C++\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "知识库",
+        "lang_name": "C#",
+        "cpp": "C++"
+      },
+      "old_body": "body"
+    },
+    "quoted_numbers_and_bools": {
+      "raw": "---\na: \"0123\"\nb: 'true'\nc: \"null\"\nd: \"12:34\"\n---\nbody\n",
+      "old_frontmatter": {
+        "a": "0123",
+        "b": "true",
+        "c": "null",
+        "d": "12:34"
+      },
+      "old_body": "body"
+    },
+    "clip_literal_multiline": {
+      "raw": "---\nsummary: |\n  a\n  b\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "a\nb"
+      },
+      "old_body": "body"
+    },
+    "clip_literal_single_line": {
+      "raw": "---\nsummary: |\n  Short summary.\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "Short summary."
+      },
+      "old_body": "body"
+    },
+    "literal_block_with_hash_content": {
+      "raw": "---\nsummary: |\n  # editor note\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "# editor note"
+      },
+      "old_body": "body"
+    },
+    "crlf_frontmatter_and_body": {
+      "raw": "---\r\ntitle: CRLF\r\ntags: []\r\n---\r\nBody line 1\r\nBody line 2\r\n",
+      "old_frontmatter": {
+        "title": "CRLF",
+        "tags": []
+      },
+      "old_body": "Body line 1\nBody line 2"
+    },
+    "no_frontmatter": {
+      "raw": "# Just a heading\n\nBody.\n",
+      "old_frontmatter": {},
+      "old_body": "# Just a heading\n\nBody.\n"
+    },
+    "unclosed_frontmatter_non_strict": {
+      "raw": "---\ntitle: Unclosed\nBody\n",
+      "old_frontmatter": {},
+      "old_body": "---\ntitle: Unclosed\nBody\n"
+    },
+    "empty_frontmatter_block": {
+      "raw": "---\n---\nBody\n",
+      "old_frontmatter": {},
+      "old_body": "Body"
+    },
+    "plain_url_with_colon": {
+      "raw": "---\nsource_url: https://example.com:8080/a:b\n---\nbody\n",
+      "old_frontmatter": {
+        "source_url": "https://example.com:8080/a:b"
+      },
+      "old_body": "body"
+    },
+    "quoted_colon_and_hash": {
+      "raw": "---\ntitle: \"Vector: Store #1\"\nnote: 'foo: bar # baz'\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Vector: Store #1",
+        "note": "foo: bar # baz"
+      },
+      "old_body": "body"
+    },
+    "generated_short_summary": {
+      "raw": "---\ntitle: \"Topic\"\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\ncanonical_name: \"Topic\"\nstatus: \"active\"\nsource_of_truth: \"canonical\"\ntags: []\nsummary: |\n  short\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Topic",
+        "type": "concept",
+        "lang": "en",
+        "role": "concept",
+        "layer": "wiki",
+        "canonical_name": "Topic",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "tags": [],
+        "summary": "short"
+      },
+      "old_body": "body"
+    },
+    "generated_wrapped_summary": {
+      "raw": "---\ntitle: \"Topic\"\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\ncanonical_name: \"Topic\"\nstatus: \"active\"\nsource_of_truth: \"canonical\"\ntags: []\nsummary: |\n  abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde\n  abcde abcde abcde abcde abcde\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Topic",
+        "type": "concept",
+        "lang": "en",
+        "role": "concept",
+        "layer": "wiki",
+        "canonical_name": "Topic",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "tags": [],
+        "summary": "abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde\nabcde abcde abcde abcde abcde"
+      },
+      "old_body": "body"
+    },
+    "generated_cjk_summary": {
+      "raw": "---\ntitle: \"Topic\"\ntype: concept\nlang: en\nrole: concept\nlayer: wiki\ncanonical_name: \"Topic\"\nstatus: \"active\"\nsource_of_truth: \"canonical\"\ntags: []\nsummary: |\n  汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例\n  汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例\n  汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Topic",
+        "type": "concept",
+        "lang": "en",
+        "role": "concept",
+        "layer": "wiki",
+        "canonical_name": "Topic",
+        "status": "active",
+        "source_of_truth": "canonical",
+        "tags": [],
+        "summary": "汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例\n汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例\n汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例汉语示例"
+      },
+      "old_body": "body"
+    },
+    "inline_flow_list": {
+      "raw": "---\naliases: [a, b]\ntags: [ai, rag]\n---\nbody\n",
+      "old_frontmatter": {
+        "aliases": "[a, b]",
+        "tags": "[ai, rag]"
+      },
+      "old_body": "body"
+    },
+    "inline_flow_list_quoted": {
+      "raw": "---\naliases: [\"a, b\", 'c: d', \"O'Reilly\"]\n---\nbody\n",
+      "old_frontmatter": {
+        "aliases": "[\"a, b\", 'c: d', \"O'Reilly\"]"
+      },
+      "old_body": "body"
+    },
+    "unindented_block_list": {
+      "raw": "---\ntags:\n- x\n- y\n---\nbody\n",
+      "old_frontmatter": {
+        "tags": []
+      },
+      "old_body": "body"
+    },
+    "four_space_indented_list": {
+      "raw": "---\ntags:\n    - alpha\n    - beta\n---\nbody\n",
+      "old_frontmatter": {
+        "tags": []
+      },
+      "old_body": "body"
+    },
+    "folded_block_scalar": {
+      "raw": "---\nsummary: >\n  a\n  b\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": ">"
+      },
+      "old_body": "body"
+    },
+    "literal_block_blank_line": {
+      "raw": "---\nsummary: |\n  First paragraph.\n\n  Second paragraph.\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "First paragraph."
+      },
+      "old_body": "body"
+    },
+    "literal_keep_chomp": {
+      "raw": "---\nsummary: |+\n  keep line\n\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "|+"
+      },
+      "old_body": "body"
+    },
+    "literal_strip_chomp": {
+      "raw": "---\nsummary: |-\n  strip line\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "|-"
+      },
+      "old_body": "body"
+    },
+    "folded_strip_chomp": {
+      "raw": "---\nsummary: >-\n  fold one\n  fold two\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": ">-"
+      },
+      "old_body": "body"
+    },
+    "wrapped_plain_scalar": {
+      "raw": "---\nsummary: First line\n  second wrapped line\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "First line"
+      },
+      "old_body": "body"
+    },
+    "bom_prefixed_frontmatter": {
+      "raw": "﻿---\ntitle: BOM\ntags: []\n---\nBody\n",
+      "old_frontmatter": {},
+      "old_body": "﻿---\ntitle: BOM\ntags: []\n---\nBody\n"
+    },
+    "trailing_comment_apostrophe": {
+      "raw": "---\nsummary: Don't forget # editor note\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "Don't forget # editor note"
+      },
+      "old_body": "body"
+    },
+    "trailing_comment_double_quote": {
+      "raw": "---\nsummary: 5\" screen # editor note\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "5\" screen # editor note"
+      },
+      "old_body": "body"
+    },
+    "multiline_quoted_with_comment": {
+      "raw": "---\nsummary: \"two\n  lines\" # editor note\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "\"two"
+      },
+      "old_body": "body"
+    },
+    "trailing_comment_plain": {
+      "raw": "---\nsummary: normal # editor note\n---\nbody\n",
+      "old_frontmatter": {
+        "summary": "normal # editor note"
+      },
+      "old_body": "body"
+    },
+    "comment_line_with_colon": {
+      "raw": "---\n# note: ignore this\ntitle: Topic\n---\nbody\n",
+      "old_frontmatter": {
+        "# note": "ignore this",
+        "title": "Topic"
+      },
+      "old_body": "body"
+    },
+    "nested_flow_map": {
+      "raw": "---\nextra: {a: 1, b: true, c: null}\n---\nbody\n",
+      "old_frontmatter": {
+        "extra": "{a: 1, b: true, c: null}"
+      },
+      "old_body": "body"
+    },
+    "duplicate_key_non_strict": {
+      "raw": "---\ntitle: First\ntitle: Second\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "Second"
+      },
+      "old_body": "body"
+    },
+    "yaml_anchor_and_alias": {
+      "raw": "---\na: &ref |\n  anchored\nb: *ref\n---\nbody\n",
+      "old_frontmatter": {
+        "a": "&ref |",
+        "b": "*ref"
+      },
+      "old_body": "body"
+    },
+    "double_quoted_newline_escape": {
+      "raw": "---\nnote: \"line1\\nline2\"\n---\nbody\n",
+      "old_frontmatter": {
+        "note": "line1\\nline2"
+      },
+      "old_body": "body"
+    },
+    "quoted_colon_hash_with_comment": {
+      "raw": "---\ntitle: \"Vector: Store #1\" # editor comment\n---\nbody\n",
+      "old_frontmatter": {
+        "title": "\"Vector: Store #1\" # editor comment"
+      },
+      "old_body": "body"
+    }
+  }
+}
