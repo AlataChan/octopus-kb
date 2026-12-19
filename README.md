@@ -133,8 +133,8 @@ Supported ops in v1: `create_page`, `add_alias`, `append_log`. Risky ops (`updat
 
 | Command | Purpose |
 |---|---|
-| `octopus-kb inspect-vault <vault>` | Read-only migration preview: malformed frontmatter, missing entry files |
-| `octopus-kb normalize-vault <vault> [--apply] [--in-place]` | Staged-by-default migration. `--in-place` requires `--apply` and uses backup+rollback |
+| `octopus-kb inspect-vault <vault>` | Read-only migration preview (honors `exclude_globs`, including required pages): malformed frontmatter, missing entry files |
+| `octopus-kb normalize-vault <vault> [--apply] [--in-place] [--lang zh]` | Staged-by-default migration honoring `exclude_globs`, generating schema-valid frontmatter (`raw/` as `raw_source`/`source`, others as `note`/`wiki`, auto `zh`/`en` or `--lang`, first prose line summary up to 160 chars) while keeping existing frontmatter byte-identical. `--in-place` requires `--apply` and uses backup+rollback |
 | `octopus-kb export-graph <vault> --out <dir>` | Atomic export: `nodes.json` + `edges.json` + `manifest.json` + `aliases.json` |
 | `octopus-kb export-wiki --vault <v> --out <dir>` | Copy `wiki/**.md` into a brand-new `<dir>` (refuses existing paths); rewrites local image links/embeds to `export.asset_base_url` when configured |
 
