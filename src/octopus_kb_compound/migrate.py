@@ -2,16 +2,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import errno
 from fnmatch import fnmatch
-from pathlib import Path
+import hashlib
 import os
+from pathlib import Path
 import re
-import shutil
+import secrets
+import stat
 import tempfile
+from typing import Iterable
 
-from octopus_kb_compound.frontmatter import FrontmatterError, parse_document, render_frontmatter
+from octopus_kb_compound.frontmatter import (
+    FrontmatterError,
+    has_frontmatter_delimiter,
+    parse_document,
+    render_frontmatter,
+)
 from octopus_kb_compound.models import PageMeta, VaultProfile
 from octopus_kb_compound.profile import load_vault_profile
+from octopus_kb_compound.txn import guarded_replace, guarded_unlink
 
 
 REQUIRED_FILES = ("AGENTS.md", "wiki/INDEX.md", "wiki/LOG.md")
@@ -23,21 +33,61 @@ _TABLE_SEP_RE = re.compile(r"[\|\s:-]+")
 _FENCE_OPEN_RE = re.compile(r"^([`~]{3,})")
 
 
+class MigrationBoundaryError(ValueError):
+    """Raised when migration encounters an unsafe output ancestor or target."""
+
+
+class MigrationConflictError(RuntimeError):
+    """Raised when a file changed concurrently during in-place migration or rollback."""
+
+    def __init__(
+        self,
+        conflicts: list[str],
+        message: str | None = None,
+        *,
+        backup_dir: str | None = None,
+    ) -> None:
+        self.conflicts = list(conflicts)
+        self.backup_dir = backup_dir
+        if message is None:
+            joined = ", ".join(self.conflicts)
+            suffix = f" (backups preserved in {backup_dir})" if backup_dir else ""
+            message = f"migration_conflict: {joined}{suffix}"
+        super().__init__(message)
+
+
 @dataclass(slots=True)
 class MigrationReport:
     missing_files: list[str] = field(default_factory=list)
     pages_missing_frontmatter: list[str] = field(default_factory=list)
     parse_failures: list[str] = field(default_factory=list)
+    skipped_files: list[str] = field(default_factory=list)
     normalized_files: list[str] = field(default_factory=list)
     staging_dir: str | None = None
     backup_dir: str | None = None
 
 
 @dataclass(slots=True)
+class _PlannedWrite:
+    rel: str
+    target: Path
+    existed: bool
+    before_bytes: bytes | None
+    before_sha: str | None
+    after_bytes: bytes
+    after_sha: str
+    backup_dir: str | None = None
+    dev_ino: tuple[int, int] | None = None
+
+
+@dataclass(slots=True)
 class _RollbackLedger:
     backup_root: Path
-    modified: list[str] = field(default_factory=list)
-    created: list[str] = field(default_factory=list)
+    committed_modified: list[_PlannedWrite] = field(default_factory=list)
+    committed_created: list[_PlannedWrite] = field(default_factory=list)
+
+
+_ACTIVE_PLANS: dict[Path, _PlannedWrite] = {}
 
 
 def _is_excluded(relative: Path, profile: VaultProfile) -> bool:
@@ -56,31 +106,274 @@ def _validate_lang_override(lang: str | None) -> str | None:
     return cleaned
 
 
+def _check_eligible_markdown_file(
+    root: Path,
+    relative: Path,
+    profile: VaultProfile,
+) -> tuple[bool, str | None, os.stat_result | None]:
+    """Single eligibility rule used by inspect, staging copy, backup, and write.
+
+    A path is eligible iff: not hidden, not excluded by ``exclude_globs``, no symlink
+    in any component below ``root``, a regular file, and ``st_nlink == 1``.
+    """
+    parts = relative.parts
+    if not parts or any(part.startswith(".") for part in parts):
+        return False, "hidden", None
+    if _is_excluded(relative, profile):
+        return False, "excluded", None
+
+    cur = root
+    for part in parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False, "unreadable", None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False, "symlink_ancestor", None
+
+    leaf = root / relative
+    try:
+        leaf_st = os.lstat(leaf)
+    except OSError:
+        return False, "unreadable", None
+    if stat.S_ISLNK(leaf_st.st_mode):
+        return False, "symlink", None
+    if not stat.S_ISREG(leaf_st.st_mode):
+        return False, "non_regular", None
+    if leaf_st.st_nlink != 1:
+        return False, "hardlink", None
+    return True, None, leaf_st
+
+
+def _read_eligible_bytes(
+    root: Path,
+    relative: Path,
+    profile: VaultProfile,
+) -> tuple[bytes, os.stat_result] | None:
+    """Verify eligibility before opening, then read without following links or blocking."""
+    eligible, _, leaf_st = _check_eligible_markdown_file(root, relative, profile)
+    if not eligible or leaf_st is None:
+        return None
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(root / relative, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_nlink != 1
+            or (fst.st_dev, fst.st_ino) != (leaf_st.st_dev, leaf_st.st_ino)
+        ):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), fst
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _iter_markdown_entries(root: Path, profile: VaultProfile) -> tuple[list[Path], list[str]]:
+    """Walk ``root`` without following directory symlinks; return ``(eligible, skipped)``."""
+    eligible: list[Path] = []
+    skipped: list[str] = []
+    stack: list[Path] = [Path()]
+
+    while stack:
+        rel_dir = stack.pop()
+        abs_dir = root / rel_dir if rel_dir.parts else root
+        try:
+            with os.scandir(abs_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            if rel_dir.parts:
+                skipped.append(rel_dir.as_posix())
+            continue
+
+        subdirs: list[Path] = []
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            rel = rel_dir / name if rel_dir.parts else Path(name)
+            if _is_excluded(rel, profile):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                if name.endswith(".md"):
+                    skipped.append(rel.as_posix())
+                continue
+
+            if stat.S_ISLNK(st.st_mode):
+                # Never descend into linked directories or read linked markdown files.
+                if name.endswith(".md") or _symlink_targets_dir(entry.path):
+                    skipped.append(rel.as_posix())
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                subdirs.append(rel)
+                continue
+            if not name.endswith(".md"):
+                continue
+
+            ok, reason, _ = _check_eligible_markdown_file(root, rel, profile)
+            if ok:
+                eligible.append(rel)
+            elif reason not in ("hidden", "excluded"):
+                skipped.append(rel.as_posix())
+
+        for sub in reversed(subdirs):
+            stack.append(sub)
+
+    eligible.sort(key=lambda p: p.as_posix())
+    skipped = sorted(set(skipped))
+    return eligible, skipped
+
+
+def _symlink_targets_dir(path: str | Path) -> bool:
+    try:
+        return os.path.isdir(path)
+    except OSError:
+        return False
+
+
+def _require_safe_ancestors(root: Path, rel_paths: Iterable[Path]) -> None:
+    """Refuse if any existing ancestor below ``root`` is a symlink or not a directory."""
+    checked: set[Path] = set()
+    for rel in rel_paths:
+        cur = root
+        rel_acc = Path()
+        for part in rel.parts[:-1]:
+            rel_acc = rel_acc / part
+            cur = cur / part
+            if rel_acc in checked:
+                continue
+            checked.add(rel_acc)
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise MigrationBoundaryError(
+                    f"migration_unsafe_ancestor:{rel_acc.as_posix()}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise MigrationBoundaryError(
+                    f"migration_unsafe_ancestor:{rel_acc.as_posix()}"
+                )
+
+
+def _require_safe_dir_chain(root: Path, rel_dir: Path) -> None:
+    """Check every component of ``rel_dir`` (including the leaf directory itself)."""
+    _require_safe_ancestors(root, [rel_dir / "_placeholder"])
+
+
+def _ensure_safe_dir(root: Path, rel_dir: Path) -> Path:
+    """Create ``root / rel_dir`` component by component without following symlinks."""
+    cur = root
+    rel_acc = Path()
+    for part in rel_dir.parts:
+        rel_acc = rel_acc / part
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            os.mkdir(cur)
+            continue
+        except OSError as exc:
+            raise MigrationBoundaryError(
+                f"migration_unsafe_ancestor:{rel_acc.as_posix()}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise MigrationBoundaryError(f"migration_unsafe_ancestor:{rel_acc.as_posix()}")
+    return cur
+
+
+def _allocate_run_dir(parent: Path, timestamp: str) -> Path:
+    """Exclusively allocate a fresh run directory even when two runs share a timestamp."""
+    for attempt in range(128):
+        name = timestamp if attempt == 0 else f"{timestamp}-{secrets.token_hex(4)}"
+        candidate = parent / name
+        try:
+            os.mkdir(candidate)
+        except FileExistsError:
+            continue
+        return candidate
+    raise OSError(errno.EEXIST, f"could not allocate unique migration directory in {parent}")
+
+
+def _required_file_state(root: Path, rel_text: str, profile: VaultProfile) -> str:
+    """Return ``'excluded'``, ``'unsafe_ancestor'``, ``'missing'``, or ``'present'``."""
+    rel = Path(rel_text)
+    if _is_excluded(rel, profile):
+        return "excluded"
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return "missing"
+        except OSError:
+            return "unsafe_ancestor"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return "unsafe_ancestor"
+    try:
+        os.lstat(root / rel)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unsafe_ancestor"
+    return "present"
+
+
 def inspect_vault_for_migration(root: str | Path) -> MigrationReport:
     root_path = Path(root)
     profile = load_vault_profile(root_path)
     report = MigrationReport()
-    report.missing_files = [
-        path
-        for path in REQUIRED_FILES
-        if not _is_excluded(Path(path), profile) and not (root_path / path).exists()
-    ]
 
-    for path in sorted(root_path.rglob("*.md")):
-        relative = path.relative_to(root_path)
-        if any(part.startswith(".") for part in relative.parts):
-            continue
-        if _is_excluded(relative, profile):
-            continue
+    eligible, skipped = _iter_markdown_entries(root_path, profile)
+    skipped_set = set(skipped)
+
+    for req in REQUIRED_FILES:
+        state = _required_file_state(root_path, req, profile)
+        if state == "missing":
+            report.missing_files.append(req)
+        elif state == "unsafe_ancestor":
+            parent_rel = Path(req).parent.as_posix()
+            if parent_rel and parent_rel != ".":
+                skipped_set.add(parent_rel)
+
+    for relative in eligible:
         rel = relative.as_posix()
+        read_res = _read_eligible_bytes(root_path, relative, profile)
+        if read_res is None:
+            skipped_set.add(rel)
+            continue
+        raw_bytes, _ = read_res
+        raw = raw_bytes.decode("utf-8", errors="replace")
         try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            frontmatter, _ = parse_document(raw, strict=True)
-        except (OSError, FrontmatterError):
+            parse_document(raw, strict=True)
+        except FrontmatterError:
             report.parse_failures.append(rel)
             continue
-        if not frontmatter:
+        if not has_frontmatter_delimiter(raw):
             report.pages_missing_frontmatter.append(rel)
+
+    report.skipped_files = sorted(skipped_set)
     return report
 
 
@@ -98,22 +391,48 @@ def normalize_vault(
     if not apply or report.parse_failures:
         return report
 
+    # Validate every output ancestor BEFORE creating any directory or touching any file.
+    non_excluded_required = [Path(req) for req in REQUIRED_FILES if not _is_excluded(Path(req), profile)]
+    migration_sub = Path(".octopus-kb-migration") / ("backups" if in_place else "staging")
+    _require_safe_dir_chain(root_path, migration_sub)
+    _require_safe_ancestors(
+        root_path,
+        [
+            *non_excluded_required,
+            *(Path(rel) for rel in report.pages_missing_frontmatter),
+        ],
+    )
+    for req in report.missing_files:
+        try:
+            os.lstat(root_path / req)
+        except FileNotFoundError:
+            pass
+        else:
+            raise MigrationBoundaryError(f"migration_unsafe_target:{req}")
+
     timestamp = _timestamp()
     if in_place:
-        backup_dir = root_path / ".octopus-kb-migration" / "backups" / timestamp
+        backups_root = _ensure_safe_dir(root_path, Path(".octopus-kb-migration") / "backups")
+        backup_dir = _allocate_run_dir(backups_root, timestamp)
         report.backup_dir = str(backup_dir)
         ledger = _RollbackLedger(backup_root=backup_dir)
         try:
-            _apply_in_place(root_path, report, ledger, lang_override=lang_override)
-        except OSError:
-            _rollback(root_path, ledger)
+            _apply_in_place(root_path, profile, report, ledger, lang_override=lang_override)
+        except MigrationConflictError as exc:
+            rollback_conflicts = _rollback(root_path, ledger)
+            all_conflicts = _dedupe_preserve_order([*exc.conflicts, *rollback_conflicts])
+            raise MigrationConflictError(all_conflicts, backup_dir=str(backup_dir)) from exc
+        except OSError as exc:
+            rollback_conflicts = _rollback(root_path, ledger)
+            if rollback_conflicts:
+                raise MigrationConflictError(rollback_conflicts, backup_dir=str(backup_dir)) from exc
             raise
         return report
 
-    staging_dir = root_path / ".octopus-kb-migration" / "staging" / timestamp
+    staging_root = _ensure_safe_dir(root_path, Path(".octopus-kb-migration") / "staging")
+    staging_dir = _allocate_run_dir(staging_root, timestamp)
     report.staging_dir = str(staging_dir)
-    _copy_markdown_tree(root_path, staging_dir, profile)
-    _write_normalized_files(root_path, staging_dir, report, lang_override=lang_override)
+    _stage_normalized_tree(root_path, staging_dir, profile, report, lang_override=lang_override)
     return report
 
 
@@ -125,6 +444,8 @@ def render_migration_report(report: MigrationReport) -> str:
         lines.append(f"missing_frontmatter\t{path}")
     for path in report.parse_failures:
         lines.append(f"parse_failure\t{path}")
+    for path in report.skipped_files:
+        lines.append(f"skipped_file\t{path}")
     for path in report.normalized_files:
         lines.append(f"normalized\t{path}")
     if report.staging_dir:
@@ -134,80 +455,148 @@ def render_migration_report(report: MigrationReport) -> str:
     return "\n".join(lines)
 
 
+def _dedupe_preserve_order(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _apply_in_place(
     root: Path,
+    profile: VaultProfile,
     report: MigrationReport,
     ledger: _RollbackLedger,
     *,
     lang_override: str | None = None,
 ) -> None:
-    plans: list[tuple[Path, str, bool]] = []
+    plans: list[_PlannedWrite] = []
     for rel in report.pages_missing_frontmatter:
-        source = root / rel
-        existed = source.exists()
-        raw = source.read_text(encoding="utf-8", errors="replace") if existed else ""
+        read_res = _read_eligible_bytes(root, Path(rel), profile)
+        if read_res is None:
+            raise MigrationConflictError([rel], backup_dir=str(ledger.backup_root))
+        before_bytes, _ = read_res
+        raw = before_bytes.decode("utf-8", errors="replace")
         meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
-        content = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n"
-        plans.append((source, content, existed))
+        after_bytes = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n".encode("utf-8")
+        plans.append(
+            _PlannedWrite(
+                rel=rel,
+                target=root / rel,
+                existed=True,
+                before_bytes=before_bytes,
+                before_sha=hashlib.sha256(before_bytes).hexdigest(),
+                after_bytes=after_bytes,
+                after_sha=hashlib.sha256(after_bytes).hexdigest(),
+                backup_dir=str(ledger.backup_root),
+            )
+        )
     for rel in report.missing_files:
-        target = root / rel
-        plans.append((target, _default_required_file(rel, lang_override=lang_override), target.exists()))
+        after_bytes = _default_required_file(rel, lang_override=lang_override).encode("utf-8")
+        plans.append(
+            _PlannedWrite(
+                rel=rel,
+                target=root / rel,
+                existed=False,
+                before_bytes=None,
+                before_sha=None,
+                after_bytes=after_bytes,
+                after_sha=hashlib.sha256(after_bytes).hexdigest(),
+                backup_dir=str(ledger.backup_root),
+            )
+        )
 
-    staged: list[tuple[Path, Path, bool]] = []
+    staged: list[tuple[Path, _PlannedWrite]] = []
+    created_temps: list[Path] = []
     try:
-        for target, content, existed in plans:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        for plan in plans:
+            parent_rel = Path(plan.rel).parent
+            if parent_rel.parts:
+                _ensure_safe_dir(root, parent_rel)
             handle = tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(target.parent),
-                prefix=f".{target.name}.",
+                mode="wb",
+                dir=str(plan.target.parent),
+                prefix=f".{plan.target.name}.",
                 suffix=".octopus-tmp",
                 delete=False,
             )
+            tmp_path = Path(handle.name)
+            created_temps.append(tmp_path)
             try:
-                handle.write(content)
+                handle.write(plan.after_bytes)
             finally:
                 handle.close()
-            staged.append((Path(handle.name), target, existed))
-    except OSError:
-        for tmp, _, _ in staged:
-            _safe_unlink(tmp)
-        raise
+            _ACTIVE_PLANS[tmp_path] = plan
+            staged.append((tmp_path, plan))
 
-    try:
-        for tmp, target, existed in staged:
-            rel = target.relative_to(root).as_posix()
-            if existed:
-                backup = ledger.backup_root / rel
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
-                ledger.modified.append(rel)
+        for tmp, plan in staged:
+            if plan.existed:
+                assert plan.before_bytes is not None
+                backup_rel = Path(plan.rel)
+                if backup_rel.parent.parts:
+                    _ensure_safe_dir(ledger.backup_root, backup_rel.parent)
+                backup_path = ledger.backup_root / backup_rel
+                b_out = guarded_replace(backup_path, "absent", plan.before_bytes)
+                if not b_out.ok:
+                    raise MigrationConflictError([plan.rel], backup_dir=str(ledger.backup_root))
+            _replace_staged_file(tmp, plan.target)
+            if plan.existed:
+                ledger.committed_modified.append(plan)
             else:
-                ledger.created.append(rel)
-            _replace_staged_file(tmp, target)
-            report.normalized_files.append(rel)
-    except OSError:
-        for tmp, _, _ in staged:
+                ledger.committed_created.append(plan)
+            report.normalized_files.append(plan.rel)
+    finally:
+        for tmp in created_temps:
+            _ACTIVE_PLANS.pop(tmp, None)
             _safe_unlink(tmp)
-        raise
 
 
 def _replace_staged_file(tmp: Path, target: Path) -> None:
-    os.replace(tmp, target)
+    plan = _ACTIVE_PLANS.get(tmp)
+    if plan is None:
+        os.replace(tmp, target)
+        return
+    expected: str = plan.before_sha if (plan.existed and plan.before_sha is not None) else "absent"
+    outcome = guarded_replace(target, expected, plan.after_bytes)
+    if not outcome.ok:
+        raise MigrationConflictError(
+            [plan.rel],
+            f"migration_conflict:{plan.rel}:{outcome.reason}",
+            backup_dir=plan.backup_dir,
+        )
+    plan.dev_ino = outcome.dev_ino
+    _safe_unlink(tmp)
 
 
-def _rollback(root: Path, ledger: _RollbackLedger) -> None:
-    for rel in ledger.modified:
-        backup = ledger.backup_root / rel
-        if backup.exists():
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(backup, target)
-    for rel in ledger.created:
-        _safe_unlink(root / rel)
-    for stray in root.rglob("*.octopus-tmp"):
-        _safe_unlink(stray)
+def _rollback(root: Path, ledger: _RollbackLedger) -> list[str]:
+    """Restore only files committed by this call that still hold this call's bytes."""
+    conflicts: list[str] = []
+    for plan in reversed(ledger.committed_modified):
+        assert plan.before_bytes is not None
+        try:
+            outcome = guarded_replace(plan.target, plan.after_sha, plan.before_bytes)
+        except OSError:
+            conflicts.append(plan.rel)
+            continue
+        if not outcome.ok:
+            conflicts.append(plan.rel)
+
+    for plan in reversed(ledger.committed_created):
+        if plan.dev_ino is None:
+            conflicts.append(plan.rel)
+            continue
+        try:
+            outcome = guarded_unlink(plan.target, plan.dev_ino, expected_sha=plan.after_sha)
+        except OSError:
+            conflicts.append(plan.rel)
+            continue
+        if not outcome.ok:
+            conflicts.append(plan.rel)
+
+    return conflicts
 
 
 def _safe_unlink(path: Path) -> None:
@@ -217,46 +606,53 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
-def _write_normalized_files(
+def _stage_normalized_tree(
     source_root: Path,
-    target_root: Path,
+    staging_root: Path,
+    profile: VaultProfile,
     report: MigrationReport,
     *,
     lang_override: str | None = None,
 ) -> None:
-    for rel in report.pages_missing_frontmatter:
-        source = source_root / rel
-        target = target_root / rel
-        raw = source.read_text(encoding="utf-8", errors="replace")
-        meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
-        content = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n"
-        _atomic_write(target, content)
-        report.normalized_files.append(rel)
+    """Copy eligible unchanged pages and write normalized/required pages exclusively into staging."""
+    missing_fm_set = set(report.pages_missing_frontmatter)
+    eligible, skipped = _iter_markdown_entries(source_root, profile)
+    skipped_set = set(report.skipped_files) | set(skipped)
+
+    for relative in eligible:
+        rel = relative.as_posix()
+        read_res = _read_eligible_bytes(source_root, relative, profile)
+        if read_res is None:
+            skipped_set.add(rel)
+            continue
+        raw_bytes, _ = read_res
+        target = staging_root / relative
+        if relative.parent.parts:
+            _ensure_safe_dir(staging_root, relative.parent)
+        if rel in missing_fm_set:
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            meta = _default_meta_for_path(relative, raw, lang_override=lang_override)
+            content = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n".encode("utf-8")
+            out = guarded_replace(target, "absent", content)
+            if not out.ok:
+                raise MigrationConflictError([rel])
+            report.normalized_files.append(rel)
+        else:
+            out = guarded_replace(target, "absent", raw_bytes)
+            if not out.ok:
+                raise MigrationConflictError([rel])
 
     for rel in report.missing_files:
-        target = target_root / rel
-        content = _default_required_file(rel, lang_override=lang_override)
-        _atomic_write(target, content)
+        relative = Path(rel)
+        if relative.parent.parts:
+            _ensure_safe_dir(staging_root, relative.parent)
+        content = _default_required_file(rel, lang_override=lang_override).encode("utf-8")
+        out = guarded_replace(staging_root / relative, "absent", content)
+        if not out.ok:
+            raise MigrationConflictError([rel])
         report.normalized_files.append(rel)
 
-
-def _copy_markdown_tree(source_root: Path, target_root: Path, profile: VaultProfile) -> None:
-    for source in sorted(source_root.rglob("*.md")):
-        relative = source.relative_to(source_root)
-        if any(part.startswith(".") for part in relative.parts):
-            continue
-        if _is_excluded(relative, profile):
-            continue
-        target = target_root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-
-
-def _atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    report.skipped_files = sorted(skipped_set)
 
 
 def _detect_lang(text: str) -> str:

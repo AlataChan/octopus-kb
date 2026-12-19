@@ -33,7 +33,12 @@ from octopus_kb_compound.inbox import (
 from octopus_kb_compound.links import suggest_links
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.lookup import lookup_term
-from octopus_kb_compound.migrate import inspect_vault_for_migration, normalize_vault, render_migration_report
+from octopus_kb_compound.migrate import (
+    MigrationConflictError,
+    inspect_vault_for_migration,
+    normalize_vault,
+    render_migration_report,
+)
 from octopus_kb_compound.neighbors import compute_neighbors
 from octopus_kb_compound.planner import plan_maintenance, render_plan
 from octopus_kb_compound.profile import ProfileError, load_vault_profile
@@ -425,7 +430,7 @@ def _main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        except OSError as exc:
+        except (OSError, MigrationConflictError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(render_migration_report(report))
