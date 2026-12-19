@@ -718,6 +718,7 @@ def guarded_replace(
     *,
     temp_prefix: str | None = None,
     create_mode: int | None = None,
+    exact_mode: bool = False,
     on_created: Callable[[tuple[int, int] | None], None] | None = None,
     on_published: Callable[[tuple[int, int]], None] | None = None,
     expected_ident: tuple[int, int] | None = None,
@@ -744,6 +745,11 @@ def guarded_replace(
     keep_tmp = False
     try:
         with os.fdopen(fd, "wb") as handle:
+            if exact_mode and create_mode is not None:
+                target_mode = create_mode & 0o777
+                pre_stat = os.fstat(handle.fileno())
+                if (stat.S_IMODE(pre_stat.st_mode) & 0o777) != target_mode:
+                    os.fchmod(handle.fileno(), target_mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -765,6 +771,7 @@ def guarded_replace(
                         path,
                         data,
                         create_mode=create_mode,
+                        exact_mode=exact_mode,
                         on_created=on_created,
                     )
                 except FileExistsError:

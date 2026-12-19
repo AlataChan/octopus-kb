@@ -556,6 +556,7 @@ def _exclusive_create_bytes(
     payload: bytes,
     *,
     create_mode: int | None = None,
+    exact_mode: bool = False,
     on_created: Callable[[tuple[int, int] | None], None] | None = None,
 ) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -576,6 +577,10 @@ def _exclusive_create_bytes(
     written_stamp: tuple[int, int, int, int, int] | None = None
     with os.fdopen(fd, "wb") as handle:
         try:
+            if exact_mode and create_mode is not None:
+                target_mode = create_mode & 0o777
+                if (stat.S_IMODE(opened_stat.st_mode) & 0o777) != target_mode:
+                    os.fchmod(handle.fileno(), target_mode)
             handle.write(payload)
             handle.flush()
             written_stamp = stat_stamp(os.fstat(handle.fileno()))

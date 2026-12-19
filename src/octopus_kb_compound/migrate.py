@@ -311,12 +311,12 @@ def _require_safe_ancestors(root: Path, rel_paths: Iterable[Path]) -> None:
 
 
 def _allocate_run_dir(parent: Path, timestamp: str) -> Path:
-    """Exclusively allocate a fresh run directory even when two runs share a timestamp."""
+    """Exclusively allocate a private (0700) run directory even on same-second runs."""
     for attempt in range(128):
         name = timestamp if attempt == 0 else f"{timestamp}-{secrets.token_hex(4)}"
         candidate = parent / name
         try:
-            os.mkdir(candidate)
+            os.mkdir(candidate, 0o700)
         except FileExistsError:
             continue
         return candidate
@@ -413,28 +413,6 @@ def render_migration_report(report: MigrationReport) -> str:
     return "\n".join(lines)
 
 
-def _ensure_exact_mode(
-    path: Path,
-    mode: int,
-    *,
-    dev_ino: tuple[int, int] | None = None,
-) -> None:
-    """Restore permission bits stripped by the process umask without ever widening first."""
-    target_mode = mode & 0o777
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            return
-        if dev_ino is not None and (fst.st_dev, fst.st_ino) != dev_ino:
-            return
-        if (stat.S_IMODE(fst.st_mode) & 0o777) != target_mode:
-            os.fchmod(fd, target_mode)
-    finally:
-        os.close(fd)
-
-
 def _normalized_bytes(rel: str, raw_bytes: bytes, *, lang_override: str | None) -> bytes:
     raw = raw_bytes.decode("utf-8", errors="replace")
     meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
@@ -497,11 +475,14 @@ def _apply_in_place(
                 _walk_safe_dir(ledger.backup_root, parent_rel, create=True)
             backup_path = ledger.backup_root / plan.rel
             b_out = guarded_replace(
-                backup_path, "absent", plan.before_bytes, create_mode=plan.before_mode
+                backup_path,
+                "absent",
+                plan.before_bytes,
+                create_mode=plan.before_mode,
+                exact_mode=True,
             )
             if not b_out.ok:
                 raise MigrationConflictError([plan.rel], backup_dir=backup_dir_str)
-            _ensure_exact_mode(backup_path, plan.before_mode, dev_ino=b_out.dev_ino)
 
         ledger.in_progress = plan
         try:
@@ -526,6 +507,7 @@ def _replace_staged_file(plan: _PlannedWrite) -> None:
             plan.before_sha,
             plan.after_bytes,
             create_mode=plan.before_mode,
+            exact_mode=True,
             expected_ident=plan.before_dev_ino,
             expected_mode=plan.before_mode,
             on_published=_on_published,
@@ -549,26 +531,23 @@ def _replace_staged_file(plan: _PlannedWrite) -> None:
             f"migration_conflict:{plan.rel}:{outcome.reason}",
             backup_dir=plan.backup_dir,
         )
-    if plan.existed and plan.before_mode is not None:
-        _ensure_exact_mode(plan.target, plan.before_mode, dev_ino=outcome.dev_ino)
 
 
 def _undo_entry(plan: _PlannedWrite) -> bool:
-    """Undo one write only when both recorded file identity and content match."""
+    """Undo one write only when recorded identity, content, and (for modified pages) mode match."""
     if plan.existed:
         if plan.published_dev_ino is None:
             return False
         assert plan.before_bytes is not None and plan.before_mode is not None
-        outcome = guarded_replace(
+        return guarded_replace(
             plan.target,
             plan.after_sha,
             plan.before_bytes,
             create_mode=plan.before_mode,
+            exact_mode=True,
             expected_ident=plan.published_dev_ino,
-        )
-        if outcome.ok:
-            _ensure_exact_mode(plan.target, plan.before_mode, dev_ino=outcome.dev_ino)
-        return outcome.ok
+            expected_mode=plan.before_mode,
+        ).ok
     ident = plan.published_dev_ino if plan.published_dev_ino is not None else plan.created_dev_ino
     if ident is None:
         return False
@@ -608,10 +587,11 @@ def _stage_normalized_tree(
             if snap.needs_frontmatter
             else snap.raw_bytes
         )
-        out = guarded_replace(target, "absent", payload, create_mode=snap.mode)
+        out = guarded_replace(
+            target, "absent", payload, create_mode=snap.mode, exact_mode=True
+        )
         if not out.ok:
             raise MigrationConflictError([snap.rel])
-        _ensure_exact_mode(target, snap.mode, dev_ino=out.dev_ino)
         if snap.needs_frontmatter:
             report.normalized_files.append(snap.rel)
 

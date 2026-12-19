@@ -128,22 +128,23 @@ def test_r2_fallback_volume_never_widens_restricted_file(
     monkeypatch.setattr(os, "link", _no_links)
     prev = os.umask(0o022)
     observed: list[tuple[Path, int, bytes]] = []
-    before = m._ensure_exact_mode
+    real_fsync = txn.fsync_dir
 
-    def _check(path: Path, *args, **kwargs):
-        if path != x:
-            observed.append((path, _mode(path), path.read_bytes()))
-        return before(path, *args, **kwargs)
+    def _check_at_fsync(directory: Path) -> None:
+        candidate = Path(directory) / "A.md"
+        if candidate != x and candidate.exists():
+            observed.append((candidate, _mode(candidate), candidate.read_bytes()))
+        real_fsync(directory)
 
-    monkeypatch.setattr(m, "_ensure_exact_mode", _check)
+    monkeypatch.setattr(txn, "fsync_dir", _check_at_fsync)
     try:
         m.normalize_vault(v, apply=True, in_place=in_place)
     finally:
         os.umask(prev)
 
     assert observed
-    for path, mode_before_fix, data in observed:
-        assert mode_before_fix == 0o600, f"{path} was widened to {oct(mode_before_fix)}"
+    for path, mode_at_sync, data in observed:
+        assert mode_at_sync == 0o600, f"{path} was widened to {oct(mode_at_sync)}"
         assert b"Original" in data
         assert _mode(path) == 0o600
 
@@ -493,20 +494,20 @@ def test_r3_later_backup_failure_unwinds_previously_published_page(
     assert b.read_text(encoding="utf-8") == "Second original"
 
 
-def test_r3_ensure_exact_mode_failure_after_publish_unwinds_published_page(
+def test_r3_post_publish_fsync_failure_unwinds_published_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     v, a = _vault(tmp_path)
-    real_ensure = m._ensure_exact_mode
+    real_fsync = txn.fsync_dir
     failed = {"hit": False}
 
-    def _fail_on_live_a(path: Path, *args, **kwargs):
-        if path == a and not failed["hit"]:
+    def _fail_once_on_live_dir(path: Path) -> None:
+        if Path(path) == v and not failed["hit"]:
             failed["hit"] = True
             raise _eio()
-        return real_ensure(path, *args, **kwargs)
+        real_fsync(path)
 
-    monkeypatch.setattr(m, "_ensure_exact_mode", _fail_on_live_a)
+    monkeypatch.setattr(txn, "fsync_dir", _fail_once_on_live_dir)
     with pytest.raises(OSError, match="synthetic failure"):
         m.normalize_vault(v, apply=True, in_place=True)
 
