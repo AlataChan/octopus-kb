@@ -126,12 +126,8 @@ def test_retrieve_export_lookup_neighbors_and_propose_hide_escaping_bytes(vault,
     assert "inside body stays" in published
     assert "managed inside stays" in published
 
-    try:
-        leaf_neighbors = compute_neighbors("wiki/link.md", vault).to_dict()
-    except ValueError as exc:
-        assert "Page not found" in str(exc)
-        leaf_neighbors = {}
-    assert SECRET not in json.dumps(leaf_neighbors)
+    with pytest.raises(VaultRootError):
+        compute_neighbors("wiki/link.md", vault)
 
     with pytest.raises(VaultRootError):
         tools.neighbors(vault, "wiki/link.md")

@@ -38,6 +38,7 @@ from octopus_kb_compound.lineage import (
     is_parser_managed,
     record_apply,
 )
+from octopus_kb_compound.ckr.lint import recorded_part_pages_by_revision
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.models import LintFinding, PageRecord
 from octopus_kb_compound.proposals import (
@@ -640,23 +641,39 @@ def _build_vault_state(vault: Path) -> VaultState:
 
 
 def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool:
+    view = ObsidianStore(vault).view()
+    recorded_parts = recorded_part_pages_by_revision(vault, view.provenance)
     before = _severe_lint_signature(
-        lint_pages(ObsidianStore(vault).list_page_records(), vault_root=vault)
+        lint_pages(
+            view.pages,
+            vault_root=vault,
+            provenance_by_path=view.provenance,
+            recorded_part_pages=recorded_parts,
+        )
     )
-    after_pages = _overlay_pages(vault, staged_content)
-    after = _severe_lint_signature(lint_pages(after_pages, vault_root=vault))
+    after_pages, after_provenance = _overlay_pages(view, staged_content)
+    after = _severe_lint_signature(
+        lint_pages(
+            after_pages,
+            vault_root=vault,
+            provenance_by_path=after_provenance,
+            recorded_part_pages=recorded_parts,
+        )
+    )
     return bool(after - before)
 
 
-def _overlay_pages(vault: Path, staged_content: dict[str, str]):
-    pages = ObsidianStore(vault).list_page_records()
+def _overlay_pages(view, staged_content: dict[str, str]):
     replaced = set(staged_content)
-    result = [page for page in pages if page.path not in replaced]
+    result = [page for page in view.pages if page.path not in replaced]
+    provenance = {
+        path: prov for path, prov in view.provenance.items() if path not in replaced
+    }
     for rel_path, content in staged_content.items():
         frontmatter, body = parse_document(content)
         title = str(frontmatter.get("title") or Path(rel_path).stem)
         result.append(PageRecord(rel_path, title, body, frontmatter))
-    return sorted(result, key=lambda page: page.path)
+    return sorted(result, key=lambda page: page.path), provenance
 
 
 def _severe_lint_signature(findings: list[LintFinding]) -> set[tuple[str, str, str]]:

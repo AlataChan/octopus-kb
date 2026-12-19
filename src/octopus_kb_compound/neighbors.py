@@ -13,6 +13,7 @@ from octopus_kb_compound.links import (
     parse_wikilinks,
 )
 from octopus_kb_compound.models import PageRecord
+from octopus_kb_compound.resolver import require_inside, resolve_vault
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,12 +38,16 @@ class NeighborsResult:
         }
 
 
-def compute_neighbors(page_rel_path: str, vault: Path) -> NeighborsResult:
-    store = ObsidianStore(vault)
+def compute_neighbors(page_rel_path: str | Path, vault: Path | str) -> NeighborsResult:
+    root = resolve_vault(vault)
+    resolved_page = require_inside(root, page_rel_path)
+    normalized_path = resolved_page.relative_to(root).as_posix()
+
+    store = ObsidianStore(root)
     pages = store.list_page_records()
-    target = _page_by_path(pages, page_rel_path)
+    target = _page_by_path(pages, normalized_path)
     if target is None:
-        raise ValueError(f"Page not found in vault: {page_rel_path}")
+        raise ValueError(f"Page not found in vault: {normalized_path}")
 
     page_index = build_page_link_index(pages)
 

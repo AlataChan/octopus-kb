@@ -1,5 +1,5 @@
 version: 1
-corpus: eval/corpora/small-vault
+corpus: corpora/small-vault
 tasks:
   - id: fact-001
     type: fact_lookup

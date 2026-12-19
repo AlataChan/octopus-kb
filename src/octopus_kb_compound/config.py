@@ -20,6 +20,7 @@ DEFAULT_MODEL = "qwen2.5:7b-instruct"
 DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 DEFAULT_MAX_TOTAL_IMAGE_BYTES = 200 * 1024 * 1024
+DEFAULT_MAX_CATALOG_BYTES = 32 * 1024
 
 
 class ConfigError(Exception):
@@ -34,6 +35,10 @@ class IngestConfig(BaseModel):
 
 class ExportConfig(BaseModel):
     asset_base_url: str | None = None
+
+
+class ProposeConfig(BaseModel):
+    max_catalog_bytes: int = DEFAULT_MAX_CATALOG_BYTES
 
 
 def validate_asset_base_url(value: object) -> str:
@@ -99,11 +104,13 @@ class Config:
         profiles: dict[str, _ProfileConfig],
         ingest: IngestConfig | None = None,
         export: ExportConfig | None = None,
+        propose: ProposeConfig | None = None,
     ) -> None:
         self.default_profile = default_profile
         self.profiles = profiles
         self.ingest = ingest or IngestConfig()
         self.export = export or ExportConfig()
+        self.propose = propose or ProposeConfig()
 
     def resolve_profile(self, name: str | None = None) -> Profile:
         profile_name = name or self.default_profile
@@ -174,12 +181,27 @@ def load_config(vault_root: str | Path) -> Config:
         raise ConfigError(f"Default LLM profile not found: {default_profile}")
     ingest_cfg = _parse_ingest_config(data.get("ingest"))
     export_cfg = _parse_export_config(data.get("export"))
+    propose_cfg = _parse_propose_config(data.get("propose"))
     return Config(
         default_profile=default_profile,
         profiles=profiles,
         ingest=ingest_cfg,
         export=export_cfg,
+        propose=propose_cfg,
     )
+
+
+def _parse_propose_config(raw: object) -> ProposeConfig:
+    if raw is None:
+        return ProposeConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("Invalid [propose] section in config.toml: must be a table")
+    if "max_catalog_bytes" not in raw:
+        return ProposeConfig()
+    limit = raw["max_catalog_bytes"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ConfigError("Invalid propose.max_catalog_bytes: must be a non-negative integer")
+    return ProposeConfig(max_catalog_bytes=limit)
 
 
 def _parse_export_config(raw: object) -> ExportConfig:

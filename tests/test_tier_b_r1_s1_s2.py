@@ -98,12 +98,42 @@ def test_s1_transport_masks_all_secret_variants_local_and_remote(tmp_path, monke
         + "\n",
         encoding="utf-8",
     )
-    calls = _install_transport(monkeypatch, [_proposal("s1-ok")])
-    propose_from_raw(raw, vault)
-    assert len(calls) == 1
-    outbound = calls[0]["messages"][0]["content"]
+    from octopus_kb_compound.controls import load_policy
+    from octopus_kb_compound.propose import ProposeDeferred
 
+    calls = _install_transport(monkeypatch, [_proposal("s1-ok")])
+    with pytest.raises(ProposeDeferred) as caught:
+        propose_from_raw(raw, vault)
+    assert caught.value.reason == "redaction_changes_lines"
+    assert calls == []
+    deferred_text = (vault / caught.value.path).read_text(encoding="utf-8")
+    for fragment in canary_fragments:
+        assert fragment not in deferred_text
+
+    # Policy still masks every multi-line and single-line variant without leaking any canary.
+    decision = load_policy().apply(endpoint=endpoint, model=MODEL, texts=[raw.read_text(encoding="utf-8")])
+    assert decision.allowed
+    redacted_all = decision.texts[0]
     for item in previously_detected + survivors:
+        assert item not in redacted_all, f"secret survived redaction on {endpoint}: {item!r}"
+    for fragment in canary_fragments:
+        assert fragment not in redacted_all, f"secret fragment survived redaction on {endpoint}: {fragment!r}"
+    assert "[REDACTED_SECRET]" in redacted_all
+    assert "[REDACTED_PHONE]" not in redacted_all
+
+    # Single-line variants still pass the line-preservation guard and reach transport masked.
+    single_prev = [item for item in previously_detected if "\n" not in item]
+    single_surv = [item for item in survivors if "\n" not in item]
+    single_raw = vault / "raw" / "demo-single-line.md"
+    single_raw.write_text(
+        json.dumps({"quoted": single_prev}) + "\n" + "\n".join(single_surv) + "\n",
+        encoding="utf-8",
+    )
+    single_calls = _install_transport(monkeypatch, [_proposal("s1-ok-single")])
+    propose_from_raw(single_raw, vault)
+    assert len(single_calls) == 1
+    outbound = single_calls[0]["messages"][0]["content"]
+    for item in single_prev + single_surv:
         assert item not in outbound, f"secret survived outbound on {endpoint}: {item!r}"
     for fragment in canary_fragments:
         assert fragment not in outbound, f"secret fragment survived outbound on {endpoint}: {fragment!r}"

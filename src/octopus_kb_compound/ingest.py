@@ -75,12 +75,13 @@ _DATA_IMAGE_HEADER_PATTERN = (
     r"(?:;[A-Za-z0-9-]+=(?:\"[^\"\n]*\"|[^;,\s\"]+))*"
     r";base64,"
 )
-_DATA_IMAGE_HEADER_RE = re.compile(_DATA_IMAGE_HEADER_PATTERN, re.IGNORECASE)
+_DATA_IMAGE_HEADER_RE = re.compile(_DATA_IMAGE_HEADER_PATTERN, re.IGNORECASE | re.ASCII)
 _DATA_BASE64_URI_RE = re.compile(
     _DATA_IMAGE_HEADER_PATTERN + r"(?:[A-Za-z0-9+/]+={0,2})?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 _DATA_IMAGE_BASE64_INVARIANT_RE = _DATA_IMAGE_HEADER_RE
+_B64_PAYLOAD_RE = re.compile(r"[A-Za-z0-9+/=]+", re.ASCII)
 
 _LINK_ESCAPE_TABLE: dict[int, str] = {
     ord("%"): "%25",
@@ -393,12 +394,19 @@ def _cleanup_unpublished(
         return retained
 
     retained_rev: list[Path] = []
-    for file_path, dev_ino, expected_sha in reversed(created):
+    guard_triggered = False
+    rev_created = list(reversed(created))
+    for idx, (file_path, dev_ino, expected_sha) in enumerate(rev_created):
         if dev_ino is None or not expected_sha:
             retained_rev.append(file_path)
             continue
         try:
-            outcome = guarded_unlink(file_path, dev_ino, expected_sha=expected_sha)
+            outcome = guarded_unlink(
+                file_path,
+                dev_ino,
+                expected_sha=expected_sha,
+                absent_guard=page_path,
+            )
         except OSError:
             try:
                 os.lstat(file_path)
@@ -411,12 +419,18 @@ def _cleanup_unpublished(
             continue
         if not outcome.ok:
             retained_rev.append(file_path)
+            if outcome.reason == "guard_present":
+                guard_triggered = True
+                for rem_path, _, _ in rev_created[idx + 1 :]:
+                    retained_rev.append(rem_path)
+                break
 
-    for dir_path in reversed(created_dirs):
-        try:
-            dir_path.rmdir()
-        except OSError:
-            pass
+    if not guard_triggered:
+        for dir_path in reversed(created_dirs):
+            try:
+                dir_path.rmdir()
+            except OSError:
+                pass
 
     retained = list(reversed(retained_rev))
     if retained:
@@ -457,6 +471,139 @@ def _max_base64_decoded_size(payload: str) -> int | None:
     return size if size >= 0 else None
 
 
+def _advance_line_break(text: str, pos: int) -> int | None:
+    if pos >= len(text):
+        return None
+    if text[pos] == "\n":
+        return pos + 1
+    if text[pos] == "\r" and pos + 1 < len(text) and text[pos + 1] == "\n":
+        return pos + 2
+    return None
+
+
+def _skip_horiz_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    return pos
+
+
+def _has_wrapped_destination_boundary(masked: str, pos: int) -> bool:
+    """Return True iff the wrapped destination is followed (after optional horizontal spaces
+    and at most one line break) by ``)``, or (when preceded by whitespace/line break) by a
+    title opener ``"``, ``'``, or ``(``.
+
+    Does not scan for the end of the title, keeping the wrapped-image scan strictly O(N)
+    while preserving single- and double-quoted multi-line titles and parenthesised titles.
+    """
+    n = len(masked)
+    ws_start = pos
+    cur = _skip_horiz_ws(masked, pos)
+    lb = _advance_line_break(masked, cur)
+    if lb is not None:
+        cur = _skip_horiz_ws(masked, lb)
+    if cur >= n:
+        return False
+    if masked[cur] == ")":
+        return True
+    return cur > ws_start and masked[cur] in ('"', "'", "(")
+
+
+def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]]:
+    """Find ``(dest_start, dest_end)`` spans for line-wrapped base64 image destinations outside code.
+
+    Strictly O(N) over ``masked``: one linear stack pass locates unescaped ``![...]``
+    closing brackets, and each ``](`` starting a ``data:image/...;base64,`` destination
+    checks whether the base64 payload stops at LF/CRLF and continues with ASCII base64
+    characters on one or more subsequent lines before ``)`` or a title opener ``"``, ``'``,
+    or ``(``. Complete payloads followed by a newline and ``)`` or a title are not matched here.
+    """
+    n = len(masked)
+    image_close_brackets: list[int] = []
+    stack: list[bool] = []
+    pos = 0
+    while pos < n:
+        ch = masked[pos]
+        if ch == "\\" and pos + 1 < n:
+            pos += 2
+            continue
+        if ch == "!" and pos + 1 < n and masked[pos + 1] == "[":
+            stack.append(True)
+            pos += 2
+            continue
+        if ch == "[":
+            stack.append(False)
+            pos += 1
+            continue
+        if ch == "]":
+            if stack and stack.pop():
+                image_close_brackets.append(pos)
+            pos += 1
+            continue
+        pos += 1
+
+    spans: list[tuple[int, int]] = []
+    scan_floor = 0
+    for close_idx in image_close_brackets:
+        if close_idx < scan_floor:
+            continue
+        open_paren = close_idx + 1
+        if open_paren >= n or masked[open_paren] != "(":
+            continue
+        cur = _skip_horiz_ws(masked, open_paren + 1)
+        lb0 = _advance_line_break(masked, cur)
+        if lb0 is not None:
+            cur = _skip_horiz_ws(masked, lb0)
+        if cur >= n:
+            continue
+
+        angle = False
+        dest_start = cur
+        if masked[cur] == "<":
+            angle = True
+            cur += 1
+
+        hdr = _DATA_IMAGE_HEADER_RE.match(masked, cur)
+        if hdr is None:
+            continue
+        cur = hdr.end()
+
+        first_chunk = _B64_PAYLOAD_RE.match(masked, cur)
+        if first_chunk is not None:
+            cur = first_chunk.end()
+
+        continuation_lines = 0
+        while True:
+            after_ws = _skip_horiz_ws(masked, cur)
+            next_line = _advance_line_break(masked, after_ws)
+            if next_line is None:
+                break
+            line_start = _skip_horiz_ws(masked, next_line)
+            cont = _B64_PAYLOAD_RE.match(masked, line_start)
+            if cont is None:
+                break
+            cur = cont.end()
+            continuation_lines += 1
+
+        if continuation_lines == 0:
+            continue
+
+        dest_end = cur
+        if angle:
+            if cur >= n or masked[cur] != ">":
+                continue
+            dest_end = cur + 1
+            cur = dest_end
+
+        if not _has_wrapped_destination_boundary(masked, cur):
+            continue
+
+        spans.append((dest_start, dest_end))
+        scan_floor = dest_end
+
+    return spans
+
+
 def _extract_docx_images(
     body: str,
     *,
@@ -473,27 +620,45 @@ def _extract_docx_images(
     Returns ``(rewritten_body, assets_by_filename, images_dropped, images_unsupported, warnings)``.
     """
     masked = mask_markdown_code(body)
-    wf_images = [
+    wrapped_spans = _find_wrapped_base64_image_destinations(masked)
+    wf_images_raw = [
         img
         for img in parse_markdown_images(body)
         if img.target.strip().lower().startswith("data:image/")
     ]
+    n_wrap = len(wrapped_spans)
+    wf_images: list[Any] = []
+    wrap_idx = 0
+    for img in wf_images_raw:
+        while wrap_idx < n_wrap and wrapped_spans[wrap_idx][1] <= img.span[0]:
+            wrap_idx += 1
+        if wrap_idx < n_wrap and wrapped_spans[wrap_idx][0] < img.span[1]:
+            continue
+        wf_images.append(img)
+
     raw_uri_spans = [(m.start(), m.end()) for m in _DATA_BASE64_URI_RE.finditer(masked)]
-    if not wf_images and not raw_uri_spans:
+    if not wf_images and not wrapped_spans and not raw_uri_spans:
         return body, {}, 0, 0, []
 
-    # Merge well-formed image links and standalone data-URI hits into one disjoint document-order list.
-    # Any raw URI match falling inside a well-formed image span is handled by that image hit
-    # (target URI directly, plus any pathological data URI inside its alt/title text).
+    # Merge wrapped destinations, well-formed image links, and standalone data-URI hits into one
+    # disjoint document-order list. Any raw URI match overlapping a well-formed image or wrapped
+    # destination is handled by that hit.
     hits: list[tuple[int, int, str, Any]] = []
     wf_idx = 0
     n_wf = len(wf_images)
+    wrap_idx = 0
     for start, end in raw_uri_spans:
         while wf_idx < n_wf and wf_images[wf_idx].span[1] <= start:
             wf_idx += 1
-        if wf_idx < n_wf and wf_images[wf_idx].span[0] <= start and end <= wf_images[wf_idx].span[1]:
+        if wf_idx < n_wf and wf_images[wf_idx].span[0] < end:
+            continue
+        while wrap_idx < n_wrap and wrapped_spans[wrap_idx][1] <= start:
+            wrap_idx += 1
+        if wrap_idx < n_wrap and wrapped_spans[wrap_idx][0] < end:
             continue
         hits.append((start, end, "uri", body[start:end]))
+    for start, end in wrapped_spans:
+        hits.append((start, end, "wrapped", None))
     for img in wf_images:
         hits.append((img.span[0], img.span[1], "image", img))
     hits.sort(key=lambda item: item[0])
@@ -625,13 +790,23 @@ def _extract_docx_images(
             )
         if not frag_repls:
             return fragment
-        out = fragment
-        for s_idx, e_idx, repl in reversed(frag_repls):
-            out = out[:s_idx] + repl + out[e_idx:]
-        return out
+        frag_parts: list[str] = []
+        frag_cursor = 0
+        for s_idx, e_idx, repl in frag_repls:
+            frag_parts.append(fragment[frag_cursor:s_idx])
+            frag_parts.append(repl)
+            frag_cursor = e_idx
+        frag_parts.append(fragment[frag_cursor:])
+        return "".join(frag_parts)
 
     for start, end, kind, obj in hits:
-        if kind == "image":
+        if kind == "wrapped":
+            images_dropped += 1
+            warnings.append(
+                "warning: line-wrapped base64 image destination is not supported; replaced with placeholder"
+            )
+            replacements.append((start, end, "#image-unavailable"))
+        elif kind == "image":
             img = obj
             cleaned_alt = _rewrite_fragment_uris(img.alt)
             resolved_ref = _process_data_uri(img.target.strip())
@@ -646,9 +821,14 @@ def _extract_docx_images(
                 (start, end, resolved_ref if resolved_ref is not None else "#image-unavailable")
             )
 
-    rewritten = body
-    for start, end, repl in reversed(replacements):
-        rewritten = rewritten[:start] + repl + rewritten[end:]
+    parts: list[str] = []
+    cursor = 0
+    for start, end, repl in replacements:
+        parts.append(body[cursor:start])
+        parts.append(repl)
+        cursor = end
+    parts.append(body[cursor:])
+    rewritten = "".join(parts)
 
     masked_after = mask_markdown_code(rewritten)
     if _DATA_IMAGE_BASE64_INVARIANT_RE.search(masked_after) is not None:

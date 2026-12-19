@@ -718,7 +718,11 @@ def guarded_replace(
     *,
     temp_prefix: str | None = None,
     create_mode: int | None = None,
+    exact_mode: bool = False,
     on_created: Callable[[tuple[int, int] | None], None] | None = None,
+    on_published: Callable[[tuple[int, int]], None] | None = None,
+    expected_ident: tuple[int, int] | None = None,
+    expected_mode: int | None = None,
 ) -> MutationOutcome:
     """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
 
@@ -741,6 +745,11 @@ def guarded_replace(
     keep_tmp = False
     try:
         with os.fdopen(fd, "wb") as handle:
+            if exact_mode and create_mode is not None:
+                target_mode = create_mode & 0o777
+                pre_stat = os.fstat(handle.fileno())
+                if (stat.S_IMODE(pre_stat.st_mode) & 0o777) != target_mode:
+                    os.fchmod(handle.fileno(), target_mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -758,12 +767,20 @@ def guarded_replace(
                 if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
                     raise
                 try:
-                    dev_ino = _exclusive_create_bytes(path, data, on_created=on_created)
+                    dev_ino = _exclusive_create_bytes(
+                        path,
+                        data,
+                        create_mode=create_mode,
+                        exact_mode=exact_mode,
+                        on_created=on_created,
+                    )
                 except FileExistsError:
                     return MutationOutcome(ok=False, reason="target_already_exists")
             else:
                 if on_created is not None:
                     on_created(dev_ino)
+            if on_published is not None:
+                on_published(dev_ino)
             fsync_dir(path.parent)
             return MutationOutcome(ok=True, dev_ino=dev_ino)
 
@@ -779,6 +796,12 @@ def guarded_replace(
             actual_sha = hashlib.sha256(actual_bytes).hexdigest()
             if actual_sha != expected:
                 return MutationOutcome(ok=False, reason="changed_since_txn", actual_sha=actual_sha)
+            if expected_ident is not None and (fst.st_dev, fst.st_ino) != expected_ident:
+                return MutationOutcome(ok=False, reason="identity_mismatch")
+            if expected_mode is not None and (stat.S_IMODE(fst.st_mode) & 0o777) != (
+                expected_mode & 0o777
+            ):
+                return MutationOutcome(ok=False, reason="mode_mismatch")
             try:
                 cur_st = os.lstat(path)
             except FileNotFoundError:
@@ -789,11 +812,18 @@ def guarded_replace(
                 or stat_stamp(cur_st) != stat_stamp(fst)
             ):
                 return MutationOutcome(ok=False, reason="unstable_read")
+            if expected_mode is not None and (stat.S_IMODE(cur_st.st_mode) & 0o777) != (
+                expected_mode & 0o777
+            ):
+                return MutationOutcome(ok=False, reason="mode_mismatch")
 
         os.replace(tmp_path, path)
         keep_tmp = True
+        dev_ino = (tmp_stat.st_dev, tmp_stat.st_ino)
+        if on_published is not None:
+            on_published(dev_ino)
         fsync_dir(path.parent)
-        return MutationOutcome(ok=True, dev_ino=(tmp_stat.st_dev, tmp_stat.st_ino))
+        return MutationOutcome(ok=True, dev_ino=dev_ino)
     finally:
         if not keep_tmp:
             tmp_path.unlink(missing_ok=True)
@@ -804,23 +834,28 @@ def guarded_unlink(
     expected_ident: tuple[int, int],
     *,
     expected_sha: str | None = None,
+    absent_guard: Path | None = None,
 ) -> MutationOutcome:
     """Unlink ``path`` iff its identity matches ``expected_ident`` (and optional content hash).
 
-    Follows Rule (b) strictly: any content hash verification runs BEFORE the final
-    ``os.lstat`` identity check, which is immediately followed by ``os.unlink``.
+    Follows Rule (b) strictly: any content hash verification runs BEFORE the optional
+    ``absent_guard`` lstat check and the final ``os.lstat`` identity check, which is
+    immediately followed by ``os.unlink``. Opens with ``O_NONBLOCK`` where available so
+    a swapped named pipe fails cleanly via ``fstat`` instead of blocking.
     """
     stamp_before: tuple[int, int, int, int, int] | None = None
     if expected_sha is not None:
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
         try:
             rfd = os.open(path, flags)
         except FileNotFoundError:
             return MutationOutcome(ok=True, skipped=True)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP):
                 return MutationOutcome(ok=False, reason="identity_mismatch")
             raise
         try:
@@ -835,6 +870,17 @@ def guarded_unlink(
             os.close(rfd)
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             return MutationOutcome(ok=False, reason="changed_since_txn")
+
+    # Confirm the absent guard is still absent immediately before the final identity check.
+    if absent_guard is not None:
+        try:
+            os.lstat(absent_guard)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return MutationOutcome(ok=False, reason="guard_present")
+        else:
+            return MutationOutcome(ok=False, reason="guard_present")
 
     # Final comparison immediately before os.unlink (Rule b + R4).
     try:

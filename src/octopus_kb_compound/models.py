@@ -55,6 +55,7 @@ class LintFinding:
     code: str
     path: str
     message: str
+    paths: tuple[str, ...] | None = None
 
 
 @dataclass(slots=True)

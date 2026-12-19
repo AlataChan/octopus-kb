@@ -127,14 +127,29 @@ def lookup(vault: str | Path, term: str) -> dict[str, Any]:
     return lookup_term(term, resolve_vault(vault)).to_dict()
 
 
-def propose(vault: str | Path, raw_path: str, *, profile: dict[str, Any] | None = None) -> dict[str, Any]:
-    # octopus-kb v0.6 reads profiles from config/env. Alata M2 will inject a
-    # per-call config outside the vault; M1 keeps this wrapper non-persistent.
-    if profile:
-        raise ValueError("profile injection is handled by the caller in M2")
+def propose(
+    vault: str | Path,
+    raw_path: str,
+    *,
+    profile: str | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    profile_name: str | None = None
+    if profile is None:
+        profile_name = None
+    elif isinstance(profile, str):
+        cleaned = profile.strip()
+        if not cleaned:
+            raise ValueError("profile name must not be empty")
+        profile_name = cleaned
+    elif isinstance(profile, dict):
+        if profile:
+            raise ValueError("profile injection is not allowed; pass a configured profile name")
+        profile_name = None
+    else:
+        raise ValueError("profile must be a configured profile name or null")
     root = resolve_vault(vault)
     source = require_inside(root, raw_path)
-    return propose_from_raw(source, root).to_dict()
+    return propose_from_raw(source, root, profile_name=profile_name).to_dict()
 
 
 def validate(

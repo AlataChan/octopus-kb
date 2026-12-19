@@ -41,11 +41,11 @@ def test_normalize_in_place_rolls_back_created_required_files(tmp_path, monkeypa
     real = migrate_module._replace_staged_file
     calls = {"count": 0}
 
-    def failing(tmp, target):
+    def failing(plan):
         calls["count"] += 1
         if calls["count"] >= 2:
             raise OSError("simulated commit failure")
-        real(tmp, target)
+        real(plan)
 
     monkeypatch.setattr(migrate_module, "_replace_staged_file", failing)
 
@@ -73,11 +73,11 @@ def test_normalize_in_place_rolls_back_modified_existing_files(tmp_path, monkeyp
     real = migrate_module._replace_staged_file
     calls = {"count": 0}
 
-    def failing(tmp, target):
+    def failing(plan):
         calls["count"] += 1
         if calls["count"] == 2:
             raise OSError("simulated commit failure")
-        real(tmp, target)
+        real(plan)
 
     monkeypatch.setattr(migrate_module, "_replace_staged_file", failing)
 
@@ -97,11 +97,11 @@ def test_normalize_in_place_cleans_up_staging_files_on_rollback(tmp_path, monkey
     real = migrate_module._replace_staged_file
     calls = {"count": 0}
 
-    def failing(tmp, target):
+    def failing(plan):
         calls["count"] += 1
         if calls["count"] == 2:
             raise OSError("simulated commit failure")
-        real(tmp, target)
+        real(plan)
 
     monkeypatch.setattr(migrate_module, "_replace_staged_file", failing)
 

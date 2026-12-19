@@ -11,6 +11,7 @@ from octopus_kb_compound.apply import (
     recover_proposal,
     validate_proposal_file,
 )
+from octopus_kb_compound.active import UNLEDGERED
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.config import ConfigError, load_config
@@ -32,10 +33,16 @@ from octopus_kb_compound.inbox import (
 from octopus_kb_compound.links import suggest_links
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.lookup import lookup_term
-from octopus_kb_compound.migrate import inspect_vault_for_migration, normalize_vault, render_migration_report
+from octopus_kb_compound.migrate import (
+    MigrationConflictError,
+    inspect_vault_for_migration,
+    normalize_vault,
+    render_migration_report,
+)
 from octopus_kb_compound.neighbors import compute_neighbors
 from octopus_kb_compound.planner import plan_maintenance, render_plan
 from octopus_kb_compound.profile import ProfileError, load_vault_profile
+from octopus_kb_compound.proposals import ProposalCollisionError
 from octopus_kb_compound.propose import (
     ProposeInputError,
     ProposeRuntimeError,
@@ -118,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     normalize_parser.add_argument("vault", type=Path)
     normalize_parser.add_argument("--apply", action="store_true")
     normalize_parser.add_argument("--in-place", action="store_true")
+    normalize_parser.add_argument("--lang", default=None, help="Override detected frontmatter language (e.g. zh, en).")
 
     export_parser = subparsers.add_parser("export-graph", help="Export graph-aware JSON artifacts for retrieval systems.")
     export_parser.add_argument("vault", type=Path)
@@ -236,13 +244,17 @@ def _main(argv: list[str] | None = None) -> int:
             return rc
         profile = load_vault_profile(args.vault)
         store = ObsidianStore(args.vault, profile)
-        pages = store.list_page_records()
-        findings = lint_pages(pages, vault_root=args.vault)
+        view = store.view()
+        findings = lint_pages(
+            view.pages,
+            vault_root=args.vault,
+            provenance_by_path=view.provenance,
+        )
         if args.json:
             rows = []
             for finding in findings:
                 row = _lint_finding_to_dict(finding)
-                row["provenance"] = store.provenance_for(finding.path)
+                _attach_lint_provenance(row, finding, store)
                 rows.append(row)
             print(json.dumps({"findings": rows}, ensure_ascii=False))
         else:
@@ -402,19 +414,27 @@ def _main(argv: list[str] | None = None) -> int:
             return rc
         report = inspect_vault_for_migration(args.vault)
         print(render_migration_report(report))
-        return 2 if report.parse_failures else 0
+        return 2 if (report.parse_failures or report.inspection_failures) else 0
 
     if args.command == "normalize-vault":
         rc = _validate_vault_dir(args.vault)
         if rc is not None:
             return rc
         try:
-            report = normalize_vault(args.vault, apply=args.apply, in_place=args.in_place)
-        except OSError as exc:
+            report = normalize_vault(
+                args.vault,
+                apply=args.apply,
+                in_place=args.in_place,
+                lang=args.lang,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except (OSError, MigrationConflictError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(render_migration_report(report))
-        return 2 if report.parse_failures else 0
+        return 2 if (report.parse_failures or report.inspection_failures) else 0
 
     if args.command == "export-graph":
         rc = _validate_vault_dir(args.vault)
@@ -537,11 +557,11 @@ def _main(argv: list[str] | None = None) -> int:
                 args.vault,
                 profile_name=args.profile,
             ).to_dict()
-        except ProposeInputError as exc:
-            print(str(exc), file=sys.stderr)
+        except (ProposeInputError, ValidateInputError, VaultRootError) as exc:
+            print(" ".join(str(exc).splitlines()), file=sys.stderr)
             return 2
-        except ProposeRuntimeError as exc:
-            print(str(exc), file=sys.stderr)
+        except (ProposeRuntimeError, ProposalCollisionError, ValidateRuntimeError) as exc:
+            print(" ".join(str(exc).splitlines()), file=sys.stderr)
             return 1
 
         if args.json:
@@ -683,12 +703,25 @@ def _validate_page_file(page: Path) -> int | None:
     return None
 
 
-def _lint_finding_to_dict(finding) -> dict[str, str]:
+def _lint_finding_to_dict(finding) -> dict[str, object]:
     return {
         "code": finding.code,
         "path": finding.path,
         "message": finding.message,
     }
+
+
+def _attach_lint_provenance(row: dict[str, object], finding, store: ObsidianStore) -> None:
+    if finding.paths:
+        per_path = {path: store.provenance_for(path) for path in finding.paths}
+        first_prov = per_path[finding.paths[0]]
+        if all(prov == first_prov for prov in per_path.values()):
+            row["provenance"] = first_prov
+        else:
+            row["provenance"] = dict(UNLEDGERED)
+            row["provenance_by_path"] = per_path
+        return
+    row["provenance"] = store.provenance_for(finding.path)
 
 
 def _relative_path_for_output(path: Path, root: Path) -> str:

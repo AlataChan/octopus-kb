@@ -172,6 +172,8 @@ def _managed_by_inode(vault: Path, real: Path) -> str | None:
         identity = real.stat()
     except OSError:
         return None
+    if identity.st_nlink < 2:
+        return None
     matches: list[Path] = []
     for name in MANAGED:
         directory = vault / ".octopus-kb" / name
