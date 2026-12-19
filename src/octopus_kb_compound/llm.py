@@ -638,8 +638,12 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
     if not isinstance(message, dict):
         raise LLMError("LLM returned empty response (missing message)")
     raw_content = message.get("content")
+    finish_reason = choice.get("finish_reason")
     if raw_content is None:
-        raise LLMError("LLM returned empty response (content is null)")
+        if finish_reason == "length":
+            raw_content = ""
+        else:
+            raise LLMError("LLM returned empty response (content is null)")
     if not isinstance(raw_content, str):
         raise LLMError(f"LLM returned non-string content ({type(raw_content).__name__})")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
@@ -659,7 +663,7 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
             model=served_model,
             input_tokens=usage.get("prompt_tokens"),
             output_tokens=usage.get("completion_tokens"),
-            finish_reason=choice.get("finish_reason"),
+            finish_reason=finish_reason,
         )
     except ValidationError as exc:
         raise LLMError(f"LLM returned malformed response metadata: {format_validation_error(exc)}") from None

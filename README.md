@@ -185,8 +185,10 @@ timeout = 180
 
 [llm.profiles.cloud-cheap]
 base_url = "https://api.deepseek.com/v1"
-model = "deepseek-chat"
+model = "deepseek-flash"
 api_key_env = "DEEPSEEK_API_KEY"
+max_output_tokens = 16000
+timeout = 300
 
 [llm.profiles.cloud-strong]
 base_url = "https://api.anthropic.com/v1"
@@ -228,6 +230,18 @@ export OCTOPUS_KB_MODEL_POLICY='{
       "name": "local-large",
       "base_url": "http://localhost:11434/v1",
       "model": "qwen2.5:32b-instruct",
+      "accounting": {
+        "byte_bounded": true,
+        "per_message_overhead": 8,
+        "per_request_overhead": 16,
+        "image_cost": 1105,
+        "max_image_dimension": 2048
+      }
+    },
+    {
+      "name": "cloud-cheap",
+      "base_url": "https://api.deepseek.com/v1",
+      "model": "deepseek-flash",
       "accounting": {
         "byte_bounded": true,
         "per_message_overhead": 8,

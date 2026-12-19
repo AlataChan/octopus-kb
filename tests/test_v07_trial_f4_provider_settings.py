@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import tomllib
 
 import jsonschema
@@ -11,7 +12,8 @@ import pytest
 
 from octopus_kb_compound import cli, llm
 from octopus_kb_compound.config import ConfigError, load_config
-from octopus_kb_compound.controls import request_digest
+from octopus_kb_compound.controls import load_budget, request_digest
+from octopus_kb_compound.llm import ChatClient, ChatRequest, LLMError, LLMOutputTruncatedError
 from octopus_kb_compound.propose import ProposeDeferred, ProposeRuntimeError, propose_from_raw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -438,20 +440,205 @@ def test_f4_readme_cloud_strong_and_config_schema_match():
         "max_output_tokens = 16000",
         "timeout = 300",
         "https://api.anthropic.com/v1",
+        "deepseek-flash",
+        "https://api.deepseek.com/v1",
     ):
         assert needle in readme, f"README missing {needle!r}"
+    assert "deepseek-chat" not in readme
 
     schema = json.loads((REPO_ROOT / "schemas" / "config" / "v1.json").read_text(encoding="utf-8"))
-    sample = tomllib.loads(
-        'version = 1\n'
-        '[llm]\ndefault_profile = "cloud-strong"\n'
-        '[llm.profiles.cloud-strong]\n'
-        'base_url = "https://api.anthropic.com/v1"\n'
-        'model = "claude-sonnet-5-5"\n'
-        'api_key_env = "ANTHROPIC_API_KEY"\n'
-        'send_temperature = false\n'
-        'json_mode = "none"\n'
-        'max_output_tokens = 16000\n'
-        'timeout = 300\n'
+    toml_match = re.search(r"```toml\n(.*?)\n```", readme, re.S)
+    assert toml_match, "README missing config.toml code block"
+    parsed_toml = tomllib.loads(toml_match.group(1))
+    jsonschema.validate(parsed_toml, schema)
+
+    cheap = parsed_toml["llm"]["profiles"]["cloud-cheap"]
+    assert cheap["base_url"] == "https://api.deepseek.com/v1"
+    assert cheap["model"] == "deepseek-flash"
+    assert cheap["api_key_env"] == "DEEPSEEK_API_KEY"
+    assert cheap["max_output_tokens"] == 16000
+    assert cheap["timeout"] == 300
+    assert "send_temperature" not in cheap
+    assert "json_mode" not in cheap
+
+    policy_match = re.search(r"export OCTOPUS_KB_MODEL_POLICY='(\{.*?\})'", readme, re.S)
+    assert policy_match, "README missing OCTOPUS_KB_MODEL_POLICY example"
+    policy_doc = json.loads(policy_match.group(1))
+    endpoints_by_name = {ep["name"]: ep for ep in policy_doc["endpoints"]}
+    assert endpoints_by_name["cloud-cheap"]["base_url"] == "https://api.deepseek.com/v1"
+    assert endpoints_by_name["cloud-cheap"]["model"] == "deepseek-flash"
+    assert endpoints_by_name["cloud-strong"]["base_url"] == "https://api.anthropic.com/v1"
+    assert endpoints_by_name["cloud-strong"]["model"] == "claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "content": None},
+        {"role": "assistant"},
+    ],
+)
+@pytest.mark.parametrize("json_object", [True, False])
+def test_f4_t1_client_finish_reason_length_null_or_missing_content_matches_empty_text(
+    message: dict, json_object: bool
+):
+    def _run(msg: dict) -> LLMOutputTruncatedError:
+        def _transport(method, url, headers, body, timeout):
+            return 200, {
+                "choices": [{"message": msg, "finish_reason": "length"}],
+                "model": "deepseek-flash",
+                "usage": {"prompt_tokens": 123, "completion_tokens": 4000},
+            }
+
+        client = ChatClient(
+            base_url="http://localhost:11434/v1",
+            default_model="deepseek-flash",
+            transport=_transport,
+        )
+        with pytest.raises(LLMOutputTruncatedError) as caught:
+            client.chat(
+                ChatRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    json_object=json_object,
+                    max_tokens=4000,
+                )
+            )
+        return caught.value
+
+    empty_err = _run({"role": "assistant", "content": ""})
+    null_err = _run(message)
+    assert str(null_err) == str(empty_err)
+    assert null_err.status_code == empty_err.status_code == 200
+    assert null_err.content_type == empty_err.content_type == "application/json"
+    assert null_err.body_length == empty_err.body_length == 0
+    assert null_err.body_sha256 == empty_err.body_sha256
+    assert null_err.max_tokens == empty_err.max_tokens == 4000
+    assert null_err.input_tokens == 123
+    assert null_err.output_tokens == 4000
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"message": {"role": "assistant", "content": None}, "finish_reason": "stop"},
+        {"message": {"role": "assistant", "content": None}, "finish_reason": "tool_calls"},
+        {"message": {"role": "assistant", "content": None}, "finish_reason": None},
+        {"message": {"role": "assistant", "content": None}},
+        {"message": {"role": "assistant"}, "finish_reason": "stop"},
+    ],
+)
+def test_f4_t1_client_null_or_missing_content_other_finish_reason_keeps_existing_error(choice: dict):
+    client = ChatClient(
+        base_url="http://localhost:11434/v1",
+        default_model="m",
+        transport=lambda method, url, headers, body, timeout: (
+            200,
+            {"choices": [choice], "model": "m", "usage": {}},
+        ),
     )
-    jsonschema.validate(sample, schema)
+    with pytest.raises(LLMError, match="content is null") as caught:
+        client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}], json_object=True))
+    assert not isinstance(caught.value, LLMOutputTruncatedError)
+
+
+@pytest.mark.parametrize("bad_content", [123, ["chunk"], {"k": "v"}])
+def test_f4_t1_client_non_string_content_with_length_keeps_non_string_error(bad_content):
+    client = ChatClient(
+        base_url="http://localhost:11434/v1",
+        default_model="m",
+        transport=lambda method, url, headers, body, timeout: (
+            200,
+            {
+                "choices": [{"message": {"role": "assistant", "content": bad_content}, "finish_reason": "length"}],
+                "model": "m",
+                "usage": {},
+            },
+        ),
+    )
+    with pytest.raises(LLMError, match="non-string content") as caught:
+        client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert not isinstance(caught.value, LLMOutputTruncatedError)
+
+
+@pytest.mark.parametrize("bad_model", [None, "", "invalid model name"])
+def test_f4_t1_client_invalid_served_model_with_length_and_null_content_stays_invalid(bad_model):
+    client = ChatClient(
+        base_url="http://localhost:11434/v1",
+        default_model="m",
+        transport=lambda method, url, headers, body, timeout: (
+            200,
+            {
+                "choices": [{"message": {"role": "assistant", "content": None}, "finish_reason": "length"}],
+                "model": bad_model,
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4000},
+            },
+        ),
+    )
+    with pytest.raises(LLMError, match="served_model_invalid") as caught:
+        client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert not isinstance(caught.value, LLMOutputTruncatedError)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "content": None},
+        {"role": "assistant"},
+    ],
+)
+def test_f4_t1_propose_finish_reason_length_null_content_exits_1_settles_budget_and_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, message: dict
+):
+    from octopus_kb_compound import propose as propose_mod
+
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    vault, raw = _seed_vault(
+        tmp_path,
+        'base_url = "http://localhost:11434/v1"\n'
+        'model = "qwen2.5:7b-instruct"\n'
+        "max_output_tokens = 4321",
+    )
+    caps = _install_stub_transport(
+        monkeypatch,
+        [
+            {
+                "choices": [{"message": message, "finish_reason": "length"}],
+                "model": "qwen2.5:7b-instruct",
+                "usage": {"prompt_tokens": 250, "completion_tokens": 4300},
+            }
+        ],
+    )
+
+    budgets: list = []
+
+    def spy_load_budget():
+        b = load_budget()
+        budgets.append(b)
+        return b
+
+    monkeypatch.setattr(propose_mod, "load_budget", spy_load_budget)
+
+    rc = cli.main(["propose", str(raw), "--vault", str(vault)])
+    captured = capsys.readouterr()
+
+    assert rc == 1
+    assert len(caps) == 1, "must not retry when cut off at max_output_tokens"
+    lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(lines) == 1, captured.err
+    err_line = lines[0]
+    assert "max_output_tokens" in err_line
+    assert "4321" in err_line
+    assert "[llm.profiles.p]" in err_line
+    assert "config.toml" in err_line
+
+    # Nothing published: no proposals, no interpretation records or indexes.
+    assert not list((vault / ".octopus-kb" / "proposals").glob("*.json"))
+    assert not list((vault / ".octopus-kb" / "interpretations" / "records").glob("*.json"))
+    assert not list((vault / ".octopus-kb" / "interpretations" / "index").glob("*.json"))
+
+    # Observed token usage settled on the RunBudget (distinct from the reserved 4321 allowance).
+    assert len(budgets) == 1
+    assert budgets[0].used.calls == 1
+    assert budgets[0].used.input_tokens == 250
+    assert budgets[0].used.output_tokens == 4300
+    assert budgets[0].blocked is False
