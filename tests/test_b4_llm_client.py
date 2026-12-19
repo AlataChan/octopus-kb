@@ -31,7 +31,7 @@ def test_5xx_html_body_via_default_transport_retries_and_raises_retryable_llm_er
     monkeypatch.setattr(llm_mod, "_sleep", lambda s: None)
     calls = {"n": 0}
 
-    def fake_post(url, headers, json, timeout):
+    def fake_post(url, headers, json, timeout, trust_env=True):
         calls["n"] += 1
         return _httpx_response(502, "<html><body>502 Bad Gateway</body></html>")
 
@@ -50,7 +50,7 @@ def test_5xx_html_body_retries_then_succeeds(monkeypatch):
     monkeypatch.setattr(llm_mod, "_sleep", lambda s: None)
     calls = {"n": 0}
 
-    def fake_post(url, headers, json, timeout):
+    def fake_post(url, headers, json, timeout, trust_env=True):
         calls["n"] += 1
         if calls["n"] == 1:
             return _httpx_response(503, "<html>Service Temporarily Unavailable</html>")
@@ -81,7 +81,7 @@ def test_non_5xx_non_json_body_raises_non_retryable_llm_error(monkeypatch, statu
     monkeypatch.setattr(llm_mod, "_sleep", lambda s: None)
     calls = {"n": 0}
 
-    def fake_post(url, headers, json, timeout):
+    def fake_post(url, headers, json, timeout, trust_env=True):
         calls["n"] += 1
         return _httpx_response(status, body)
 
@@ -132,7 +132,7 @@ def test_propose_retries_on_5xx_html_and_fails_cleanly_on_200_html(tmp_path, mon
     calls = {"n": 0}
     valid_payload = json.loads(_proposal("b4-retry").decode("utf-8"))
 
-    def flaky_post(url, headers, json, timeout):
+    def flaky_post(url, headers, json, timeout, trust_env=True):
         calls["n"] += 1
         if calls["n"] == 1:
             return _httpx_response(502, "<html>502 Bad Gateway</html>")
@@ -151,7 +151,7 @@ def test_propose_retries_on_5xx_html_and_fails_cleanly_on_200_html(tmp_path, mon
     raw.write_text("different source for 200 html\n", encoding="utf-8")
     calls_200 = {"n": 0}
 
-    def html_200(url, headers, json, timeout):
+    def html_200(url, headers, json, timeout, trust_env=True):
         calls_200["n"] += 1
         return _httpx_response(200, "<html>unexpected proxy page</html>")
 

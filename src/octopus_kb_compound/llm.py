@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -18,6 +19,7 @@ from octopus_kb_compound import __version__
 from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
     ActiveSecretLeakError,
+    _is_loopback_endpoint,
     active_secrets,
     assert_no_active_secret,
     endpoint_credential_error,
@@ -93,6 +95,25 @@ class LLMError(RuntimeError):
 
 class LLMNetworkError(LLMError):
     """Network or retryable upstream failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        content_type: str | None = None,
+        body_length: int | None = None,
+        body_sha256: str | None = None,
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status_code,
+            content_type=content_type,
+            body_length=body_length,
+            body_sha256=body_sha256,
+        )
+        self.retryable = retryable
 
 
 class LLMAuthError(LLMError):
@@ -247,11 +268,72 @@ def _extract_content_type(raw: str) -> str:
 Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, Any]]
 
 
+_PROXY_ENV_NAMES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+_ANY_SCHEME_USERINFO_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+._-]*://|//)([^\s'\"<>/@]+@)",
+    re.ASCII,
+)
+_BARE_USERINFO_RE = re.compile(r"[^\s'\"<>/@:]+:[^\s'\"<>/@]+@", re.ASCII)
+
+
+def _scrub_proxy_credentials(text: str) -> str:
+    """Remove proxy URLs and userinfo credentials from diagnostic strings."""
+    if not text:
+        return ""
+    cleaned = text
+    for name in _PROXY_ENV_NAMES:
+        value = os.environ.get(name, "")
+        if value and ("://" in value or "@" in value) and value in cleaned:
+            cleaned = cleaned.replace(value, "<redacted-proxy>")
+    cleaned = _ANY_SCHEME_USERINFO_RE.sub(r"\1<redacted>@", cleaned)
+    cleaned = _BARE_USERINFO_RE.sub("<redacted>@", cleaned)
+    return cleaned
+
+
 def _default_transport() -> Transport:
     def _call(method: str, url: str, headers: dict[str, str], json_body: dict[str, Any], timeout: int) -> tuple[int, Any]:
         if method.upper() != "POST":
             raise ValueError(f"Unsupported method: {method}")
-        response = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+        trust_env = not _is_loopback_endpoint(url)
+        try:
+            response = httpx.post(
+                url,
+                headers=headers,
+                json=json_body,
+                timeout=timeout,
+                trust_env=trust_env,
+            )
+        except ImportError as exc:
+            safe_url = sanitize_endpoint(url)
+            low = str(exc).lower()
+            if "socksio" in low or "socks" in low:
+                raise LLMNetworkError(
+                    f"LLM proxy setup for {safe_url} failed: missing 'socksio' package for SOCKS proxy "
+                    f"(install 'httpx[socks]' or unset proxy environment variables)",
+                    retryable=False,
+                ) from None
+            raise LLMNetworkError(
+                f"LLM proxy setup for {safe_url} failed: missing proxy dependency ({type(exc).__name__})",
+                retryable=False,
+            ) from None
+        except (httpx.InvalidURL, ValueError) as exc:
+            safe_url = sanitize_endpoint(url)
+            low = str(exc).lower()
+            if "scheme" in low:
+                detail = "unsupported proxy URL scheme in environment"
+            else:
+                detail = "invalid proxy URL in environment"
+            raise LLMNetworkError(
+                f"LLM proxy setup for {safe_url} failed: {detail} (check HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)",
+                retryable=False,
+            ) from None
         raw_bytes = response.content
         body_length = len(raw_bytes)
         body_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -415,7 +497,7 @@ class ChatClient:
                 status, response_json = self._transport(method, url, headers, body, self.timeout)
             except httpx.HTTPError as exc:
                 safe_url = sanitize_endpoint(url)
-                detail = safe_diag(exc, limit=200)
+                detail = " ".join(_scrub_proxy_credentials(safe_diag(exc, limit=None)).split())[:200]
                 err_msg = f"LLM request to {safe_url} failed ({type(exc).__name__})"
                 if detail:
                     err_msg = f"{err_msg}: {detail}"

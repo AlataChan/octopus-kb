@@ -196,6 +196,8 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 Override per-call: `octopus-kb propose raw/foo.md --vault . --profile cloud-cheap`.
 
+Loopback endpoints (`localhost`, `127.0.0.1`, `[::1]`) ignore environment proxy variables (`trust_env=False`) so local prompts never leak to an HTTP/SOCKS proxy. Non-loopback endpoints use `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (including SOCKS via `httpx[socks]`), and proxy setup failures report a single-line credential-free error with exit `1`.
+
 Optional `[ingest]` section in `.octopus-kb/config.toml` sets `max_file_bytes` (positive integer, default `67108864` = 64 MiB), `max_image_bytes` (default `20971520` = 20 MiB limit on each retained DOCX image file), and `max_total_image_bytes` (default `209715200` = 200 MiB limit on total retained DOCX image files per document; checked before base64 decoding, while converter output is still held in memory and very long single-line data URIs need significantly more memory than their own size) for `ingest-file`; `max_file_bytes` is forwarded into file conversion so raising or lowering it takes effect, refusing larger files before conversion with `ingest_file_too_large:<bytes>><limit>`.
 
 Optional `[export]` section sets `asset_base_url` (HTTP or HTTPS URL without query string, fragment, or credentials) used by `octopus-kb export-wiki` (and MCP `kb_export_wiki`) to rewrite local image links and embeds to absolute URLs without modifying the vault.

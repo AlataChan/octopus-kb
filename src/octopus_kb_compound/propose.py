@@ -1101,7 +1101,7 @@ def _controlled_send(
         except (LLMRateLimitError, LLMNetworkError) as exc:
             budget.settle(reservation, None, timeout=True)
             last_error = exc
-            if attempt == attempts - 1:
+            if not getattr(exc, "retryable", True) or attempt == attempts - 1:
                 raise
             llm_mod._sleep(llm_mod._retry_delay(attempt))
             continue
