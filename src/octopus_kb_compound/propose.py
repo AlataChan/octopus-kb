@@ -248,6 +248,7 @@ def propose_from_raw(
                 profile_name=profile_key,
                 source_sha256=raw_sha,
                 raw_body=raw_body,
+                raw_rel_path=raw_rel_path,
                 catalog_text=catalog_text,
                 max_catalog_bytes=max_catalog_bytes,
                 prompt_segments=prompt_segments,
@@ -382,6 +383,7 @@ def propose_from_raw(
 
 _UNPARSED = object()
 _IGNORED_BOOKKEEPING_FIELDS = frozenset({"id", "created_at", "source", "produced_by", "status"})
+LARGE_SOURCE_WARNING_BYTES = 128 * 1024
 
 
 def _now_utc_iso() -> str:
@@ -660,6 +662,7 @@ def _request_proposal_json(
     profile_name: str = "default",
     source_sha256: str | None = None,
     raw_body: str = "",
+    raw_rel_path: str | None = None,
     catalog_text: str = "",
     max_catalog_bytes: int = 0,
     prompt_segments: tuple[str, str, str] | None = None,
@@ -678,6 +681,8 @@ def _request_proposal_json(
     last_body_sha = hashlib.sha256(b"").hexdigest()
     response_format = {"type": "json_object"}
     store = InterpretationStore(vault)
+    large_warned = [False]
+    display_path = raw_rel_path or provenance
     for attempt in range(1, 3):
         sent = _controlled_send(
             client,
@@ -695,6 +700,8 @@ def _request_proposal_json(
             source_path=provenance,
             source_sha256=source_sha256,
             raw_body=raw_body,
+            display_source_path=display_path,
+            large_warned=large_warned,
             catalog_text=catalog_text,
             max_catalog_bytes=max_catalog_bytes,
             prompt_segments=prompt_segments,
@@ -756,6 +763,8 @@ def _controlled_send(
     source_path: str,
     source_sha256: str | None = None,
     raw_body: str = "",
+    display_source_path: str | None = None,
+    large_warned: list[bool] | None = None,
     catalog_text: str = "",
     max_catalog_bytes: int = 0,
     prompt_segments: tuple[str, str, str] | None = None,
@@ -879,6 +888,17 @@ def _controlled_send(
                 )
             reason = "oversized_prompt" if exceeded in {"input_tokens", "output_tokens", "images"} else "budget_exhausted"
             _defer(vault, reason, measured + output_allowance, source_path)
+        if large_warned is not None and not large_warned[0]:
+            source_utf8_bytes = len(raw_body.encode("utf-8"))
+            if source_utf8_bytes > LARGE_SOURCE_WARNING_BYTES:
+                large_warned[0] = True
+                shown_path = safe_diag(display_source_path or source_path, limit=256)
+                print(
+                    f"warning: large source {shown_path} ({source_utf8_bytes} bytes UTF-8, over 128 KiB); "
+                    "a model with a smaller context may ignore part of the text without saying so "
+                    "(set budget.input_tokens in OCTOPUS_KB_MODEL_POLICY to enforce a hard limit)",
+                    file=sys.stderr,
+                )
         try:
             response = client.chat(request, retries=0)
         except LLMCredentialLeakError as exc:

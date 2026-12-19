@@ -200,6 +200,10 @@ Optional `[ingest]` section in `.octopus-kb/config.toml` sets `max_file_bytes` (
 
 Optional `[export]` section sets `asset_base_url` (HTTP or HTTPS URL without query string, fragment, or credentials) used by `octopus-kb export-wiki` (and MCP `kb_export_wiki`) to rewrite local image links and embeds to absolute URLs without modifying the vault.
 
+Optional `[propose]` section sets `max_catalog_bytes` (non-negative integer, default `32768` = 32 KiB; `0` disables the catalog completely and skips scanning `wiki/`; booleans and negative values are refused). When enabled, `propose` sends a redacted catalog of eligible `wiki/` pages (`path`, `title`, `role`, `aliases`, and a one-line `summary` clipped to 160 characters after redaction — never body text, excluded pages, symlinks, hard links, or active revision parts) with every request to **both local and remote models**. Redaction masks credentials and PII per policy, but **cannot recognise confidential page names**; set `propose.max_catalog_bytes = 0` to turn the catalog off. Because the catalog is part of the request replay key, changing a listed title, alias, or summary makes the next `propose` of the same source a new model call.
+
+`propose` imposes no input size limit of its own: documents of any size are sent whole. When a source file exceeds **128 KiB** of UTF-8, `propose` prints one warning to stderr before sending (noting the source path, size, and that a model with a smaller context window may ignore part of the text without saying so); cached replies print no warning. To enforce a hard input limit, set `budget.input_tokens` in `OCTOPUS_KB_MODEL_POLICY`, which defers larger requests with `oversized_prompt`.
+
 ### Model Policy (`OCTOPUS_KB_MODEL_POLICY`)
 
 `propose` enforces a fail-closed endpoint allowlist so vault content is never sent to an unapproved model or URL. When `OCTOPUS_KB_MODEL_POLICY` is unset, only the built-in local pair (`http://localhost:11434/v1` + `qwen2.5:7b-instruct`, matching `local-small` above) is allowed. To run `local-large` or any cloud profile, set `OCTOPUS_KB_MODEL_POLICY` to a JSON policy document:
@@ -243,7 +247,7 @@ Policy format:
 - **Exact free-text detection rule:** Bare auth-scheme credentials (`Bearer` / `Basic` / `Token`) match only on the **same line**, with **value length ≥ 8**, and **containing a digit or punctuation** (`[0-9._~+/=-]`); explicit `Authorization` and `Proxy-Authorization` **header values are masked to end of line** (including indented folded continuations after trailing whitespace and a line break). In `enforce` mode, all secret, active-secret, and PII spans are resolved in one sorted merge.
 - **Known redaction gaps:** Inline-code continuations (wrapped keys inside backticks) and plain/alphabetic split continuations followed by prose, percent-encoded query parameter names in free-text notes (endpoint URLs at config/policy/client load decode and reject them), short values (known active secrets shorter than 8 characters are ignored for scrubbing to avoid corrupting ordinary text, and bare scheme values shorter than 8 characters are not masked outside headers), and mixed-separator phone formats.
 
-Prompts are packaged resources — at runtime `propose` loads `src/octopus_kb_compound/_prompts/propose.md` via `importlib.resources` (the repo-root `prompts/propose.md` is a reference mirror, not read directly at runtime).
+Prompts and response schemas are packaged resources — at runtime `propose` loads `src/octopus_kb_compound/_prompts/propose.md` and `src/octopus_kb_compound/_schemas/llm/propose-response.json` via `importlib.resources` (the repo-root `prompts/propose.md` and `schemas/llm/propose-response.json` are reference mirrors, not read directly at runtime).
 
 ---
 
