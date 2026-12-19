@@ -393,12 +393,19 @@ def _cleanup_unpublished(
         return retained
 
     retained_rev: list[Path] = []
-    for file_path, dev_ino, expected_sha in reversed(created):
+    guard_triggered = False
+    rev_created = list(reversed(created))
+    for idx, (file_path, dev_ino, expected_sha) in enumerate(rev_created):
         if dev_ino is None or not expected_sha:
             retained_rev.append(file_path)
             continue
         try:
-            outcome = guarded_unlink(file_path, dev_ino, expected_sha=expected_sha)
+            outcome = guarded_unlink(
+                file_path,
+                dev_ino,
+                expected_sha=expected_sha,
+                absent_guard=page_path,
+            )
         except OSError:
             try:
                 os.lstat(file_path)
@@ -411,12 +418,18 @@ def _cleanup_unpublished(
             continue
         if not outcome.ok:
             retained_rev.append(file_path)
+            if outcome.reason == "guard_present":
+                guard_triggered = True
+                for rem_path, _, _ in rev_created[idx + 1 :]:
+                    retained_rev.append(rem_path)
+                break
 
-    for dir_path in reversed(created_dirs):
-        try:
-            dir_path.rmdir()
-        except OSError:
-            pass
+    if not guard_triggered:
+        for dir_path in reversed(created_dirs):
+            try:
+                dir_path.rmdir()
+            except OSError:
+                pass
 
     retained = list(reversed(retained_rev))
     if retained:

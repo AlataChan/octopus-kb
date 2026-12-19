@@ -804,23 +804,28 @@ def guarded_unlink(
     expected_ident: tuple[int, int],
     *,
     expected_sha: str | None = None,
+    absent_guard: Path | None = None,
 ) -> MutationOutcome:
     """Unlink ``path`` iff its identity matches ``expected_ident`` (and optional content hash).
 
-    Follows Rule (b) strictly: any content hash verification runs BEFORE the final
-    ``os.lstat`` identity check, which is immediately followed by ``os.unlink``.
+    Follows Rule (b) strictly: any content hash verification runs BEFORE the optional
+    ``absent_guard`` lstat check and the final ``os.lstat`` identity check, which is
+    immediately followed by ``os.unlink``. Opens with ``O_NONBLOCK`` where available so
+    a swapped named pipe fails cleanly via ``fstat`` instead of blocking.
     """
     stamp_before: tuple[int, int, int, int, int] | None = None
     if expected_sha is not None:
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
         try:
             rfd = os.open(path, flags)
         except FileNotFoundError:
             return MutationOutcome(ok=True, skipped=True)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP):
                 return MutationOutcome(ok=False, reason="identity_mismatch")
             raise
         try:
@@ -835,6 +840,17 @@ def guarded_unlink(
             os.close(rfd)
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             return MutationOutcome(ok=False, reason="changed_since_txn")
+
+    # Confirm the absent guard is still absent immediately before the final identity check.
+    if absent_guard is not None:
+        try:
+            os.lstat(absent_guard)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return MutationOutcome(ok=False, reason="guard_present")
+        else:
+            return MutationOutcome(ok=False, reason="guard_present")
 
     # Final comparison immediately before os.unlink (Rule b + R4).
     try:
