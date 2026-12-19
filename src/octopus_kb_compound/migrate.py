@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import secrets
 import stat
-import tempfile
 from typing import Iterable
 
 from octopus_kb_compound.frontmatter import (
@@ -74,6 +73,7 @@ class _PlannedWrite:
     existed: bool
     before_bytes: bytes | None
     before_sha: str | None
+    before_mode: int | None
     after_bytes: bytes
     after_sha: str
     backup_dir: str | None = None
@@ -85,9 +85,6 @@ class _RollbackLedger:
     backup_root: Path
     committed_modified: list[_PlannedWrite] = field(default_factory=list)
     committed_created: list[_PlannedWrite] = field(default_factory=list)
-
-
-_ACTIVE_PLANS: dict[Path, _PlannedWrite] = {}
 
 
 def _is_excluded(relative: Path, profile: VaultProfile) -> bool:
@@ -465,6 +462,75 @@ def _dedupe_preserve_order(items: Iterable[str]) -> list[str]:
     return out
 
 
+def _ensure_exact_mode(
+    path: Path,
+    mode: int,
+    *,
+    dev_ino: tuple[int, int] | None = None,
+) -> None:
+    """Restore permission bits stripped by the process umask without ever widening first."""
+    target_mode = mode & 0o777
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return
+        if dev_ino is not None and (fst.st_dev, fst.st_ino) != dev_ino:
+            return
+        if (stat.S_IMODE(fst.st_mode) & 0o777) != target_mode:
+            os.fchmod(fd, target_mode)
+    finally:
+        os.close(fd)
+
+
+def _read_regular_bytes_and_ident(path: Path) -> tuple[bytes, tuple[int, int]] | None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), (fst.st_dev, fst.st_ino)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _record_if_materialized(plan: _PlannedWrite, ledger: _RollbackLedger) -> None:
+    """After an OSError from a write, record ``plan`` for rollback if target already holds our bytes."""
+    snap = _read_regular_bytes_and_ident(plan.target)
+    if snap is None:
+        return
+    actual_bytes, ident = snap
+    if hashlib.sha256(actual_bytes).hexdigest() != plan.after_sha:
+        return
+    if plan.existed:
+        ledger.committed_modified.append(plan)
+    else:
+        if plan.dev_ino is None or ident != plan.dev_ino:
+            return
+        ledger.committed_created.append(plan)
+
+
 def _apply_in_place(
     root: Path,
     profile: VaultProfile,
@@ -478,7 +544,8 @@ def _apply_in_place(
         read_res = _read_eligible_bytes(root, Path(rel), profile)
         if read_res is None:
             raise MigrationConflictError([rel], backup_dir=str(ledger.backup_root))
-        before_bytes, _ = read_res
+        before_bytes, fst = read_res
+        before_mode = stat.S_IMODE(fst.st_mode) & 0o777
         raw = before_bytes.decode("utf-8", errors="replace")
         meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
         after_bytes = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n".encode("utf-8")
@@ -489,6 +556,7 @@ def _apply_in_place(
                 existed=True,
                 before_bytes=before_bytes,
                 before_sha=hashlib.sha256(before_bytes).hexdigest(),
+                before_mode=before_mode,
                 after_bytes=after_bytes,
                 after_sha=hashlib.sha256(after_bytes).hexdigest(),
                 backup_dir=str(ledger.backup_root),
@@ -503,64 +571,64 @@ def _apply_in_place(
                 existed=False,
                 before_bytes=None,
                 before_sha=None,
+                before_mode=None,
                 after_bytes=after_bytes,
                 after_sha=hashlib.sha256(after_bytes).hexdigest(),
                 backup_dir=str(ledger.backup_root),
             )
         )
 
-    staged: list[tuple[Path, _PlannedWrite]] = []
-    created_temps: list[Path] = []
-    try:
-        for plan in plans:
-            parent_rel = Path(plan.rel).parent
-            if parent_rel.parts:
-                _ensure_safe_dir(root, parent_rel)
-            handle = tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=str(plan.target.parent),
-                prefix=f".{plan.target.name}.",
-                suffix=".octopus-tmp",
-                delete=False,
+    for plan in plans:
+        parent_rel = Path(plan.rel).parent
+        if parent_rel.parts:
+            _ensure_safe_dir(root, parent_rel)
+        if plan.existed:
+            assert plan.before_bytes is not None and plan.before_mode is not None
+            backup_rel = Path(plan.rel)
+            if backup_rel.parent.parts:
+                _ensure_safe_dir(ledger.backup_root, backup_rel.parent)
+            backup_path = ledger.backup_root / backup_rel
+            b_out = guarded_replace(
+                backup_path,
+                "absent",
+                plan.before_bytes,
+                create_mode=plan.before_mode,
             )
-            tmp_path = Path(handle.name)
-            created_temps.append(tmp_path)
-            try:
-                handle.write(plan.after_bytes)
-            finally:
-                handle.close()
-            _ACTIVE_PLANS[tmp_path] = plan
-            staged.append((tmp_path, plan))
-
-        for tmp, plan in staged:
-            if plan.existed:
-                assert plan.before_bytes is not None
-                backup_rel = Path(plan.rel)
-                if backup_rel.parent.parts:
-                    _ensure_safe_dir(ledger.backup_root, backup_rel.parent)
-                backup_path = ledger.backup_root / backup_rel
-                b_out = guarded_replace(backup_path, "absent", plan.before_bytes)
-                if not b_out.ok:
-                    raise MigrationConflictError([plan.rel], backup_dir=str(ledger.backup_root))
-            _replace_staged_file(tmp, plan.target)
-            if plan.existed:
-                ledger.committed_modified.append(plan)
-            else:
-                ledger.committed_created.append(plan)
-            report.normalized_files.append(plan.rel)
-    finally:
-        for tmp in created_temps:
-            _ACTIVE_PLANS.pop(tmp, None)
-            _safe_unlink(tmp)
+            if not b_out.ok:
+                raise MigrationConflictError([plan.rel], backup_dir=str(ledger.backup_root))
+            _ensure_exact_mode(backup_path, plan.before_mode, dev_ino=b_out.dev_ino)
+        try:
+            _replace_staged_file(plan)
+        except OSError:
+            _record_if_materialized(plan, ledger)
+            raise
+        if plan.existed:
+            ledger.committed_modified.append(plan)
+        else:
+            ledger.committed_created.append(plan)
+        report.normalized_files.append(plan.rel)
 
 
-def _replace_staged_file(tmp: Path, target: Path) -> None:
-    plan = _ACTIVE_PLANS.get(tmp)
-    if plan is None:
-        os.replace(tmp, target)
-        return
-    expected: str = plan.before_sha if (plan.existed and plan.before_sha is not None) else "absent"
-    outcome = guarded_replace(target, expected, plan.after_bytes)
+def _replace_staged_file(plan: _PlannedWrite) -> None:
+    if plan.existed:
+        assert plan.before_sha is not None and plan.before_mode is not None
+        outcome = guarded_replace(
+            plan.target,
+            plan.before_sha,
+            plan.after_bytes,
+            create_mode=plan.before_mode,
+        )
+    else:
+        def _on_created(ident: tuple[int, int] | None) -> None:
+            plan.dev_ino = ident
+
+        outcome = guarded_replace(
+            plan.target,
+            "absent",
+            plan.after_bytes,
+            create_mode=0o666,
+            on_created=_on_created,
+        )
     if not outcome.ok:
         raise MigrationConflictError(
             [plan.rel],
@@ -568,16 +636,24 @@ def _replace_staged_file(tmp: Path, target: Path) -> None:
             backup_dir=plan.backup_dir,
         )
     plan.dev_ino = outcome.dev_ino
-    _safe_unlink(tmp)
+    if plan.existed and plan.before_mode is not None:
+        _ensure_exact_mode(plan.target, plan.before_mode, dev_ino=outcome.dev_ino)
 
 
 def _rollback(root: Path, ledger: _RollbackLedger) -> list[str]:
     """Restore only files committed by this call that still hold this call's bytes."""
     conflicts: list[str] = []
     for plan in reversed(ledger.committed_modified):
-        assert plan.before_bytes is not None
+        assert plan.before_bytes is not None and plan.before_mode is not None
         try:
-            outcome = guarded_replace(plan.target, plan.after_sha, plan.before_bytes)
+            outcome = guarded_replace(
+                plan.target,
+                plan.after_sha,
+                plan.before_bytes,
+                create_mode=plan.before_mode,
+            )
+            if outcome.ok:
+                _ensure_exact_mode(plan.target, plan.before_mode, dev_ino=outcome.dev_ino)
         except OSError:
             conflicts.append(plan.rel)
             continue
@@ -599,13 +675,6 @@ def _rollback(root: Path, ledger: _RollbackLedger) -> list[str]:
     return conflicts
 
 
-def _safe_unlink(path: Path) -> None:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-
-
 def _stage_normalized_tree(
     source_root: Path,
     staging_root: Path,
@@ -625,7 +694,8 @@ def _stage_normalized_tree(
         if read_res is None:
             skipped_set.add(rel)
             continue
-        raw_bytes, _ = read_res
+        raw_bytes, fst = read_res
+        src_mode = stat.S_IMODE(fst.st_mode) & 0o777
         target = staging_root / relative
         if relative.parent.parts:
             _ensure_safe_dir(staging_root, relative.parent)
@@ -633,21 +703,23 @@ def _stage_normalized_tree(
             raw = raw_bytes.decode("utf-8", errors="replace")
             meta = _default_meta_for_path(relative, raw, lang_override=lang_override)
             content = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n".encode("utf-8")
-            out = guarded_replace(target, "absent", content)
+            out = guarded_replace(target, "absent", content, create_mode=src_mode)
             if not out.ok:
                 raise MigrationConflictError([rel])
+            _ensure_exact_mode(target, src_mode, dev_ino=out.dev_ino)
             report.normalized_files.append(rel)
         else:
-            out = guarded_replace(target, "absent", raw_bytes)
+            out = guarded_replace(target, "absent", raw_bytes, create_mode=src_mode)
             if not out.ok:
                 raise MigrationConflictError([rel])
+            _ensure_exact_mode(target, src_mode, dev_ino=out.dev_ino)
 
     for rel in report.missing_files:
         relative = Path(rel)
         if relative.parent.parts:
             _ensure_safe_dir(staging_root, relative.parent)
         content = _default_required_file(rel, lang_override=lang_override).encode("utf-8")
-        out = guarded_replace(staging_root / relative, "absent", content)
+        out = guarded_replace(staging_root / relative, "absent", content, create_mode=0o666)
         if not out.ok:
             raise MigrationConflictError([rel])
         report.normalized_files.append(rel)

@@ -172,10 +172,10 @@ def test_h2_concurrent_edit_before_replace_is_preserved_as_conflict_exit_1(
     book.write_text("Before", encoding="utf-8")
     real = m._replace_staged_file
 
-    def editor_save(temp, target):
-        if target == book:
-            target.write_text("Edited in place", encoding="utf-8")
-        return real(temp, target)
+    def editor_save(plan):
+        if plan.target == book:
+            plan.target.write_text("Edited in place", encoding="utf-8")
+        return real(plan)
 
     monkeypatch.setattr(m, "_replace_staged_file", editor_save)
     rc = cli.main(["normalize-vault", str(vault), "--apply", "--in-place"])
@@ -199,11 +199,11 @@ def test_h2_rollback_does_not_overwrite_post_commit_user_edit(
     second.write_text("Second original", encoding="utf-8")
     real = m._replace_staged_file
 
-    def edit_first_then_fail_second(temp, target):
-        if target == second:
+    def edit_first_then_fail_second(plan):
+        if plan.target == second:
             first.write_text("User edited A after commit", encoding="utf-8")
             raise OSError("boom on B")
-        return real(temp, target)
+        return real(plan)
 
     monkeypatch.setattr(m, "_replace_staged_file", edit_first_then_fail_second)
     with pytest.raises(m.MigrationConflictError) as exc_info:
