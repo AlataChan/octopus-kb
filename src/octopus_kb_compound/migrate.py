@@ -2,16 +2,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from fnmatch import fnmatch
 from pathlib import Path
 import os
+import re
 import shutil
 import tempfile
 
 from octopus_kb_compound.frontmatter import FrontmatterError, parse_document, render_frontmatter
-from octopus_kb_compound.models import PageMeta
+from octopus_kb_compound.models import PageMeta, VaultProfile
+from octopus_kb_compound.profile import load_vault_profile
 
 
 REQUIRED_FILES = ("AGENTS.md", "wiki/INDEX.md", "wiki/LOG.md")
+SUMMARY_MAX_CHARS = 160
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+")
+_THEMATIC_BREAK_RE = re.compile(r"([-*_])(?:\s*\1){2,}")
+_TABLE_SEP_RE = re.compile(r"[\|\s:-]+")
+_FENCE_OPEN_RE = re.compile(r"^([`~]{3,})")
 
 
 @dataclass(slots=True)
@@ -31,15 +40,39 @@ class _RollbackLedger:
     created: list[str] = field(default_factory=list)
 
 
+def _is_excluded(relative: Path, profile: VaultProfile) -> bool:
+    if not profile.exclude_globs:
+        return False
+    path_text = relative.as_posix()
+    return any(fnmatch(path_text, pattern) for pattern in profile.exclude_globs)
+
+
+def _validate_lang_override(lang: str | None) -> str | None:
+    if lang is None:
+        return None
+    cleaned = lang.strip()
+    if len(cleaned) < 2:
+        raise ValueError(f"Invalid --lang value {lang!r}: must be at least 2 characters")
+    return cleaned
+
+
 def inspect_vault_for_migration(root: str | Path) -> MigrationReport:
     root_path = Path(root)
+    profile = load_vault_profile(root_path)
     report = MigrationReport()
-    report.missing_files = [path for path in REQUIRED_FILES if not (root_path / path).exists()]
+    report.missing_files = [
+        path
+        for path in REQUIRED_FILES
+        if not _is_excluded(Path(path), profile) and not (root_path / path).exists()
+    ]
 
     for path in sorted(root_path.rglob("*.md")):
-        if any(part.startswith(".") for part in path.relative_to(root_path).parts):
+        relative = path.relative_to(root_path)
+        if any(part.startswith(".") for part in relative.parts):
             continue
-        rel = path.relative_to(root_path).as_posix()
+        if _is_excluded(relative, profile):
+            continue
+        rel = relative.as_posix()
         try:
             raw = path.read_text(encoding="utf-8", errors="replace")
             frontmatter, _ = parse_document(raw, strict=True)
@@ -51,8 +84,16 @@ def inspect_vault_for_migration(root: str | Path) -> MigrationReport:
     return report
 
 
-def normalize_vault(root: str | Path, *, apply: bool = False, in_place: bool = False) -> MigrationReport:
+def normalize_vault(
+    root: str | Path,
+    *,
+    apply: bool = False,
+    in_place: bool = False,
+    lang: str | None = None,
+) -> MigrationReport:
+    lang_override = _validate_lang_override(lang)
     root_path = Path(root)
+    profile = load_vault_profile(root_path)
     report = inspect_vault_for_migration(root_path)
     if not apply or report.parse_failures:
         return report
@@ -63,7 +104,7 @@ def normalize_vault(root: str | Path, *, apply: bool = False, in_place: bool = F
         report.backup_dir = str(backup_dir)
         ledger = _RollbackLedger(backup_root=backup_dir)
         try:
-            _apply_in_place(root_path, report, ledger)
+            _apply_in_place(root_path, report, ledger, lang_override=lang_override)
         except OSError:
             _rollback(root_path, ledger)
             raise
@@ -71,8 +112,8 @@ def normalize_vault(root: str | Path, *, apply: bool = False, in_place: bool = F
 
     staging_dir = root_path / ".octopus-kb-migration" / "staging" / timestamp
     report.staging_dir = str(staging_dir)
-    _copy_markdown_tree(root_path, staging_dir)
-    _write_normalized_files(root_path, staging_dir, report)
+    _copy_markdown_tree(root_path, staging_dir, profile)
+    _write_normalized_files(root_path, staging_dir, report, lang_override=lang_override)
     return report
 
 
@@ -93,17 +134,24 @@ def render_migration_report(report: MigrationReport) -> str:
     return "\n".join(lines)
 
 
-def _apply_in_place(root: Path, report: MigrationReport, ledger: _RollbackLedger) -> None:
+def _apply_in_place(
+    root: Path,
+    report: MigrationReport,
+    ledger: _RollbackLedger,
+    *,
+    lang_override: str | None = None,
+) -> None:
     plans: list[tuple[Path, str, bool]] = []
     for rel in report.pages_missing_frontmatter:
         source = root / rel
         existed = source.exists()
         raw = source.read_text(encoding="utf-8", errors="replace") if existed else ""
-        content = f"{render_frontmatter(_default_meta_for_path(Path(rel)))}\n{raw.rstrip()}\n"
+        meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
+        content = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n"
         plans.append((source, content, existed))
     for rel in report.missing_files:
         target = root / rel
-        plans.append((target, _default_required_file(rel), target.exists()))
+        plans.append((target, _default_required_file(rel, lang_override=lang_override), target.exists()))
 
     staged: list[tuple[Path, Path, bool]] = []
     try:
@@ -169,26 +217,35 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
-def _write_normalized_files(source_root: Path, target_root: Path, report: MigrationReport) -> None:
+def _write_normalized_files(
+    source_root: Path,
+    target_root: Path,
+    report: MigrationReport,
+    *,
+    lang_override: str | None = None,
+) -> None:
     for rel in report.pages_missing_frontmatter:
         source = source_root / rel
         target = target_root / rel
         raw = source.read_text(encoding="utf-8", errors="replace")
-        content = f"{render_frontmatter(_default_meta_for_path(Path(rel)))}\n{raw.rstrip()}\n"
+        meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
+        content = f"{render_frontmatter(meta)}\n{raw.rstrip()}\n"
         _atomic_write(target, content)
         report.normalized_files.append(rel)
 
     for rel in report.missing_files:
         target = target_root / rel
-        content = _default_required_file(rel)
+        content = _default_required_file(rel, lang_override=lang_override)
         _atomic_write(target, content)
         report.normalized_files.append(rel)
 
 
-def _copy_markdown_tree(source_root: Path, target_root: Path) -> None:
+def _copy_markdown_tree(source_root: Path, target_root: Path, profile: VaultProfile) -> None:
     for source in sorted(source_root.rglob("*.md")):
         relative = source.relative_to(source_root)
         if any(part.startswith(".") for part in relative.parts):
+            continue
+        if _is_excluded(relative, profile):
             continue
         target = target_root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -202,23 +259,102 @@ def _atomic_write(path: Path, content: str) -> None:
     os.replace(tmp, path)
 
 
-def _default_meta_for_path(path: Path) -> PageMeta:
+def _detect_lang(text: str) -> str:
+    cjk_count = len(_CJK_RE.findall(text))
+    latin_count = len(_LATIN_WORD_RE.findall(text))
+    return "zh" if cjk_count > latin_count else "en"
+
+
+def _extract_summary(raw: str, title: str) -> str:
+    text = raw[1:] if raw.startswith("\ufeff") else raw
+    fence_char = ""
+    fence_len = 0
+    in_html_comment = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence_char:
+            if stripped.startswith(fence_char * fence_len) and set(stripped) == {fence_char}:
+                fence_char = ""
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(stripped)
+        if fence_match is not None:
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            continue
+        if in_html_comment:
+            if "-->" in stripped:
+                in_html_comment = False
+            continue
+        if stripped.startswith("<!--"):
+            if "-->" not in stripped:
+                in_html_comment = True
+            continue
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            continue
+        if _THEMATIC_BREAK_RE.fullmatch(stripped):
+            continue
+        if stripped.startswith("!["):
+            continue
+        if "|" in stripped and "-" in stripped and _TABLE_SEP_RE.fullmatch(stripped):
+            continue
+        prose = " ".join(stripped.split())
+        if prose:
+            return prose[:SUMMARY_MAX_CHARS]
+    fallback = title.strip() or "Untitled"
+    return fallback[:SUMMARY_MAX_CHARS]
+
+
+def _default_meta_for_path(
+    path: Path,
+    raw: str = "",
+    *,
+    lang_override: str | None = None,
+) -> PageMeta:
+    title = path.stem or path.name
+    is_raw = bool(path.parts) and path.parts[0] == "raw"
+    resolved_lang = lang_override if lang_override is not None else _detect_lang(raw)
+    summary = _extract_summary(raw, title)
+    if is_raw:
+        return PageMeta(
+            title=title,
+            page_type="raw_source",
+            lang=resolved_lang,
+            role="raw_source",
+            layer="source",
+            tags=[],
+            summary=summary,
+        )
     return PageMeta(
-        title=path.stem,
+        title=title,
         page_type="note",
-        lang="en",
+        lang=resolved_lang,
         role="note",
         layer="wiki",
         tags=[],
-        summary="",
+        summary=summary,
     )
 
 
-def _default_required_file(rel: str) -> str:
+def _default_required_file(rel: str, *, lang_override: str | None = None) -> str:
     title = Path(rel).stem
     role = {"AGENTS.md": "schema", "wiki/INDEX.md": "index", "wiki/LOG.md": "log"}[rel]
-    meta = PageMeta(title=title, page_type="meta", lang="en", role=role, layer="wiki", tags=[], summary="")
-    return f"{render_frontmatter(meta)}\n# {title}\n"
+    body = f"# {title}\n"
+    resolved_lang = lang_override if lang_override is not None else _detect_lang(body)
+    summary = _extract_summary(body, title)
+    meta = PageMeta(
+        title=title,
+        page_type="meta",
+        lang=resolved_lang,
+        role=role,
+        layer="wiki",
+        tags=[],
+        summary=summary,
+    )
+    return f"{render_frontmatter(meta)}\n{body}"
 
 
 def _timestamp() -> str:

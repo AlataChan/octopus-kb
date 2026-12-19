@@ -120,6 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     normalize_parser.add_argument("vault", type=Path)
     normalize_parser.add_argument("--apply", action="store_true")
     normalize_parser.add_argument("--in-place", action="store_true")
+    normalize_parser.add_argument("--lang", default=None, help="Override detected frontmatter language (e.g. zh, en).")
 
     export_parser = subparsers.add_parser("export-graph", help="Export graph-aware JSON artifacts for retrieval systems.")
     export_parser.add_argument("vault", type=Path)
@@ -415,7 +416,15 @@ def _main(argv: list[str] | None = None) -> int:
         if rc is not None:
             return rc
         try:
-            report = normalize_vault(args.vault, apply=args.apply, in_place=args.in_place)
+            report = normalize_vault(
+                args.vault,
+                apply=args.apply,
+                in_place=args.in_place,
+                lang=args.lang,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         except OSError as exc:
             print(str(exc), file=sys.stderr)
             return 1

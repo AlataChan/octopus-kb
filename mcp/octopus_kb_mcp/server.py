@@ -51,7 +51,7 @@ def kb_lookup(vault: str, term: str) -> dict:
 
 
 @mcp.tool()
-def kb_propose(vault: str, raw_path: str, profile: dict | None = None) -> dict:
+def kb_propose(vault: str, raw_path: str, profile: str | dict | None = None) -> dict:
     return tools.propose(vault, raw_path, profile=profile)
 
 

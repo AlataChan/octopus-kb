@@ -8,11 +8,15 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from octopus_kb_compound.resolver import VaultRootError, contained_leaf
+
+_NON_APPLIED_STATUSES = frozenset({"pending", "rolled_back", "rolled_back_with_conflicts"})
+
 
 def compute_stale_pages(vault: Path | str) -> list[str]:
     """Return pages whose recorded raw-source SHA no longer matches the vault."""
 
-    root = Path(vault)
+    root = Path(vault).resolve()
     audit_dir = root / ".octopus-kb" / "audit"
     if not audit_dir.is_dir():
         return []
@@ -21,6 +25,15 @@ def compute_stale_pages(vault: Path | str) -> list[str]:
     for entry_path in sorted(audit_dir.glob("*.json")):
         entry = _load_audit_entry(entry_path)
         if entry is None:
+            continue
+
+        status = entry.get("status")
+        if status in _NON_APPLIED_STATUSES:
+            continue
+        if status != "applied":
+            warnings.warn(
+                f"skipping audit entry with missing or unknown status ({status!r}): {entry_path}"
+            )
             continue
 
         source = entry.get("source")
@@ -35,7 +48,13 @@ def compute_stale_pages(vault: Path | str) -> list[str]:
             warnings.warn(f"skipping audit entry with invalid source fields: {entry_path}")
             continue
 
-        raw_path = root / source_path
+        candidate = Path(source_path)
+        try:
+            raw_path = contained_leaf(root, candidate if candidate.is_absolute() else root / candidate)
+        except VaultRootError as exc:
+            if exc.reason != "not_found":
+                warnings.warn(f"skipping audit entry with source path outside vault: {entry_path}")
+            continue
         if not raw_path.is_file():
             continue
 

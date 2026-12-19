@@ -46,10 +46,11 @@ def load_task_suite(path: Path | str) -> TaskSuite:
         data = {}
 
     _validate_task_suite(data)
+    corpus = _resolve_corpus_path(str(data["corpus"]), task_path)
 
     return TaskSuite(
         version=int(data["version"]),
-        corpus=Path(data["corpus"]),
+        corpus=corpus,
         tasks=[
             Task(
                 id=str(task["id"]),
@@ -59,6 +60,26 @@ def load_task_suite(path: Path | str) -> TaskSuite:
             )
             for task in data["tasks"]
         ],
+    )
+
+
+def _resolve_corpus_path(raw_corpus: str, task_path: Path) -> Path:
+    corpus = Path(raw_corpus)
+    if corpus.is_absolute():
+        if corpus.is_dir():
+            return corpus.resolve()
+        raise EvalError(f"corpus directory not found: {corpus}")
+
+    suite_candidate = (task_path.resolve().parent / corpus).resolve()
+    cwd_candidate = (Path.cwd() / corpus).resolve()
+    for candidate in (suite_candidate, cwd_candidate):
+        if candidate.is_dir():
+            return candidate
+    tried = [str(suite_candidate)]
+    if cwd_candidate != suite_candidate:
+        tried.append(str(cwd_candidate))
+    raise EvalError(
+        f"corpus directory not found for {raw_corpus!r}; tried: {', '.join(tried)}"
     )
 
 
