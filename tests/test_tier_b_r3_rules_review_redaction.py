@@ -220,6 +220,17 @@ def test_c9_header_fold_and_same_line_scheme_candidates_masked_at_transport(tmp_
     vault, raw = _setup_outbound(tmp_path, monkeypatch, endpoint)
     raw.write_text(raw_text + "\n", encoding="utf-8")
     calls = _install_transport(monkeypatch, [_proposal("c9")])
+    if "\n" in raw_text:
+        with pytest.raises(pr.ProposeDeferred) as caught:
+            pr.propose_from_raw(raw, vault)
+        assert caught.value.reason == "redaction_changes_lines"
+        assert calls == []
+        assert VAL not in (vault / caught.value.path).read_text(encoding="utf-8")
+        decision = controls.load_policy().apply(endpoint=endpoint, model=MODEL, texts=[raw_text + "\n"])
+        assert decision.allowed
+        assert VAL not in decision.texts[0]
+        assert "[REDACTED_SECRET]" in decision.texts[0]
+        return
     pr.propose_from_raw(raw, vault)
     outbound = calls[0]["messages"][0]["content"]
     assert VAL not in outbound

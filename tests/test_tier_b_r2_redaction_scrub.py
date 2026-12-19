@@ -77,6 +77,22 @@ def test_ra_transport_masks_every_secret_fragment_both_endpoints(
     _configure(vault, monkeypatch, endpoint=endpoint)
     raw.write_text(source + "\n", encoding="utf-8")
     calls = _install_transport(monkeypatch, [_proposal(f"ra-{case}")])
+    if case in {"wrapped_newline_key", "wrapped_blockquote_key", "wrapped_backslash_key", "header_folded_basic"}:
+        from octopus_kb_compound.propose import ProposeDeferred
+
+        with pytest.raises(ProposeDeferred) as caught:
+            propose_from_raw(raw, vault)
+        assert caught.value.reason == "redaction_changes_lines"
+        assert calls == []
+        deferred_text = (vault / caught.value.path).read_text(encoding="utf-8")
+        decision = controls.load_policy().apply(endpoint=endpoint, model=MODEL, texts=[source + "\n"])
+        assert decision.allowed
+        redacted = decision.texts[0]
+        for frag in forbidden_fragments:
+            assert frag not in deferred_text
+            assert frag not in redacted, f"[{case}] fragment {frag!r} leaked on {endpoint}"
+        assert "[REDACTED_SECRET]" in redacted
+        return
     propose_from_raw(raw, vault)
     assert len(calls) == 1
     outbound = calls[0]["messages"][0]["content"]

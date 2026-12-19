@@ -36,6 +36,7 @@ from octopus_kb_compound.migrate import inspect_vault_for_migration, normalize_v
 from octopus_kb_compound.neighbors import compute_neighbors
 from octopus_kb_compound.planner import plan_maintenance, render_plan
 from octopus_kb_compound.profile import ProfileError, load_vault_profile
+from octopus_kb_compound.proposals import ProposalCollisionError
 from octopus_kb_compound.propose import (
     ProposeInputError,
     ProposeRuntimeError,
@@ -537,11 +538,11 @@ def _main(argv: list[str] | None = None) -> int:
                 args.vault,
                 profile_name=args.profile,
             ).to_dict()
-        except ProposeInputError as exc:
-            print(str(exc), file=sys.stderr)
+        except (ProposeInputError, ValidateInputError, VaultRootError) as exc:
+            print(" ".join(str(exc).splitlines()), file=sys.stderr)
             return 2
-        except ProposeRuntimeError as exc:
-            print(str(exc), file=sys.stderr)
+        except (ProposeRuntimeError, ProposalCollisionError, ValidateRuntimeError) as exc:
+            print(" ".join(str(exc).splitlines()), file=sys.stderr)
             return 1
 
         if args.json:

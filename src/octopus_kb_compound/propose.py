@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,6 +15,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from octopus_kb_compound import txn
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
@@ -33,7 +37,10 @@ from octopus_kb_compound.controls import (
 )
 from octopus_kb_compound.active import load_view
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
-from octopus_kb_compound.proposals import ValidateInputError
+from octopus_kb_compound.proposals import (
+    ProposalCollisionError,
+    ValidateInputError,
+)
 from octopus_kb_compound.resolver import (
     VaultRootError,
     atomic_write_bytes,
@@ -50,6 +57,7 @@ from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lineage import (
     PartBindingError,
     managed_source,
+    proposal_sources,
     trusted_part_binding,
     write_lineage,
 )
@@ -66,7 +74,9 @@ from octopus_kb_compound.llm import (
 from octopus_kb_compound.proposals import (
     proposal_id_from_key,
     save_proposal,
+    validate_proposal_dict,
     validate_proposal_error_paths,
+    validate_propose_response_error_paths,
 )
 from octopus_kb_compound.retrieve import build_retrieval_bundle
 
@@ -125,6 +135,7 @@ def propose_from_raw(
     *,
     profile_name: str | None = None,
     provenance: str | None = None,
+    _require_lineage: bool = False,
 ) -> ProposeResult:
     root = resolve_vault(vault)
     source = require_inside(root, raw_file)
@@ -162,13 +173,14 @@ def propose_from_raw(
     prompt_sha = hashlib.sha256(prompt_bytes).hexdigest()
     prompt_template = prompt_bytes.decode("utf-8")
     existing_bundle = build_retrieval_bundle(root, raw_title, store=ObsidianStore(root, view=view)).to_dict()
-    prompt = _render_template(
+    prompt, prompt_prefix, prompt_suffix = _render_prompt_parts(
         prompt_template,
         {
             "raw_path": raw_rel_path,
             "raw_body": raw_body,
             "existing_bundle": json.dumps(existing_bundle, ensure_ascii=False, indent=2),
-            "proposal_schema": _proposal_schema_path().read_text(encoding="utf-8"),
+            "page_rules": _render_page_rules(),
+            "response_schema": _response_schema_path().read_text(encoding="utf-8"),
         },
     )
 
@@ -176,7 +188,16 @@ def propose_from_raw(
     with secret_scope((profile.api_key,)):
         client = ChatClient(**profile.as_client_kwargs())
         try:
-            proposal, raw_response, response_key, replayed, producing_attempt, base_digest, attempt_digest, served_model = _request_proposal_json(
+            (
+                parsed_reply,
+                raw_response,
+                response_key,
+                replayed,
+                producing_attempt,
+                base_digest,
+                attempt_digest,
+                served_model,
+            ) = _request_proposal_json(
                 client,
                 prompt,
                 root,
@@ -186,50 +207,142 @@ def propose_from_raw(
                 model=profile.model,
                 profile_name=profile_key,
                 source_sha256=raw_sha,
+                raw_body=raw_body,
+                prompt_prefix=prompt_prefix,
+                prompt_suffix=prompt_suffix,
             )
         except LLMError as exc:
             raise ProposeRuntimeError(str(exc)) from None
+
+        proposal_id = proposal_id_from_key(response_key)
         stamp_kwargs = {
-            "proposal_id": proposal_id_from_key(response_key),
+            "proposal_id": proposal_id,
             "raw_rel_path": raw_rel_path,
             "raw_sha": raw_sha,
             "profile_key": profile_key,
             "model": profile.model,
             "prompt_sha": prompt_sha,
         }
-        proposal = _validate_selected_proposal(root, raw_response, parsed=proposal, **stamp_kwargs)
 
-        if not replayed:
+        with txn._vault_apply_lock(root):
+            # Step 6.1: stamp and validate this call's candidate before touching store or disk.
+            candidate, candidate_raw_ops, normalized_reply = _validate_selected_proposal(
+                root, raw_response, parsed=parsed_reply, **stamp_kwargs
+            )
+            existing_saved, existing_present = _load_existing_proposal(root, proposal_id)
+
+            # Step 6.2: re-read accepted winner for this key inside the vault lock.
             store = InterpretationStore(root)
-            stored = store.publish(
-                response_key,
-                raw_response,
-                provenance=source_provenance,
-                request_digest_hex=base_digest,
-                attempt=producing_attempt,
-                served_model=served_model,
+            winner = store.read_winner(response_key)
+            if winner is not None:
+                winner_text = str(winner.get("response_text") or "")
+                if winner_text == raw_response:
+                    selected = candidate
+                    selected_raw_ops: Any = candidate_raw_ops
+                else:
+                    selected, selected_raw_ops, _ = _validate_selected_proposal(
+                        root, winner_text, parsed=_UNPARSED, **stamp_kwargs
+                    )
+                from_store = True
+                if not replayed:
+                    store.record_attempt(
+                        response_key,
+                        provenance=source_provenance,
+                        request_digest_hex=attempt_digest,
+                        attempt=producing_attempt,
+                        served_model=served_model,
+                        reason="accepted",
+                    )
+            else:
+                # Step 6.3: no winner — compare candidate with any saved proposal before publish.
+                if existing_present:
+                    if existing_saved is None or not _proposal_matches(
+                        existing_saved, candidate, legacy_ops=None
+                    ):
+                        raise ProposalCollisionError(f"proposal id already exists: {proposal_id}")
+                stored = store.publish(
+                    response_key,
+                    normalized_reply,
+                    provenance=source_provenance,
+                    request_digest_hex=base_digest,
+                    attempt=producing_attempt,
+                    served_model=served_model,
+                )
+                if stored == normalized_reply:
+                    selected = candidate
+                    selected_raw_ops = None
+                    from_store = False
+                else:
+                    selected, selected_raw_ops, _ = _validate_selected_proposal(
+                        root, stored, parsed=_UNPARSED, **stamp_kwargs
+                    )
+                    from_store = True
+                if not replayed:
+                    store.record_attempt(
+                        response_key,
+                        provenance=source_provenance,
+                        request_digest_hex=attempt_digest,
+                        attempt=producing_attempt,
+                        served_model=served_model,
+                        reason="accepted",
+                    )
+
+            # Step 6.4: compare selected reply with saved proposal; reuse or save fresh UTC time.
+            if existing_present:
+                if existing_saved is not None and _proposal_matches(
+                    existing_saved,
+                    selected,
+                    legacy_ops=selected_raw_ops if from_store else None,
+                ):
+                    final_proposal = existing_saved
+                    saved = root / ".octopus-kb" / "proposals" / f"{proposal_id}.json"
+                else:
+                    raise ProposalCollisionError(f"proposal id already exists: {proposal_id}")
+            else:
+                selected["created_at"] = _now_utc_iso()
+                error_paths = validate_proposal_error_paths(selected, check_formats=True)
+                if error_paths:
+                    raw_out_bytes = normalized_reply.encode("utf-8")
+                    _write_rejection(
+                        root,
+                        "schema_invalid",
+                        {
+                            "reason": "schema_invalid",
+                            "status_code": 200,
+                            "content_type": "application/json",
+                            "byte_length": len(raw_out_bytes),
+                            "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+                            "error_paths": error_paths,
+                        },
+                    )
+                    raise ProposeRuntimeError("proposal schema invalid")
+                saved = save_proposal(selected, root)
+                final_proposal = selected
+
+            # Step 6.5: write lineage from the saved proposal on every path, including reuse.
+            lineage_required = _lineage_is_required(
+                root, final_proposal, bound_part=_require_lineage
             )
-            if stored != raw_response:
-                proposal = _validate_selected_proposal(root, stored, **stamp_kwargs)
-            store.record_attempt(
-                response_key,
-                provenance=source_provenance,
-                request_digest_hex=attempt_digest,
-                attempt=producing_attempt,
-                served_model=served_model,
-                reason="accepted",
+            lineage_path = write_lineage(root, final_proposal)
+            if lineage_required and lineage_path is None:
+                raise ProposeRuntimeError(
+                    "lineage_write_failed: managed source could not be resolved"
+                )
+
+            return ProposeResult(
+                proposal_id=str(final_proposal["id"]),
+                path=saved.relative_to(root).as_posix(),
+                operations=len(final_proposal.get("operations", [])),
+                replayed=replayed,
             )
-        saved = save_proposal(proposal, root)
-        write_lineage(root, proposal)
-        return ProposeResult(
-            proposal_id=str(proposal["id"]),
-            path=saved.relative_to(root).as_posix(),
-            operations=len(proposal.get("operations", [])),
-            replayed=replayed,
-        )
 
 
 _UNPARSED = object()
+_IGNORED_BOOKKEEPING_FIELDS = frozenset({"id", "created_at", "source", "produced_by", "status"})
+
+
+def _now_utc_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _reject_credential_leak(vault: Path, byte_length: int, sha256_hex: str) -> None:
@@ -240,6 +353,21 @@ def _reject_credential_leak(vault: Path, byte_length: int, sha256_hex: str) -> N
             "reason": "model_output_contains_credential",
             "byte_length": byte_length,
             "sha256": sha256_hex,
+        },
+    )
+
+
+def _reject_schema_invalid(root: Path, raw_out_bytes: bytes, error_paths: list[str]) -> None:
+    _write_rejection(
+        root,
+        "schema_invalid",
+        {
+            "reason": "schema_invalid",
+            "status_code": 200,
+            "content_type": "application/json",
+            "byte_length": len(raw_out_bytes),
+            "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
+            "error_paths": error_paths,
         },
     )
 
@@ -255,7 +383,7 @@ def _validate_selected_proposal(
     profile_key: str,
     model: str,
     prompt_sha: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[Any], str]:
     decoded = parsed
     if decoded is _UNPARSED:
         try:
@@ -271,21 +399,32 @@ def _validate_selected_proposal(
             "model_output_contains_credential: model response contained an active credential"
         ) from None
     if decoded is _UNPARSED or not isinstance(decoded, dict):
-        _write_rejection(
-            root,
-            "schema_invalid",
-            {
-                "reason": "schema_invalid",
-                "status_code": 200,
-                "content_type": "application/json",
-                "byte_length": len(raw_out_bytes),
-                "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
-                "error_paths": [""],
-            },
-        )
+        _reject_schema_invalid(root, raw_out_bytes, [""])
         raise ProposeRuntimeError("proposal schema invalid")
+
+    # Discard ONLY the known bookkeeping fields after credential check; any other field fails schema.
+    response_body = {
+        key: value
+        for key, value in decoded.items()
+        if key not in _IGNORED_BOOKKEEPING_FIELDS
+    }
+    resp_error_paths = validate_propose_response_error_paths(response_body)
+    if resp_error_paths:
+        _reject_schema_invalid(root, raw_out_bytes, resp_error_paths)
+        raise ProposeRuntimeError("proposal schema invalid")
+
+    raw_ops = copy.deepcopy(response_body["operations"])
+    stamped_ops = copy.deepcopy(raw_ops)
+    for op in stamped_ops:
+        if isinstance(op, dict) and isinstance(op.get("source_span"), dict):
+            op["source_span"]["path"] = raw_rel_path
+
+    candidate: dict[str, Any] = {
+        "created_at": _now_utc_iso(),
+        "operations": stamped_ops,
+    }
     _stamp_proposal(
-        decoded,
+        candidate,
         proposal_id=proposal_id,
         raw_rel_path=raw_rel_path,
         raw_sha=raw_sha,
@@ -293,22 +432,96 @@ def _validate_selected_proposal(
         model=model,
         prompt_sha=prompt_sha,
     )
-    error_paths = validate_proposal_error_paths(decoded)
+    error_paths = validate_proposal_error_paths(candidate, check_formats=True)
     if error_paths:
-        _write_rejection(
-            root,
-            "schema_invalid",
-            {
-                "reason": "schema_invalid",
-                "status_code": 200,
-                "content_type": "application/json",
-                "byte_length": len(raw_out_bytes),
-                "sha256": hashlib.sha256(raw_out_bytes).hexdigest(),
-                "error_paths": error_paths,
-            },
-        )
+        _reject_schema_invalid(root, raw_out_bytes, error_paths)
         raise ProposeRuntimeError("proposal schema invalid")
-    return decoded
+
+    normalized_reply = json.dumps({"operations": stamped_ops}, ensure_ascii=False, sort_keys=True)
+    return candidate, raw_ops, normalized_reply
+
+
+def _strict_json_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values with strict type equality (for example, True != 1, 1 != 1.0)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_strict_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return False
+        return all(_strict_json_equal(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
+def _proposal_matches(
+    saved: dict[str, Any],
+    expected: dict[str, Any],
+    *,
+    legacy_ops: list[Any] | None = None,
+) -> bool:
+    if not isinstance(saved, dict):
+        return False
+    if validate_proposal_dict(saved):
+        return False
+    if saved.get("status") != "pending":
+        return False
+    if not _strict_json_equal(saved.get("id"), expected["id"]):
+        return False
+    if not _strict_json_equal(saved.get("source"), expected["source"]):
+        return False
+    saved_pb = saved.get("produced_by")
+    if not isinstance(saved_pb, dict):
+        return False
+    if not _strict_json_equal(saved_pb.get("model"), expected["produced_by"]["model"]):
+        return False
+    if not _strict_json_equal(
+        saved_pb.get("prompt_version"), expected["produced_by"]["prompt_version"]
+    ):
+        return False
+    if _strict_json_equal(saved.get("operations"), expected["operations"]):
+        return True
+    if legacy_ops is not None and _strict_json_equal(saved.get("operations"), legacy_ops):
+        return True
+    return False
+
+
+def _load_existing_proposal(root: Path, proposal_id: str) -> tuple[dict[str, Any] | None, bool]:
+    target = root / ".octopus-kb" / "proposals" / f"{proposal_id}.json"
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return None, False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValidateInputError(
+            f"control_tree_unsafe:.octopus-kb/proposals/{proposal_id}.json "
+            f"(control_dir_symlink:.octopus-kb/proposals/{proposal_id}.json)"
+        )
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None, True
+    return (parsed if isinstance(parsed, dict) else None), True
+
+
+def _lineage_is_required(root: Path, proposal: dict[str, Any], *, bound_part: bool) -> bool:
+    if bound_part:
+        return True
+    staging = root / ".octopus-kb" / "staging"
+    for item in proposal_sources(proposal):
+        managed = managed_source(root, item["path"])
+        if managed is None:
+            continue
+        if is_revision_tree(managed):
+            return True
+        if trusted_part_binding(root, managed) is not None:
+            return True
+        digest = Path(managed).name.removesuffix(".md")
+        if digest and staging.is_dir() and any(staging.glob(f"*/*/{digest}.json")):
+            return True
+    return False
 
 
 def _stamp_proposal(
@@ -383,7 +596,13 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
     fsync_dir(source.parent)
     if managed_source(root, source) is None:
         raise ProposeInputError("unmanaged_part")
-    return propose_from_raw(source, root, profile_name=profile_name, provenance=provenance)
+    return propose_from_raw(
+        source,
+        root,
+        profile_name=profile_name,
+        provenance=provenance,
+        _require_lineage=binding is not None,
+    )
 
 
 def _request_proposal_json(
@@ -397,6 +616,9 @@ def _request_proposal_json(
     model: str,
     profile_name: str = "default",
     source_sha256: str | None = None,
+    raw_body: str = "",
+    prompt_prefix: str | None = None,
+    prompt_suffix: str | None = None,
 ) -> tuple[Any, str, str, bool, int, str, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
@@ -425,6 +647,9 @@ def _request_proposal_json(
             response_format=response_format,
             source_path=provenance,
             source_sha256=source_sha256,
+            raw_body=raw_body,
+            prompt_prefix=prompt_prefix,
+            prompt_suffix=prompt_suffix,
         )
         if sent.replayed:
             return _UNPARSED, sent.content, sent.key, True, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
@@ -482,6 +707,9 @@ def _controlled_send(
     response_format: dict,
     source_path: str,
     source_sha256: str | None = None,
+    raw_body: str = "",
+    prompt_prefix: str | None = None,
+    prompt_suffix: str | None = None,
 ) -> _Send:
     base = _bind_request(
         policy,
@@ -536,6 +764,28 @@ def _controlled_send(
             _defer(vault, bound.decision.disposition, 0, source_path, diagnostic=denial_msg, message=denial_msg)
     redacted = bound.redacted
     decision = bound.decision
+    lines_ok, expected_lines, actual_lines = _check_redaction_line_preservation(
+        policy,
+        endpoint=endpoint,
+        model=model,
+        raw_body=raw_body,
+        redacted_messages=redacted,
+        prompt_prefix=prompt_prefix,
+        prompt_suffix=prompt_suffix,
+    )
+    if not lines_ok:
+        detail = (
+            f"redaction_changes_lines: source line count changed from {expected_lines} to {actual_lines}; "
+            "source_span line numbers would not match the original file"
+        )
+        _defer(
+            vault,
+            "redaction_changes_lines",
+            len(raw_body.encode("utf-8")),
+            source_path,
+            diagnostic=detail,
+            message=detail,
+        )
     measured = accounted_input(
         [item["content"] for item in redacted],
         response_format,
@@ -764,14 +1014,84 @@ def _defer(
 
 
 def _retry_schema_reminder() -> str:
-    schema = _proposal_schema_path().read_text(encoding="utf-8")
+    schema = _response_schema_path().read_text(encoding="utf-8")
     return (
         "<retry-schema-reminder>\n"
         "Your previous response was not valid JSON. Return only a single JSON "
-        "object matching this proposal schema, without markdown fences or prose.\n\n"
+        "object matching this propose-response schema, without markdown fences or prose.\n\n"
         f"{schema}\n"
         "</retry-schema-reminder>"
     )
+
+
+def _check_redaction_line_preservation(
+    policy,
+    *,
+    endpoint: str,
+    model: str,
+    raw_body: str,
+    redacted_messages: list[dict],
+    prompt_prefix: str | None,
+    prompt_suffix: str | None,
+) -> tuple[bool, int, int]:
+    expected_lines = len(raw_body.splitlines())
+    if prompt_prefix is not None and prompt_suffix is not None and redacted_messages:
+        check = policy.apply(
+            endpoint=endpoint,
+            model=model,
+            texts=[raw_body, prompt_prefix, prompt_suffix],
+        )
+        if not check.allowed:
+            return False, expected_lines, -1
+        r_raw, r_prefix, r_suffix = check.texts
+        raw_lines = len(r_raw.splitlines())
+        if raw_lines != expected_lines:
+            return False, expected_lines, raw_lines
+        final_msg = str(redacted_messages[0].get("content") or "")
+        if (
+            final_msg.startswith(r_prefix)
+            and final_msg.endswith(r_suffix)
+            and len(final_msg) >= len(r_prefix) + len(r_suffix)
+        ):
+            transmitted_raw = final_msg[len(r_prefix) : len(final_msg) - len(r_suffix)]
+            actual_lines = len(transmitted_raw.splitlines())
+            return actual_lines == expected_lines, expected_lines, actual_lines
+        return False, expected_lines, -1
+    check = policy.apply(endpoint=endpoint, model=model, texts=[raw_body])
+    if not check.allowed:
+        return False, expected_lines, -1
+    actual_lines = len(check.texts[0].splitlines())
+    return actual_lines == expected_lines, expected_lines, actual_lines
+
+
+def _render_page_rules() -> str:
+    schema = json.loads(_page_meta_schema_path().read_text(encoding="utf-8"))
+    required = ", ".join(str(field) for field in (schema.get("required") or []))
+    props = schema.get("properties") or {}
+    lines = [f"- Required frontmatter fields: {required}."]
+    for field in ("type", "role", "layer", "status"):
+        enum_vals = props.get(field, {}).get("enum") or []
+        if enum_vals:
+            joined = ", ".join(str(v) for v in enum_vals)
+            lines.append(f"- Allowed `{field}` values: {joined}.")
+    lines.extend(
+        [
+            "- A wiki page (`layer: wiki`) needs a non-empty one-line `summary`.",
+            "- Write new pages under `wiki/`.",
+            "- Do not create a page that already exists in the catalog.",
+            "- Use `add_alias` only when the source uses a different name for an existing page.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _render_prompt_parts(template: str, values: dict[str, str]) -> tuple[str, str | None, str | None]:
+    parts = re.split(r"\{\{\s*raw_body\s*\}\}", template, maxsplit=1)
+    if len(parts) == 2:
+        prefix = _render_template(parts[0], values)
+        suffix = _render_template(parts[1], values)
+        return prefix + values.get("raw_body", "") + suffix, prefix, suffix
+    return _render_template(template, values), None, None
 
 
 def _validate_inputs(raw_file: Path, vault: Path) -> None:
@@ -815,3 +1135,11 @@ def _prompt_path():
 
 def _proposal_schema_path():
     return files("octopus_kb_compound").joinpath("_schemas", "llm", "proposal.json")
+
+
+def _response_schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "llm", "propose-response.json")
+
+
+def _page_meta_schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "page-meta.json")

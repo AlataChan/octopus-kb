@@ -254,7 +254,7 @@ def test_rc_schema_rejection_stores_pointer_length_sha256_only(
     assert "proposal" not in rej
     assert rej["byte_length"] == len(payload_str.encode("utf-8"))
     assert rej["sha256"] == hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
-    assert rej["error_paths"] == ([""] if kind == "list" else ["", "/operations"])
+    assert rej["error_paths"] == ([""] if kind == "list" else ["/operations"])
 
 
 @pytest.mark.parametrize("field", ["usage", "finish"])

@@ -44,14 +44,33 @@ def _schema_path():
     return files("octopus_kb_compound").joinpath("_schemas", "llm", "proposal.json")
 
 
+def _response_schema_path():
+    return files("octopus_kb_compound").joinpath("_schemas", "llm", "propose-response.json")
+
+
 def _load_schema() -> dict[str, Any]:
     return json.loads(_schema_path().read_text(encoding="utf-8"))
 
 
-def validate_proposal_dict(data: dict[str, Any]) -> list[str]:
+def _load_response_schema() -> dict[str, Any]:
+    return json.loads(_response_schema_path().read_text(encoding="utf-8"))
+
+
+def _build_validator(schema: dict[str, Any], *, check_formats: bool = False) -> jsonschema.Draft202012Validator:
+    if check_formats:
+        # Ensure registered format checkers (date-time, uri) from schema.py are loaded.
+        import octopus_kb_compound.schema  # noqa: F401
+
+        return jsonschema.Draft202012Validator(
+            schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+        )
+    return jsonschema.Draft202012Validator(schema)
+
+
+def validate_proposal_dict(data: dict[str, Any], *, check_formats: bool = False) -> list[str]:
     """Return JSON Schema validation error messages for a proposal dictionary."""
 
-    validator = jsonschema.Draft202012Validator(_load_schema())
+    validator = _build_validator(_load_schema(), check_formats=check_formats)
     errors = sorted(validator.iter_errors(data), key=lambda error: list(error.path))
     messages = [error.message for error in errors]
     if isinstance(data, dict) and isinstance(data.get("id"), str):
@@ -76,11 +95,11 @@ def _json_pointer(parts) -> str:
     return "/" + "/".join(escaped)
 
 
-def validate_proposal_error_paths(data: Any) -> list[str]:
+def validate_proposal_error_paths(data: Any, *, check_formats: bool = False) -> list[str]:
     """Return deduplicated RFC 6901 JSON pointers for schema errors (paths only, never values)."""
     if not isinstance(data, dict):
         return [""]
-    validator = jsonschema.Draft202012Validator(_load_schema())
+    validator = _build_validator(_load_schema(), check_formats=check_formats)
     pointers: list[str] = []
     seen: set[str] = set()
     for error in sorted(validator.iter_errors(data), key=lambda err: [str(p) for p in err.absolute_path]):
@@ -94,6 +113,21 @@ def validate_proposal_error_paths(data: Any) -> list[str]:
         except ValidateInputError:
             if "/id" not in seen:
                 pointers.insert(0, "/id")
+    return pointers
+
+
+def validate_propose_response_error_paths(data: Any) -> list[str]:
+    """Return deduplicated RFC 6901 JSON pointers for propose-response schema errors."""
+    if not isinstance(data, dict):
+        return [""]
+    validator = _build_validator(_load_response_schema(), check_formats=False)
+    pointers: list[str] = []
+    seen: set[str] = set()
+    for error in sorted(validator.iter_errors(data), key=lambda err: [str(p) for p in err.absolute_path]):
+        ptr = _json_pointer(error.absolute_path)
+        if ptr not in seen:
+            seen.add(ptr)
+            pointers.append(ptr)
     return pointers
 
 
@@ -138,6 +172,10 @@ def save_proposal(proposal: dict[str, Any], vault_root: Path | str) -> Path:
     payload = proposal_bytes(proposal)
     if _identical_or_collision(target, payload, proposal_id):
         return target
+
+    errors = validate_proposal_dict(proposal, check_formats=True)
+    if errors:
+        raise ValidateInputError(f"invalid_proposal: {errors[0]}")
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{proposal_id}.",
