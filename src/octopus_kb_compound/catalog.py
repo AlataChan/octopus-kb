@@ -18,7 +18,41 @@ from octopus_kb_compound.profile import load_vault_profile
 
 SUMMARY_MAX_CHARS = 160
 _FRONTMATTER_CHUNK_BYTES = 8192
-_YAML_LOADER = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
+_BASE_YAML_LOADER = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
+
+
+class _StrictCatalogLoader(_BASE_YAML_LOADER):
+    """Fast BaseLoader enforcing the same duplicate/unhashable key rejection as FrontmatterLoader."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                already = key in mapping
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unacceptable key (unhashable)",
+                    key_node.start_mark,
+                ) from exc
+            if already:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,7 +349,9 @@ def _collect_eligible_wiki_pages(root: Path, exclude_globs: list[str]) -> list[_
                     continue
                 if exclude_globs and any(fnmatch(rel_posix, pat) for pat in exclude_globs):
                     continue
-                fm = _read_frontmatter_only(Path(entry.path))
+                fm = _read_frontmatter_only(
+                    Path(entry.path), expected_ident=(st.st_dev, st.st_ino)
+                )
                 if fm is None:
                     # File became ineligible (e.g. symlink/hardlink/non-regular) at open time.
                     continue
@@ -345,10 +381,46 @@ def _collect_eligible_wiki_pages(root: Path, exclude_globs: list[str]) -> list[_
     return found
 
 
-def _read_frontmatter_only(path: Path) -> dict[str, Any] | None:
+def _scan_closing_delimiter(
+    prev_tail: bytes,
+    piece: bytes,
+    total_before: int,
+) -> tuple[int | None, bytes]:
+    """Scan ONLY ``prev_tail + piece`` for a closing ``---`` line delimiter.
+
+    Returns ``(close_offset_in_body_bytes, next_tail)`` where ``next_tail`` is at most
+    4 bytes (enough to preserve ``\\n---`` / ``\\r---`` across chunk boundaries).
+    """
+    window = prev_tail + piece
+    tail_len = len(prev_tail)
+    win_len = len(window)
+    search_pos = 0
+    while True:
+        idx = window.find(b"---", search_pos)
+        if idx == -1:
+            break
+        if idx > 0 and window[idx - 1] in (10, 13):
+            after = idx + 3
+            if after < win_len:
+                if window[after] in (10, 13):
+                    return total_before + (idx - tail_len), window[-4:]
+            else:
+                # '---' sits right at the end of this chunk; keep 4-byte carry for next chunk or EOF.
+                break
+        search_pos = idx + 1
+    return None, window[-4:]
+
+
+def _read_frontmatter_only(
+    path: Path,
+    *,
+    expected_ident: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
     """Read and parse only the YAML frontmatter block without loading page body text.
 
-    Returns ``None`` if the opened file is not a regular single-link file.
+    Scans only new bytes per chunk with a 4-byte carry and decodes UTF-8 at most once
+    when a closing delimiter is found. Returns ``None`` if the opened file is not a
+    regular single-link file or does not match ``expected_ident``.
     """
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
@@ -363,57 +435,58 @@ def _read_frontmatter_only(path: Path) -> dict[str, Any] | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             return None
-        chunks: list[bytes] = []
+        if expected_ident is not None and (st.st_dev, st.st_ino) != expected_ident:
+            return None
+
         first = os.read(fd, _FRONTMATTER_CHUNK_BYTES)
         if not first:
             return {}
-        chunks.append(first)
-        probe = first[3:] if first.startswith(b"\xef\xbb\xbf") else first
-        if not (probe.startswith(b"---\n") or probe.startswith(b"---\r\n") or probe.startswith(b"---\r")):
+        while len(first) < 8:
+            more_hdr = os.read(fd, _FRONTMATTER_CHUNK_BYTES)
+            if not more_hdr:
+                break
+            first += more_hdr
+
+        pos = 3 if first.startswith(b"\xef\xbb\xbf") else 0
+        if first.startswith(b"---\r\n", pos):
+            body_start = pos + 5
+        elif first.startswith(b"---\n", pos) or first.startswith(b"---\r", pos):
+            body_start = pos + 4
+        else:
             return {}
-        raw_bytes = first
-        fm_text = _extract_frontmatter_text(raw_bytes, eof=False)
-        while fm_text is None:
+
+        body_chunks: list[bytes] = []
+        total_body = 0
+        prev_tail = b"\n"
+        close_offset: int | None = None
+
+        piece = first[body_start:]
+        while True:
+            close_offset, prev_tail = _scan_closing_delimiter(prev_tail, piece, total_body)
+            body_chunks.append(piece)
+            total_body += len(piece)
+            if close_offset is not None:
+                break
             more = os.read(fd, _FRONTMATTER_CHUNK_BYTES)
             if not more:
-                fm_text = _extract_frontmatter_text(raw_bytes, eof=True)
-                if fm_text is None:
-                    return {}
+                if prev_tail in (b"\n---", b"\r---"):
+                    close_offset = total_body - 3
                 break
-            chunks.append(more)
-            raw_bytes = b"".join(chunks)
-            fm_text = _extract_frontmatter_text(raw_bytes, eof=False)
+            piece = more
     except OSError:
         return {}
     finally:
         os.close(fd)
 
+    if close_offset is None or close_offset <= 0:
+        return {}
+
+    fm_bytes = b"".join(body_chunks)[:close_offset]
+    fm_text = fm_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     if not fm_text.strip():
         return {}
     try:
-        parsed = yaml.load(fm_text, Loader=_YAML_LOADER)
+        parsed = yaml.load(fm_text, Loader=_StrictCatalogLoader)
     except yaml.YAMLError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
-
-
-def _extract_frontmatter_text(raw_bytes: bytes, *, eof: bool) -> str | None:
-    text = raw_bytes.decode("utf-8", errors="replace")
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if not normalized.startswith("---\n"):
-        return ""
-    body_start = 4
-    idx = body_start
-    total_len = len(normalized)
-    while idx <= total_len:
-        nl = normalized.find("\n", idx)
-        if nl == -1:
-            if eof and normalized[idx:] == "---":
-                return normalized[body_start:idx]
-            return None
-        if normalized[idx:nl] == "---":
-            return normalized[body_start:idx]
-        idx = nl + 1
-    return None

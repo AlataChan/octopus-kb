@@ -488,12 +488,13 @@ def _skip_horiz_ws(text: str, pos: int) -> int:
     return pos
 
 
-def _scan_image_closing_tail(masked: str, pos: int) -> int | None:
-    """Starting after a wrapped image destination, verify optional title + closing ``)``.
+def _has_wrapped_destination_boundary(masked: str, pos: int) -> bool:
+    """Return True iff the wrapped destination is followed (after optional horizontal spaces
+    and at most one line break) by ``)``, or (when preceded by whitespace/line break) by a
+    title opener ``"``, ``'``, or ``(``.
 
-    Returns the index immediately after ``)`` if a valid Markdown image closing tail
-    is found, or ``None`` otherwise. Title scanning never crosses a newline so the
-    caller stays strictly O(N) even on adversarial unclosed quotes.
+    Does not scan for the end of the title, keeping the wrapped-image scan strictly O(N)
+    while preserving single- and double-quoted multi-line titles and parenthesised titles.
     """
     n = len(masked)
     ws_start = pos
@@ -501,32 +502,11 @@ def _scan_image_closing_tail(masked: str, pos: int) -> int | None:
     lb = _advance_line_break(masked, cur)
     if lb is not None:
         cur = _skip_horiz_ws(masked, lb)
-    if cur < n and masked[cur] == ")":
-        return cur + 1
-
-    if cur > ws_start and cur < n and masked[cur] in ('"', "'"):
-        quote = masked[cur]
-        qpos = cur + 1
-        while qpos < n:
-            ch = masked[qpos]
-            if ch == "\\" and qpos + 1 < n and masked[qpos + 1] not in ("\n", "\r"):
-                qpos += 2
-                continue
-            if ch in ("\n", "\r"):
-                return None
-            if ch == quote:
-                qpos += 1
-                break
-            qpos += 1
-        else:
-            return None
-        tail = _skip_horiz_ws(masked, qpos)
-        lb2 = _advance_line_break(masked, tail)
-        if lb2 is not None:
-            tail = _skip_horiz_ws(masked, lb2)
-        if tail < n and masked[tail] == ")":
-            return tail + 1
-    return None
+    if cur >= n:
+        return False
+    if masked[cur] == ")":
+        return True
+    return cur > ws_start and masked[cur] in ('"', "'", "(")
 
 
 def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]]:
@@ -535,8 +515,8 @@ def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]
     Strictly O(N) over ``masked``: one linear stack pass locates unescaped ``![...]``
     closing brackets, and each ``](`` starting a ``data:image/...;base64,`` destination
     checks whether the base64 payload stops at LF/CRLF and continues with ASCII base64
-    characters on one or more subsequent lines before the closing ``)`` (or quoted title + ``)``).
-    Complete payloads followed by a newline and ``)`` or a quoted title are not matched here.
+    characters on one or more subsequent lines before ``)`` or a title opener ``"``, ``'``,
+    or ``(``. Complete payloads followed by a newline and ``)`` or a title are not matched here.
     """
     n = len(masked)
     image_close_brackets: list[int] = []
@@ -614,12 +594,11 @@ def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]
             dest_end = cur + 1
             cur = dest_end
 
-        closed_end = _scan_image_closing_tail(masked, cur)
-        if closed_end is None:
+        if not _has_wrapped_destination_boundary(masked, cur):
             continue
 
         spans.append((dest_start, dest_end))
-        scan_floor = closed_end
+        scan_floor = dest_end
 
     return spans
 
