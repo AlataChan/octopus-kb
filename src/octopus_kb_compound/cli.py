@@ -11,6 +11,7 @@ from octopus_kb_compound.apply import (
     recover_proposal,
     validate_proposal_file,
 )
+from octopus_kb_compound.active import UNLEDGERED
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.config import ConfigError, load_config
@@ -237,13 +238,17 @@ def _main(argv: list[str] | None = None) -> int:
             return rc
         profile = load_vault_profile(args.vault)
         store = ObsidianStore(args.vault, profile)
-        pages = store.list_page_records()
-        findings = lint_pages(pages, vault_root=args.vault)
+        view = store.view()
+        findings = lint_pages(
+            view.pages,
+            vault_root=args.vault,
+            provenance_by_path=view.provenance,
+        )
         if args.json:
             rows = []
             for finding in findings:
                 row = _lint_finding_to_dict(finding)
-                row["provenance"] = store.provenance_for(finding.path)
+                _attach_lint_provenance(row, finding, store)
                 rows.append(row)
             print(json.dumps({"findings": rows}, ensure_ascii=False))
         else:
@@ -684,12 +689,25 @@ def _validate_page_file(page: Path) -> int | None:
     return None
 
 
-def _lint_finding_to_dict(finding) -> dict[str, str]:
+def _lint_finding_to_dict(finding) -> dict[str, object]:
     return {
         "code": finding.code,
         "path": finding.path,
         "message": finding.message,
     }
+
+
+def _attach_lint_provenance(row: dict[str, object], finding, store: ObsidianStore) -> None:
+    if finding.paths:
+        per_path = {path: store.provenance_for(path) for path in finding.paths}
+        first_prov = per_path[finding.paths[0]]
+        if all(prov == first_prov for prov in per_path.values()):
+            row["provenance"] = first_prov
+        else:
+            row["provenance"] = dict(UNLEDGERED)
+            row["provenance_by_path"] = per_path
+        return
+    row["provenance"] = store.provenance_for(finding.path)
 
 
 def _relative_path_for_output(path: Path, root: Path) -> str:
