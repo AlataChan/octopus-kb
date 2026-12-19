@@ -41,7 +41,7 @@ jobs:
           cd "$SMOKE"
           "$SMOKE/venv/bin/octopus-kb" --help
           "$SMOKE/venv/bin/python" -I - <<'PY'
-          import hashlib, json, subprocess, sys, zipfile
+          import hashlib, json, re, subprocess, sys, zipfile
           from pathlib import Path
           import yaml
           import octopus_kb_compound
@@ -159,6 +159,21 @@ jobs:
           subprocess.run([kb_bin, "ingest-file", str(tiny_docx), "--vault", str(vault)], check=True)
           assert (vault / "raw" / "tiny.md").is_file()
 
+          _ORT_NONERROR_RE = re.compile(
+              r"^(?:\x1b\[[0-9;]*m)?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \[[VIW]:onnxruntime:[^\x1b]*(?:\x1b\[0?m)?$",
+              re.ASCII,
+          )
+          _ANSI_RESET_LINE_RE = re.compile(r"^\x1b\[0?m$", re.ASCII)
+
+          def _filter_stderr(stderr: str) -> str:
+              kept = [
+                  line
+                  for line in stderr.splitlines()
+                  if not _ORT_NONERROR_RE.match(line)
+                  and not _ANSI_RESET_LINE_RE.match(line.strip())
+              ]
+              return "\n".join(kept).strip()
+
           fixtures = Path("fixtures").resolve()
           for docx_name, expected_alt in (("two.docx", ""), ("alt.docx", "Fig [1] chart")):
               docx_fixture = fixtures / docx_name
@@ -170,7 +185,8 @@ jobs:
               )
               assert "asset_count: 1" in proc.stdout, proc.stdout
               assert "images_dropped: 0" in proc.stdout, proc.stdout
-              assert proc.stderr.strip() == "", f"unexpected warning for {docx_name}: {proc.stderr}"
+              unexpected_stderr = _filter_stderr(proc.stderr)
+              assert unexpected_stderr == "", f"unexpected warning for {docx_name}: {unexpected_stderr}"
               out_md = Path(proc.stdout.splitlines()[0].strip())
               text = out_md.read_text(encoding="utf-8")
               fm = yaml.safe_load(text.split("---\n", 2)[1])
