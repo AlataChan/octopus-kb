@@ -15,6 +15,7 @@ def lint_pages(
     *,
     vault_root: Path | None = None,
     provenance_by_path: Mapping[str, Mapping[str, Any]] | None = None,
+    recorded_part_pages: Mapping[str, frozenset[str]] | None = None,
 ) -> list[LintFinding]:
     """Return CKR-level findings plus Obsidian-specific wikilink findings.
 
@@ -24,6 +25,9 @@ def lint_pages(
 
     canonical_pages = [page_record_to_canonical(page) for page in pages]
     return lint_ckr_pages(
-        canonical_pages, provenance_by_path=provenance_by_path
+        canonical_pages,
+        provenance_by_path=provenance_by_path,
+        vault_root=vault_root,
+        recorded_part_pages=recorded_part_pages,
     ) + lint_obsidian_pages(pages, vault_root=vault_root)
 

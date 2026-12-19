@@ -38,6 +38,7 @@ from octopus_kb_compound.lineage import (
     is_parser_managed,
     record_apply,
 )
+from octopus_kb_compound.ckr.lint import recorded_part_pages_by_revision
 from octopus_kb_compound.lint import lint_pages
 from octopus_kb_compound.models import LintFinding, PageRecord
 from octopus_kb_compound.proposals import (
@@ -641,11 +642,13 @@ def _build_vault_state(vault: Path) -> VaultState:
 
 def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool:
     view = ObsidianStore(vault).view()
+    recorded_parts = recorded_part_pages_by_revision(vault, view.provenance)
     before = _severe_lint_signature(
         lint_pages(
             view.pages,
             vault_root=vault,
             provenance_by_path=view.provenance,
+            recorded_part_pages=recorded_parts,
         )
     )
     after_pages, after_provenance = _overlay_pages(view, staged_content)
@@ -654,6 +657,7 @@ def _introduces_severe_lint(vault: Path, staged_content: dict[str, str]) -> bool
             after_pages,
             vault_root=vault,
             provenance_by_path=after_provenance,
+            recorded_part_pages=recorded_parts,
         )
     )
     return bool(after - before)

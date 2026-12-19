@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import warnings
 from pathlib import Path
 from typing import Any
@@ -17,13 +19,42 @@ def compute_stale_pages(vault: Path | str) -> list[str]:
     """Return pages whose recorded raw-source SHA no longer matches the vault."""
 
     root = Path(vault).resolve()
-    audit_dir = root / ".octopus-kb" / "audit"
-    if not audit_dir.is_dir():
+    managed_dir = root / ".octopus-kb"
+    audit_dir = managed_dir / "audit"
+    for check_dir in (managed_dir, audit_dir):
+        try:
+            dir_st = os.lstat(check_dir)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            warnings.warn(f"skipping unreadable audit directory {check_dir}: {exc}")
+            return []
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            warnings.warn(f"skipping linked or non-directory audit path: {check_dir}")
+            return []
+
+    try:
+        with os.scandir(audit_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError as exc:
+        warnings.warn(f"skipping unreadable audit directory {audit_dir}: {exc}")
         return []
 
     stale: set[str] = set()
-    for entry_path in sorted(audit_dir.glob("*.json")):
-        entry = _load_audit_entry(entry_path)
+    for dir_entry in entries:
+        if not dir_entry.name.endswith(".json"):
+            continue
+        entry_path = audit_dir / dir_entry.name
+        try:
+            est = os.lstat(entry_path)
+        except OSError as exc:
+            warnings.warn(f"skipping unreadable audit entry {entry_path}: {exc}")
+            continue
+        if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+            warnings.warn(f"skipping linked or non-regular audit entry: {entry_path}")
+            continue
+
+        entry = _load_audit_entry(entry_path, expected_ident=(est.st_dev, est.st_ino))
         if entry is None:
             continue
 
@@ -65,10 +96,44 @@ def compute_stale_pages(vault: Path | str) -> list[str]:
     return sorted(stale)
 
 
-def _load_audit_entry(path: Path) -> dict[str, Any] | None:
+def _load_audit_entry(
+    path: Path,
+    *,
+    expected_ident: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        warnings.warn(f"skipping unreadable or linked audit entry {path}: {exc}")
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (
+            expected_ident is not None and (fst.st_dev, fst.st_ino) != expected_ident
+        ):
+            warnings.warn(f"skipping linked or non-regular audit entry: {path}")
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw_text = b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.warn(f"skipping unreadable audit entry {path}: {exc}")
+        return None
+    finally:
+        os.close(fd)
+
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
         warnings.warn(f"skipping unreadable audit entry {path}: {exc}")
         return None
     if not isinstance(data, dict):

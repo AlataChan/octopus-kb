@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
+import os
+from pathlib import Path
+import stat
 from typing import Any
 
 from octopus_kb_compound.canonical import _canonical_pages_by_key
@@ -18,10 +22,17 @@ def lint_ckr_pages(
     pages: list[CanonicalPage],
     *,
     provenance_by_path: Mapping[str, Mapping[str, Any]] | None = None,
+    vault_root: Path | None = None,
+    recorded_part_pages: Mapping[str, frozenset[str]] | None = None,
 ) -> list[LintFinding]:
     """Return CKR-level schema, identity, and alias findings."""
 
     records = [_page_record(page) for page in pages]
+    part_pages = (
+        recorded_part_pages
+        if recorded_part_pages is not None
+        else recorded_part_pages_by_revision(vault_root, provenance_by_path)
+    )
     findings: list[LintFinding] = []
     for page in records:
         for sf in validate_frontmatter(page.frontmatter):
@@ -41,7 +52,7 @@ def lint_ckr_pages(
 
     for alias, matched in alias_collisions.items():
         matched_paths = tuple(sorted(page.path for page in matched))
-        if _is_cross_revision_part_group(matched_paths, provenance_by_path):
+        if _is_cross_revision_part_group(matched_paths, provenance_by_path, part_pages):
             continue
         findings.append(
             LintFinding(
@@ -55,7 +66,7 @@ def lint_ckr_pages(
     for key, canonical_pages in canonical_by_key.items():
         if len(canonical_pages) > 1:
             canonical_paths = tuple(sorted(page.path for page in canonical_pages))
-            if _is_cross_revision_part_group(canonical_paths, provenance_by_path):
+            if _is_cross_revision_part_group(canonical_paths, provenance_by_path, part_pages):
                 continue
             findings.append(
                 LintFinding(
@@ -117,12 +128,84 @@ def _lint_frontmatter_aliases(
     return findings
 
 
+def recorded_part_pages_by_revision(
+    vault_root: Path | None,
+    provenance_by_path: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, frozenset[str]]:
+    """Read ``.octopus-kb/revisions/<rev>/bindings.json`` at most once per revision in the view.
+
+    Returns ``{revision_id: frozenset(recorded_part_page_paths)}``. Active pointers are
+    never read again; unreadable, symlinked, malformed, or mismatched bindings yield an
+    empty set so unknown files remain visible.
+    """
+    if vault_root is None or provenance_by_path is None:
+        return {}
+    root = Path(vault_root).resolve()
+    revisions_expected_logical: dict[str, set[str]] = {}
+    for prov in provenance_by_path.values():
+        if not isinstance(prov, Mapping):
+            continue
+        rev = prov.get("revision_id")
+        logical = prov.get("logical_document_id")
+        ledger_status = prov.get("ledger_status")
+        if (
+            isinstance(rev, str)
+            and rev
+            and isinstance(logical, str)
+            and logical
+            and isinstance(ledger_status, str)
+            and ledger_status
+            and ledger_status != "unledgered"
+        ):
+            revisions_expected_logical.setdefault(rev, set()).add(logical)
+
+    recorded: dict[str, frozenset[str]] = {}
+    managed_root = root / ".octopus-kb"
+    revisions_root = managed_root / "revisions"
+    for rev, logicals in revisions_expected_logical.items():
+        if "/" in rev or "\\" in rev or rev in (".", ".."):
+            recorded[rev] = frozenset()
+            continue
+        rev_dir = revisions_root / rev
+        bindings_path = rev_dir / "bindings.json"
+        try:
+            for check_dir in (managed_root, revisions_root, rev_dir):
+                dst = os.lstat(check_dir)
+                if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                    raise OSError("unsafe revision directory")
+            bst = os.lstat(bindings_path)
+            if stat.S_ISLNK(bst.st_mode) or not stat.S_ISREG(bst.st_mode):
+                raise OSError("unsafe bindings file")
+            data = json.loads(bindings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            recorded[rev] = frozenset()
+            continue
+        if (
+            not isinstance(data, dict)
+            or data.get("revision_id") != rev
+            or data.get("logical_document_id") not in logicals
+            or not isinstance(data.get("parts"), list)
+        ):
+            recorded[rev] = frozenset()
+            continue
+        expected_prefix = f".octopus-kb/revisions/{rev}/"
+        pages: set[str] = set()
+        for item in data["parts"]:
+            if isinstance(item, dict):
+                page = item.get("page")
+                if isinstance(page, str) and page.startswith(expected_prefix):
+                    pages.add(page)
+        recorded[rev] = frozenset(pages)
+    return recorded
+
+
 def _is_cross_revision_part_group(
     paths: tuple[str, ...],
     provenance_by_path: Mapping[str, Mapping[str, Any]] | None,
+    recorded_part_pages: Mapping[str, frozenset[str]] | None = None,
 ) -> bool:
-    """Return True iff every path is an active revision part and each comes from a distinct revision."""
-    if provenance_by_path is None or len(paths) < 2:
+    """Return True iff every path is a positively identified recorded part of a distinct active revision."""
+    if provenance_by_path is None or not recorded_part_pages or len(paths) < 2:
         return False
     revisions: list[str] = []
     for path in paths:
@@ -141,6 +224,8 @@ def _is_cross_revision_part_group(
             or not ledger_status
             or ledger_status == "unledgered"
         ):
+            return False
+        if path not in recorded_part_pages.get(revision_id, frozenset()):
             return False
         revisions.append(revision_id)
     return len(set(revisions)) == len(revisions)
