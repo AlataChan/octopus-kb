@@ -33,6 +33,7 @@ from octopus_kb_compound.filenames import (
     has_overlong_path_component,
 )
 from octopus_kb_compound.frontmatter import render_frontmatter
+from octopus_kb_compound.lang import detect_lang
 from octopus_kb_compound.links import mask_markdown_code, parse_markdown_images
 from octopus_kb_compound.models import PageMeta
 from octopus_kb_compound.proposals import ValidateInputError
@@ -932,7 +933,7 @@ def _write_raw_page_with_result(
     metadata: dict[str, Any],
     dest_dir: Path,
     *,
-    lang: str = "zh",
+    lang: str | None = None,
     tags: list[str] | None = None,
     vault: Path | None = None,
     max_image_bytes: int | None = None,
@@ -1011,10 +1012,11 @@ def _write_raw_page_with_result(
 
         source_file = _safe_source_basename(metadata.get("source_file"))
         source_sha256 = metadata.get("source_sha256")
+        resolved_lang = lang if lang is not None else detect_lang(rewritten_body)
         meta = PageMeta(
             title=title,
             page_type="raw_source",
-            lang=lang,
+            lang=resolved_lang,
             role="raw_source",
             layer="source",
             tags=tags or [],
@@ -1123,7 +1125,7 @@ def generate_raw_page(
     metadata: dict[str, Any],
     dest_dir: Path,
     *,
-    lang: str = "zh",
+    lang: str | None = None,
     tags: list[str] | None = None,
     vault: Path | None = None,
     max_image_bytes: int | None = None,
@@ -1146,7 +1148,7 @@ def ingest_file(
     vault: str | Path,
     *,
     dest_dir: Path | None = None,
-    lang: str = "zh",
+    lang: str | None = None,
     tags: list[str] | None = None,
     max_file_bytes: int | None = None,
     max_image_bytes: int | None = None,

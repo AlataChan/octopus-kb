@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument("url")
     ingest_parser.add_argument("--vault", required=True, type=Path)
     ingest_parser.add_argument("--tags", default="")
-    ingest_parser.add_argument("--lang", default="zh")
+    ingest_parser.add_argument("--lang", default=None)
 
     envelope_parser = subparsers.add_parser(
         "ingest-envelope",
@@ -99,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_file_parser.add_argument("path", type=Path)
     ingest_file_parser.add_argument("--vault", required=True, type=Path)
     ingest_file_parser.add_argument("--tags", default="")
-    ingest_file_parser.add_argument("--lang", default="zh")
+    ingest_file_parser.add_argument("--lang", default=None)
     ingest_file_parser.add_argument(
         "--keep-original",
         action="store_true",

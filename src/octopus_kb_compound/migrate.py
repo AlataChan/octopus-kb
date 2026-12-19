@@ -18,6 +18,7 @@ from octopus_kb_compound.frontmatter import (
     parse_document,
     render_frontmatter,
 )
+from octopus_kb_compound.lang import detect_lang as _detect_lang
 from octopus_kb_compound.models import PageMeta, VaultProfile
 from octopus_kb_compound.profile import load_vault_profile
 from octopus_kb_compound.resolver import stat_stamp
@@ -26,8 +27,6 @@ from octopus_kb_compound.txn import guarded_replace, guarded_unlink
 
 REQUIRED_FILES = ("AGENTS.md", "wiki/INDEX.md", "wiki/LOG.md")
 SUMMARY_MAX_CHARS = 160
-_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-_LATIN_WORD_RE = re.compile(r"[A-Za-z]+")
 _THEMATIC_BREAK_RE = re.compile(r"([-*_])(?:\s*\1){2,}")
 _TABLE_SEP_RE = re.compile(r"[\|\s:-]+")
 _FENCE_OPEN_RE = re.compile(r"^([`~]{3,})")
@@ -671,12 +670,6 @@ def _stage_normalized_tree(
         if not out.ok:
             raise MigrationConflictError([rel])
         report.normalized_files.append(rel)
-
-
-def _detect_lang(text: str) -> str:
-    cjk_count = len(_CJK_RE.findall(text))
-    latin_count = len(_LATIN_WORD_RE.findall(text))
-    return "zh" if cjk_count > latin_count else "en"
 
 
 def _extract_summary(raw: str, title: str) -> str:
