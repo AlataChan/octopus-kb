@@ -320,7 +320,8 @@ def convert_file_to_markdown(
                 fallback_body = None
             if (
                 fallback_body is not None
-                and (fallback_body.strip() or not body.strip())
+                and _count_non_whitespace_chars(fallback_body) * 5
+                >= _count_non_whitespace_chars(body) * 4
                 and _count_joined_latin_runs(fallback_body) * 4 <= markitdown_runs
             ):
                 body = fallback_body
@@ -355,6 +356,10 @@ def convert_file_to_markdown(
 def _count_joined_latin_runs(text: str) -> int:
     stripped = _URL_FOR_LATIN_COUNT_RE.sub(" ", text)
     return len(_LONG_LATIN_RUN_RE.findall(stripped))
+
+
+def _count_non_whitespace_chars(text: str) -> int:
+    return len("".join(text.split()))
 
 
 def _escape_markdown_link_target(rel_posix: str) -> str:

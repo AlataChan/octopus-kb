@@ -70,9 +70,15 @@ def test_f2_joined_pdf_switches_to_pdfminer_when_runs_drop_to_at_most_quarter(
     pdf_bytes = b"%PDF-1.4 synthetic joined pdf\n"
     pdf_path.write_bytes(pdf_bytes)
 
-    # 12 runs of 26+ Latin letters -> quarter threshold is 3 runs.
+    # 12 runs of 26+ Latin letters -> quarter threshold is 3 runs; fallback keeps >=80% non-whitespace text.
     markitdown_text = "# Joined Paper\n\n" + _joined_runs(12, length=30) + "\n"
-    pdfminer_text = "Clean Paper\n\nNormal spaced words with only " + _joined_runs(3, length=26) + " left.\n"
+    pdfminer_text = (
+        "Clean Paper\n\nNormal spaced words "
+        + _spaced_words_exact_non_ws(280)
+        + " with only "
+        + _joined_runs(3, length=26)
+        + " left.\n"
+    )
     _install_fake_markitdown(monkeypatch, markitdown_text)
     pdfminer_calls = _install_fake_pdfminer(monkeypatch, lambda _data: pdfminer_text)
 
@@ -261,3 +267,116 @@ def test_f2_non_pdf_formats_never_trigger_pdfminer(tmp_path: Path, monkeypatch: 
     assert not any("joined" in w.lower() for w in res.warnings)
     fm, _ = parse_document(res.path.read_text(encoding="utf-8"), strict=True)
     assert fm["ingest_method"] == "markitdown"
+
+
+def _spaced_words_exact_non_ws(non_ws_chars: int) -> str:
+    """Build space-separated short words (<26 letters) with exact ``non_ws_chars`` non-whitespace chars."""
+    chunk = "word"  # 4 chars
+    full, rem = divmod(non_ws_chars, len(chunk))
+    parts = [chunk] * full
+    if rem:
+        parts.append("x" * rem)
+    return " ".join(parts)
+
+
+def test_a2_pdf_fallback_rejected_when_nearly_all_text_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    vault = _seed_vault(tmp_path)
+    pdf_path = tmp_path / "lossy.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 lossy fallback\n")
+
+    # 12,600 non-whitespace chars from markitdown (420 joined 30-letter runs), only "Page 1" from pdfminer.
+    markitdown_text = _joined_runs(420, length=30) + "\n"
+    assert len("".join(markitdown_text.split())) == 12_600
+    _install_fake_markitdown(monkeypatch, markitdown_text)
+    pdfminer_calls = _install_fake_pdfminer(monkeypatch, lambda _data: "Page 1\n")
+
+    rc = cli.main(["ingest-file", str(pdf_path), "--vault", str(vault)])
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    assert len(pdfminer_calls) == 1
+    assert "may have joined words" in captured.err.lower()
+    assert "table layout" not in captured.err.lower()
+    out_md = Path(captured.out.splitlines()[0].strip())
+    fm, body = parse_document(out_md.read_text(encoding="utf-8"), strict=True)
+    assert fm["ingest_method"] == "markitdown"
+    assert len("".join(body.split())) == 12_600
+
+
+def test_a2_pdf_fallback_80_percent_non_whitespace_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    pdf_path = tmp_path / "boundary.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 boundary\n")
+
+    # Exact 1,000 non-whitespace chars: 20 joined 30-letter runs (600) + 400 spaced short words.
+    markitdown_text = _joined_runs(20, length=30) + " " + _spaced_words_exact_non_ws(400) + "\n"
+    assert len("".join(markitdown_text.split())) == 1000
+    _install_fake_markitdown(monkeypatch, markitdown_text)
+
+    # Just below limit: 799 / 1000 non-whitespace chars (79.9%) -> rejected, keep markitdown + warn.
+    vault_below = _seed_vault(tmp_path / "below")
+    _install_fake_pdfminer(monkeypatch, lambda _data: _spaced_words_exact_non_ws(799) + "\n")
+    rc_below = cli.main(["ingest-file", str(pdf_path), "--vault", str(vault_below)])
+    cap_below = capsys.readouterr()
+    assert rc_below == 0, cap_below.err
+    assert "may have joined words" in cap_below.err.lower()
+    assert "table layout" not in cap_below.err.lower()
+    fm_below, body_below = parse_document(
+        Path(cap_below.out.splitlines()[0].strip()).read_text(encoding="utf-8"), strict=True
+    )
+    assert fm_below["ingest_method"] == "markitdown"
+    assert len("".join(body_below.split())) == 1000
+
+    # At the limit: 800 / 1000 non-whitespace chars (exact 80.0%) -> accepted, switch to pdfminer.
+    vault_at = _seed_vault(tmp_path / "at")
+    _install_fake_pdfminer(monkeypatch, lambda _data: _spaced_words_exact_non_ws(800) + "\n")
+    rc_at = cli.main(["ingest-file", str(pdf_path), "--vault", str(vault_at)])
+    cap_at = capsys.readouterr()
+    assert rc_at == 0, cap_at.err
+    assert "pdfminer" in cap_at.err.lower()
+    assert "table layout" in cap_at.err.lower()
+    fm_at, body_at = parse_document(
+        Path(cap_at.out.splitlines()[0].strip()).read_text(encoding="utf-8"), strict=True
+    )
+    assert fm_at["ingest_method"] == "pdfminer"
+    assert len("".join(body_at.split())) == 800
+
+
+def test_a2_whitespace_differences_alone_never_block_pdf_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pdf_path = tmp_path / "whitespace.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 whitespace\n")
+
+    # Converter text bloated with 5,000 whitespace chars (1,000 non-whitespace chars).
+    bloated_markitdown = (
+        (" " * 2500)
+        + ("\n\t\n".join(f"{'a' * 28}xy" for _ in range(20)))
+        + ("\n" * 2500)
+        + _spaced_words_exact_non_ws(400)
+        + "\n"
+    )
+    assert len("".join(bloated_markitdown.split())) == 1000
+    assert len(bloated_markitdown) > 6000
+    _install_fake_markitdown(monkeypatch, bloated_markitdown)
+
+    # Compact pdfminer output has exact 800 non-whitespace chars (~1,000 total chars, <20% of raw length).
+    compact_pdfminer = _spaced_words_exact_non_ws(800) + "\n"
+    vault_a = _seed_vault(tmp_path / "ws_a")
+    _install_fake_pdfminer(monkeypatch, lambda _data: compact_pdfminer)
+    res_a = ingest.ingest_file(pdf_path, vault_a)
+    fm_a, _ = parse_document(res_a.path.read_text(encoding="utf-8"), strict=True)
+    assert fm_a["ingest_method"] == "pdfminer"
+
+    # Opposite direction: tightly joined converter text vs heavily spaced/paged pdfminer text.
+    tight_markitdown = _joined_runs(20, length=30) + " " + _spaced_words_exact_non_ws(400) + "\n"
+    _install_fake_markitdown(monkeypatch, tight_markitdown)
+    spaced_pdfminer = ("\x0c\n   \t").join(_spaced_words_exact_non_ws(1000).split(" ")) + "\n"
+    vault_b = _seed_vault(tmp_path / "ws_b")
+    _install_fake_pdfminer(monkeypatch, lambda _data: spaced_pdfminer)
+    res_b = ingest.ingest_file(pdf_path, vault_b)
+    fm_b, _ = parse_document(res_b.path.read_text(encoding="utf-8"), strict=True)
+    assert fm_b["ingest_method"] == "pdfminer"
