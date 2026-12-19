@@ -719,6 +719,9 @@ def guarded_replace(
     temp_prefix: str | None = None,
     create_mode: int | None = None,
     on_created: Callable[[tuple[int, int] | None], None] | None = None,
+    on_published: Callable[[tuple[int, int]], None] | None = None,
+    expected_ident: tuple[int, int] | None = None,
+    expected_mode: int | None = None,
 ) -> MutationOutcome:
     """Atomically write ``data`` to ``path`` iff ``path`` still matches ``expected``.
 
@@ -758,12 +761,19 @@ def guarded_replace(
                 if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
                     raise
                 try:
-                    dev_ino = _exclusive_create_bytes(path, data, on_created=on_created)
+                    dev_ino = _exclusive_create_bytes(
+                        path,
+                        data,
+                        create_mode=create_mode,
+                        on_created=on_created,
+                    )
                 except FileExistsError:
                     return MutationOutcome(ok=False, reason="target_already_exists")
             else:
                 if on_created is not None:
                     on_created(dev_ino)
+            if on_published is not None:
+                on_published(dev_ino)
             fsync_dir(path.parent)
             return MutationOutcome(ok=True, dev_ino=dev_ino)
 
@@ -779,6 +789,12 @@ def guarded_replace(
             actual_sha = hashlib.sha256(actual_bytes).hexdigest()
             if actual_sha != expected:
                 return MutationOutcome(ok=False, reason="changed_since_txn", actual_sha=actual_sha)
+            if expected_ident is not None and (fst.st_dev, fst.st_ino) != expected_ident:
+                return MutationOutcome(ok=False, reason="identity_mismatch")
+            if expected_mode is not None and (stat.S_IMODE(fst.st_mode) & 0o777) != (
+                expected_mode & 0o777
+            ):
+                return MutationOutcome(ok=False, reason="mode_mismatch")
             try:
                 cur_st = os.lstat(path)
             except FileNotFoundError:
@@ -789,11 +805,18 @@ def guarded_replace(
                 or stat_stamp(cur_st) != stat_stamp(fst)
             ):
                 return MutationOutcome(ok=False, reason="unstable_read")
+            if expected_mode is not None and (stat.S_IMODE(cur_st.st_mode) & 0o777) != (
+                expected_mode & 0o777
+            ):
+                return MutationOutcome(ok=False, reason="mode_mismatch")
 
         os.replace(tmp_path, path)
         keep_tmp = True
+        dev_ino = (tmp_stat.st_dev, tmp_stat.st_ino)
+        if on_published is not None:
+            on_published(dev_ino)
         fsync_dir(path.parent)
-        return MutationOutcome(ok=True, dev_ino=(tmp_stat.st_dev, tmp_stat.st_ino))
+        return MutationOutcome(ok=True, dev_ino=dev_ino)
     finally:
         if not keep_tmp:
             tmp_path.unlink(missing_ok=True)

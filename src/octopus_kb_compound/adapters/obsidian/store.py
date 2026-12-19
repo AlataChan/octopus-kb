@@ -555,12 +555,14 @@ def _exclusive_create_bytes(
     destination: Path,
     payload: bytes,
     *,
+    create_mode: int | None = None,
     on_created: Callable[[tuple[int, int] | None], None] | None = None,
 ) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(destination, flags, 0o666)
+    open_mode = 0o666 if create_mode is None else create_mode
+    fd = os.open(destination, flags, open_mode)
     try:
         opened_stat = os.fstat(fd)
         dev_ino = (opened_stat.st_dev, opened_stat.st_ino)
