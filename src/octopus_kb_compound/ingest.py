@@ -574,7 +574,8 @@ def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]
 
         continuation_lines = 0
         while True:
-            next_line = _advance_line_break(masked, cur)
+            after_ws = _skip_horiz_ws(masked, cur)
+            next_line = _advance_line_break(masked, after_ws)
             if next_line is None:
                 break
             line_start = _skip_horiz_ws(masked, next_line)
