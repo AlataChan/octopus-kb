@@ -11,10 +11,11 @@ import tomllib
 from urllib.parse import urlsplit
 import urllib.request
 
+import httpx
 import pytest
 
-from octopus_kb_compound import cli
-from octopus_kb_compound.llm import ChatClient, ChatRequest, LLMNetworkError
+from octopus_kb_compound import cli, llm
+from octopus_kb_compound.llm import ChatClient, ChatRequest, LLMError, LLMNetworkError
 from octopus_kb_compound.propose import propose_from_raw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -328,3 +329,117 @@ def test_f1_missing_socksio_gives_one_line_llm_network_error_and_exit_1(tmp_path
     assert "Traceback" not in captured.err
     assert "SocksSecretPw88" not in captured.err
     assert "alice" not in captured.err
+    assert "proxy" in captured.err.lower()
+
+
+def _assert_no_secret_in_control_dir(vault: Path, fragments: list[str]) -> None:
+    ctrl = vault / ".octopus-kb"
+    for path in ctrl.rglob("*"):
+        if path.is_file():
+            content = path.read_text(encoding="utf-8", errors="replace")
+            for frag in fragments:
+                assert frag not in content, f"secret fragment {frag!r} leaked into {path}"
+
+
+@pytest.mark.parametrize("endpoint_kind", ["loopback", "remote"])
+@pytest.mark.parametrize("with_proxy_env", [False, True])
+def test_a1_curly_quote_api_key_reports_header_error_without_key_or_proxy_blame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, endpoint_kind: str, with_proxy_env: bool
+):
+    _clear_proxy_env(monkeypatch)
+    if with_proxy_env:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8080")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8080")
+
+    curly_key = "sk-\u201cCurlyQuoteSecretCanary999"
+    forbidden = [curly_key, "CurlyQuoteSecretCanary999", "CurlyQuote", "\u201c", "position", "ordinal", "10", "11"]
+    monkeypatch.setenv("A1_CURLY_KEY", curly_key)
+
+    base_url = "http://127.0.0.1:11434/v1" if endpoint_kind == "loopback" else "https://api.example.invalid/v1"
+    model = "qwen2.5:7b-instruct" if endpoint_kind == "loopback" else "remote-model"
+    monkeypatch.setenv(
+        "OCTOPUS_KB_MODEL_POLICY",
+        json.dumps(
+            {
+                "endpoints": [
+                    {
+                        "name": "test",
+                        "base_url": base_url,
+                        "model": model,
+                        "accounting": _ACCOUNTING,
+                    }
+                ]
+            }
+        ),
+    )
+
+    # Direct ChatClient check: non-retryable LLMError, no proxy blame, no key/position leak.
+    client = ChatClient(base_url=base_url, api_key=curly_key, default_model=model, max_retries=2)
+    with pytest.raises(LLMError) as caught:
+        client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert not isinstance(caught.value, LLMNetworkError)
+    assert caught.value.__cause__ is None
+    msg = str(caught.value)
+    assert "\n" not in msg and "\r" not in msg
+    assert "api key" in msg.lower() or "header" in msg.lower()
+    assert "not allowed" in msg.lower()
+    assert "proxy" not in msg.lower()
+    for frag in forbidden:
+        assert frag not in msg, f"leaked {frag!r} in {msg!r}"
+
+    # CLI propose check: exit 1, empty stdout, one-line stderr, no key in stdout/stderr/.octopus-kb.
+    vault, raw = _seed_vault(tmp_path, base_url=base_url, model=model)
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        f'version = 1\n\n[llm]\ndefault_profile = "test"\n\n[llm.profiles.test]\n'
+        f'base_url = "{base_url}"\nmodel = "{model}"\napi_key_env = "A1_CURLY_KEY"\nmax_retries = 2\n',
+        encoding="utf-8",
+    )
+    rc = cli.main(["propose", str(raw), "--vault", str(vault)])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(lines) == 1, captured.err
+    err_line = lines[0]
+    assert "Traceback" not in captured.err
+    assert "proxy" not in err_line.lower()
+    assert "api key" in err_line.lower() or "header" in err_line.lower()
+    assert "not allowed" in err_line.lower()
+    for frag in forbidden:
+        assert frag not in captured.out
+        assert frag not in captured.err
+    _assert_no_secret_in_control_dir(vault, [curly_key, "CurlyQuoteSecretCanary999", "\u201c"])
+
+
+@pytest.mark.parametrize("endpoint_kind", ["loopback", "remote"])
+@pytest.mark.parametrize("with_proxy_env", [False, True])
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: ValueError("internal failure carrying NonProxySecretCanary777"),
+        lambda: httpx.InvalidURL("http://u:NonProxySecretCanary777@bad.invalid:port"),
+    ],
+)
+def test_a1_non_proxy_value_error_or_invalid_url_gives_neutral_one_line_error_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, endpoint_kind: str, with_proxy_env: bool, exc_factory
+):
+    _clear_proxy_env(monkeypatch)
+    if with_proxy_env:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8080")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8080")
+
+    def boom(*args, **kwargs):
+        raise exc_factory()
+
+    monkeypatch.setattr(llm.httpx, "post", boom)
+    base_url = "http://127.0.0.1:11434/v1" if endpoint_kind == "loopback" else "https://api.example.invalid/v1"
+    client = ChatClient(base_url=base_url, default_model="m", max_retries=2)
+    with pytest.raises(LLMError) as caught:
+        client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert not isinstance(caught.value, LLMNetworkError)
+    assert caught.value.__cause__ is None
+    msg = str(caught.value)
+    assert "\n" not in msg and "\r" not in msg
+    assert "proxy" not in msg.lower()
+    assert "HTTP_PROXY" not in msg
+    assert "NonProxySecretCanary777" not in msg

@@ -324,10 +324,68 @@ def _scrub_proxy_credentials(text: str) -> str:
     return cleaned
 
 
+def _validate_request_headers(headers: dict[str, str]) -> None:
+    """Reject headers or API keys with non-ASCII or control characters before calling httpx."""
+    for name, value in headers.items():
+        try:
+            name.encode("ascii")
+            value.encode("ascii")
+        except UnicodeEncodeError:
+            raise LLMError(
+                "LLM request header or API key contains a character that is not allowed"
+            ) from None
+        if any(ch in "\r\n\x00" for ch in name) or any(ch in "\r\n\x00" for ch in value):
+            raise LLMError(
+                "LLM request header or API key contains a character that is not allowed"
+            ) from None
+    try:
+        httpx.Headers(headers)
+    except UnicodeEncodeError:
+        raise LLMError(
+            "LLM request header or API key contains a character that is not allowed"
+        ) from None
+
+
+def _probe_env_proxy_error(url: str, original_exc: BaseException) -> LLMNetworkError | None:
+    """Return a credential-free proxy setup error iff environment proxy setup itself fails."""
+    try:
+        with httpx.Client(trust_env=True):
+            return None
+    except ImportError as exc:
+        if not isinstance(original_exc, ImportError):
+            return None
+        safe_url = sanitize_endpoint(url)
+        low = str(exc).lower()
+        if "socksio" in low or "socks" in low:
+            return LLMNetworkError(
+                f"LLM proxy setup for {safe_url} failed: missing 'socksio' package for SOCKS proxy "
+                "(install 'httpx[socks]' or unset proxy environment variables)",
+                retryable=False,
+            )
+        return LLMNetworkError(
+            f"LLM proxy setup for {safe_url} failed: missing proxy dependency ({type(exc).__name__})",
+            retryable=False,
+        )
+    except (httpx.InvalidURL, ValueError) as exc:
+        if not isinstance(original_exc, (httpx.InvalidURL, ValueError)):
+            return None
+        safe_url = sanitize_endpoint(url)
+        low = str(exc).lower()
+        if "scheme" in low:
+            detail = "unsupported proxy URL scheme in environment"
+        else:
+            detail = "invalid proxy URL in environment"
+        return LLMNetworkError(
+            f"LLM proxy setup for {safe_url} failed: {detail} (check HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)",
+            retryable=False,
+        )
+
+
 def _default_transport() -> Transport:
     def _call(method: str, url: str, headers: dict[str, str], json_body: dict[str, Any], timeout: int) -> tuple[int, Any]:
         if method.upper() != "POST":
             raise ValueError(f"Unsupported method: {method}")
+        _validate_request_headers(headers)
         trust_env = not _is_loopback_endpoint(url)
         try:
             response = httpx.post(
@@ -337,29 +395,18 @@ def _default_transport() -> Transport:
                 timeout=timeout,
                 trust_env=trust_env,
             )
-        except ImportError as exc:
-            safe_url = sanitize_endpoint(url)
-            low = str(exc).lower()
-            if "socksio" in low or "socks" in low:
-                raise LLMNetworkError(
-                    f"LLM proxy setup for {safe_url} failed: missing 'socksio' package for SOCKS proxy "
-                    f"(install 'httpx[socks]' or unset proxy environment variables)",
-                    retryable=False,
-                ) from None
-            raise LLMNetworkError(
-                f"LLM proxy setup for {safe_url} failed: missing proxy dependency ({type(exc).__name__})",
-                retryable=False,
+        except UnicodeEncodeError:
+            raise LLMError(
+                "LLM request header or API key contains a character that is not allowed"
             ) from None
-        except (httpx.InvalidURL, ValueError) as exc:
+        except (ImportError, httpx.InvalidURL, ValueError) as exc:
+            if trust_env:
+                proxy_err = _probe_env_proxy_error(url, exc)
+                if proxy_err is not None:
+                    raise proxy_err from None
             safe_url = sanitize_endpoint(url)
-            low = str(exc).lower()
-            if "scheme" in low:
-                detail = "unsupported proxy URL scheme in environment"
-            else:
-                detail = "invalid proxy URL in environment"
-            raise LLMNetworkError(
-                f"LLM proxy setup for {safe_url} failed: {detail} (check HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)",
-                retryable=False,
+            raise LLMError(
+                f"LLM request to {safe_url} failed ({type(exc).__name__})"
             ) from None
         raw_bytes = response.content
         body_length = len(raw_bytes)
