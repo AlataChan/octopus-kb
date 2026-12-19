@@ -20,6 +20,7 @@ from octopus_kb_compound.frontmatter import (
 )
 from octopus_kb_compound.models import PageMeta, VaultProfile
 from octopus_kb_compound.profile import load_vault_profile
+from octopus_kb_compound.resolver import stat_stamp
 from octopus_kb_compound.txn import guarded_replace, guarded_unlink
 
 
@@ -71,6 +72,7 @@ class MigrationReport:
     pages_missing_frontmatter: list[str] = field(default_factory=list)
     parse_failures: list[str] = field(default_factory=list)
     inspection_failures: list[str] = field(default_factory=list)
+    inspection_failure_reasons: dict[str, str] = field(default_factory=dict)
     skipped_files: list[str] = field(default_factory=list)
     normalized_files: list[str] = field(default_factory=list)
     staging_dir: str | None = None
@@ -134,21 +136,73 @@ def _read_snapshot_file(
     try:
         fd = os.open(path, flags)
     except OSError as exc:
-        return ("skip" if exc.errno == errno.ELOOP else "fail"), None
+        return ("skip" if exc.errno == errno.ELOOP else "unreadable"), None
     try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+        fst_before = os.fstat(fd)
+        if not stat.S_ISREG(fst_before.st_mode) or fst_before.st_nlink != 1:
             return "skip", None
-        if (fst.st_dev, fst.st_ino) != expected_ident:
-            return "fail", None
+        if (fst_before.st_dev, fst_before.st_ino) != expected_ident:
+            return "changed_during_read", None
+        stamp_before = stat_stamp(fst_before)
         chunks: list[bytes] = []
         while chunk := os.read(fd, 65536):
             chunks.append(chunk)
-        return "ok", (b"".join(chunks), fst)
+        data = b"".join(chunks)
+        fst_after = os.fstat(fd)
+        if (
+            stat_stamp(fst_after) != stamp_before
+            or len(data) != fst_before.st_size
+            or len(data) != fst_after.st_size
+        ):
+            return "changed_during_read", None
+        return "ok", (data, fst_after)
     except OSError:
-        return "fail", None
+        return "unreadable", None
     finally:
         os.close(fd)
+
+
+def _extract_frontmatter_header_bytes(raw_bytes: bytes) -> tuple[bool, bytes | None]:
+    """Return ``(has_opener, header_bytes_or_none)`` without decoding the page body."""
+    body = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
+    normalized = body.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if not normalized.startswith(b"---\n"):
+        return False, None
+    lines = normalized.split(b"\n")
+    for idx, line in enumerate(lines[1:], start=1):
+        if line == b"---":
+            return True, b"\n".join(lines[: idx + 1]) + b"\n"
+    return True, None
+
+
+def _classify_page_bytes(raw_bytes: bytes) -> str:
+    """Return ``'has_frontmatter'``, ``'needs_frontmatter'``, ``'parse_failure'``, or ``'not_utf8'``."""
+    has_opener, header_bytes = _extract_frontmatter_header_bytes(raw_bytes)
+    if has_opener:
+        if header_bytes is None:
+            try:
+                raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                return "not_utf8"
+            return "parse_failure"
+        try:
+            header_text = header_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return "not_utf8"
+        try:
+            parse_document(header_text, strict=True)
+        except FrontmatterError:
+            return "parse_failure"
+        return "has_frontmatter"
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return "not_utf8"
+    try:
+        parse_document(raw, strict=True)
+    except FrontmatterError:
+        return "parse_failure"
+    return "has_frontmatter" if has_frontmatter_delimiter(raw) else "needs_frontmatter"
 
 
 def _required_file_state(root: Path, rel_text: str, profile: VaultProfile) -> str:
@@ -180,7 +234,7 @@ def _scan_vault(root: Path, profile: VaultProfile) -> MigrationReport:
     """Enumerate, read, and classify the vault in a single link-safe snapshot."""
     report = MigrationReport()
     skipped: set[str] = set()
-    failures: set[str] = set()
+    failure_reasons: dict[str, str] = {}
     stack: list[Path] = [Path()]
 
     while stack:
@@ -190,7 +244,7 @@ def _scan_vault(root: Path, profile: VaultProfile) -> MigrationReport:
             with os.scandir(abs_dir) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError:
-            failures.add(rel_dir.as_posix() if rel_dir.parts else ".")
+            failure_reasons[rel_dir.as_posix() if rel_dir.parts else "."] = "unreadable"
             continue
 
         subdirs: list[Path] = []
@@ -204,7 +258,7 @@ def _scan_vault(root: Path, profile: VaultProfile) -> MigrationReport:
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
-                failures.add(rel.as_posix())
+                failure_reasons[rel.as_posix()] = "unreadable"
                 continue
 
             if stat.S_ISLNK(st.st_mode):
@@ -226,18 +280,19 @@ def _scan_vault(root: Path, profile: VaultProfile) -> MigrationReport:
                 skipped.add(rel_text)
                 continue
             if status != "ok" or payload is None:
-                failures.add(rel_text)
+                failure_reasons[rel_text] = status
                 continue
 
             raw_bytes, fst = payload
-            raw = raw_bytes.decode("utf-8", errors="replace")
-            try:
-                parse_document(raw, strict=True)
-            except FrontmatterError:
+            kind = _classify_page_bytes(raw_bytes)
+            if kind == "parse_failure":
                 report.parse_failures.append(rel_text)
                 continue
+            if kind == "not_utf8":
+                failure_reasons[rel_text] = "not_utf8"
+                continue
 
-            needs_fm = not has_frontmatter_delimiter(raw)
+            needs_fm = kind == "needs_frontmatter"
             if needs_fm:
                 report.pages_missing_frontmatter.append(rel_text)
             report._snapshot.append(
@@ -262,11 +317,14 @@ def _scan_vault(root: Path, profile: VaultProfile) -> MigrationReport:
             if parent_rel and parent_rel != ".":
                 skipped.add(parent_rel)
         elif state == "inspection_failure":
-            failures.add(req)
+            failure_reasons.setdefault(req, "unreadable")
 
     report.pages_missing_frontmatter.sort()
     report.parse_failures.sort()
-    report.inspection_failures = sorted(failures)
+    report.inspection_failures = sorted(failure_reasons)
+    report.inspection_failure_reasons = {
+        path: failure_reasons[path] for path in report.inspection_failures
+    }
     report.skipped_files = sorted(skipped)
     report._snapshot.sort(key=lambda page: page.rel)
     return report
@@ -397,15 +455,23 @@ def normalize_vault(
 
 
 def render_migration_report(report: MigrationReport) -> str:
-    sections = (
-        ("missing_file", report.missing_files),
-        ("missing_frontmatter", report.pages_missing_frontmatter),
-        ("parse_failure", report.parse_failures),
-        ("inspection_failure", report.inspection_failures),
+    lines = [
+        f"{tag}\t{path}"
+        for tag, paths in (
+            ("missing_file", report.missing_files),
+            ("missing_frontmatter", report.pages_missing_frontmatter),
+            ("parse_failure", report.parse_failures),
+        )
+        for path in paths
+    ]
+    for path in report.inspection_failures:
+        reason = report.inspection_failure_reasons.get(path, "unreadable")
+        lines.append(f"inspection_failure\t{path}\t{reason}")
+    for tag, paths in (
         ("skipped_file", report.skipped_files),
         ("normalized", report.normalized_files),
-    )
-    lines = [f"{tag}\t{path}" for tag, paths in sections for path in paths]
+    ):
+        lines.extend(f"{tag}\t{path}" for path in paths)
     if report.staging_dir:
         lines.append(f"staging_dir\t{report.staging_dir}")
     if report.backup_dir:
@@ -414,9 +480,10 @@ def render_migration_report(report: MigrationReport) -> str:
 
 
 def _normalized_bytes(rel: str, raw_bytes: bytes, *, lang_override: str | None) -> bytes:
-    raw = raw_bytes.decode("utf-8", errors="replace")
-    meta = _default_meta_for_path(Path(rel), raw, lang_override=lang_override)
-    return f"{render_frontmatter(meta)}\n{raw.rstrip()}\n".encode("utf-8")
+    raw = raw_bytes.decode("utf-8")
+    body = raw[1:] if raw.startswith("\ufeff") else raw
+    meta = _default_meta_for_path(Path(rel), body, lang_override=lang_override)
+    return f"{render_frontmatter(meta)}\n{body.rstrip()}\n".encode("utf-8")
 
 
 def _apply_in_place(
