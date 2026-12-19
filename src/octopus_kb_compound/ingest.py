@@ -41,6 +41,13 @@ from octopus_kb_compound.txn import _vault_ingest_lock, guarded_replace, guarded
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_PDF_JOINED_RUN_MIN_LEN = 26
+_PDF_JOINED_RUN_THRESHOLD = 10
+_URL_FOR_LATIN_COUNT_RE = re.compile(
+    r"(?:(?:https?|ftp)://|mailto:|www\.)(?:[^\s<>()\[\]\"']|\([^\s<>()\[\]\"']*\))+",
+    re.IGNORECASE | re.ASCII,
+)
+_LONG_LATIN_RUN_RE = re.compile(rf"[A-Za-z]{{{_PDF_JOINED_RUN_MIN_LEN},}}", re.ASCII)
 
 _IMAGE_MIME_EXT: dict[str, str] = {
     "image/png": "png",
@@ -296,20 +303,57 @@ def convert_file_to_markdown(
             f"ingest_conversion_failed:{type(exc).__name__}: {detail}"
         ) from exc
     body = result.text_content
+    ingest_method = "markitdown"
+    conversion_warnings: list[str] = []
+    if original_format == "pdf":
+        markitdown_runs = _count_joined_latin_runs(body)
+        if markitdown_runs >= _PDF_JOINED_RUN_THRESHOLD:
+            fallback_body: str | None = None
+            try:
+                from pdfminer.high_level import extract_text as pdfminer_extract_text
+
+                extracted = pdfminer_extract_text(io.BytesIO(data))
+                if isinstance(extracted, str):
+                    fallback_body = extracted
+            except Exception:
+                fallback_body = None
+            if (
+                fallback_body is not None
+                and (fallback_body.strip() or not body.strip())
+                and _count_joined_latin_runs(fallback_body) * 4 <= markitdown_runs
+            ):
+                body = fallback_body
+                ingest_method = "pdfminer"
+                conversion_warnings.append(
+                    "warning: PDF converter output had joined words; used plain text extraction "
+                    "(pdfminer) instead, table layout may be lost"
+                )
+            else:
+                conversion_warnings.append(
+                    "warning: PDF converter output may have joined words"
+                )
     title = _extract_title(body) or source_path.stem
     if original_format == "docx":
         images_dropped: int | str = 0
     else:
         images_dropped = "unknown"
-    return body, {
+    meta_out: dict[str, Any] = {
         "source_file": source_path.name,
         "source_sha256": source_sha256,
         "original_format": original_format,
         "converted_at": _now_iso(),
-        "ingest_method": "markitdown",
+        "ingest_method": ingest_method,
         "images_dropped": images_dropped,
         "title": title,
     }
+    if conversion_warnings:
+        meta_out["warnings"] = conversion_warnings
+    return body, meta_out
+
+
+def _count_joined_latin_runs(text: str) -> int:
+    stripped = _URL_FOR_LATIN_COUNT_RE.sub(" ", text)
+    return len(_LONG_LATIN_RUN_RE.findall(stripped))
 
 
 def _escape_markdown_link_target(rel_posix: str) -> str:
@@ -928,7 +972,10 @@ def _write_raw_page_with_result(
         asset_count: int | None = None
         images_dropped: int | str | None = metadata.get("images_dropped")
         images_unsupported = 0
-        warnings: list[str] = []
+        raw_warnings = metadata.get("warnings")
+        warnings: list[str] = (
+            [str(w) for w in raw_warnings] if isinstance(raw_warnings, (list, tuple)) else []
+        )
 
         if is_docx:
             per_image_limit = _validate_positive_limit(
@@ -942,7 +989,7 @@ def _write_raw_page_with_result(
                 assets_to_write,
                 docx_dropped,
                 images_unsupported,
-                warnings,
+                docx_warnings,
             ) = _extract_docx_images(
                 body,
                 vault_root=vault_root,
@@ -951,6 +998,7 @@ def _write_raw_page_with_result(
                 max_image_bytes=per_image_limit,
                 max_total_image_bytes=total_image_limit,
             )
+            warnings.extend(docx_warnings)
             asset_count = len(assets_to_write)
             images_dropped = docx_dropped
             if _DATA_IMAGE_BASE64_INVARIANT_RE.search(title) is not None:
