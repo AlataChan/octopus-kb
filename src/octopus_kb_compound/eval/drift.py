@@ -28,9 +28,9 @@ def compute_stale_pages(vault: Path | str) -> list[str]:
             continue
 
         status = entry.get("status")
-        if status in _NON_APPLIED_STATUSES:
+        if isinstance(status, str) and status in _NON_APPLIED_STATUSES:
             continue
-        if status != "applied":
+        if not isinstance(status, str) or status != "applied":
             warnings.warn(
                 f"skipping audit entry with missing or unknown status ({status!r}): {entry_path}"
             )
