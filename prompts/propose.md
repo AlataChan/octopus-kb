@@ -5,8 +5,8 @@ RAW SOURCE ({{ raw_path }}):
 {{ raw_body }}
 ---
 
-EXISTING CONTEXT:
-{{ existing_bundle }}
+EXISTING WIKI CATALOG:
+{{ existing_catalog }}
 
 PAGE RULES:
 {{ page_rules }}

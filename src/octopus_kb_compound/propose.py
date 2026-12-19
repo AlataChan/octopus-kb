@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from octopus_kb_compound import txn
+from octopus_kb_compound.catalog import build_wiki_catalog
 from octopus_kb_compound.config import ConfigError, load_config
+from octopus_kb_compound.profile import ProfileError
 from octopus_kb_compound.controls import (
     INVALID_SERVED_MODEL,
     ActiveSecretLeakError,
@@ -36,7 +39,6 @@ from octopus_kb_compound.controls import (
     secret_scope,
 )
 from octopus_kb_compound.active import load_view
-from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.proposals import (
     ProposalCollisionError,
     ValidateInputError,
@@ -47,13 +49,13 @@ from octopus_kb_compound.resolver import (
     check_control_tree,
     deployment_tenant,
     fsync_dir,
+    is_managed_path,
     is_revision_tree,
     require_control_dir,
     require_inside,
     resolve_vault,
     vault_relative,
 )
-from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.lineage import (
     PartBindingError,
     managed_source,
@@ -78,7 +80,6 @@ from octopus_kb_compound.proposals import (
     validate_proposal_error_paths,
     validate_propose_response_error_paths,
 )
-from octopus_kb_compound.retrieve import build_retrieval_bundle
 
 
 class ProposeInputError(ValueError):
@@ -147,18 +148,18 @@ def propose_from_raw(
 
     canonical = managed_source(root, source)
     relative = canonical if canonical is not None else vault_relative(root, source)
-    view = load_view(root)
     if is_revision_tree(relative):
+        view = load_view(root)
         pinned = view.text_by_path.get(relative)
         if pinned is None:
             raise VaultRootError("inactive_revision")
         raw_bytes = pinned.encode("utf-8")
     else:
+        if is_managed_path(root.resolve()):
+            raise VaultRootError("managed_root")
         raw_bytes = source.read_bytes()
     raw_body = raw_bytes.decode("utf-8", errors="replace")
     raw_sha = hashlib.sha256(raw_bytes).hexdigest()
-    raw_frontmatter, _ = parse_document(raw_body)
-    raw_title = str(raw_frontmatter.get("title") or source.stem)
     raw_rel_path = relative if canonical is not None else _relative_path(source, root)
 
     try:
@@ -172,20 +173,59 @@ def propose_from_raw(
     prompt_bytes = prompt_path.read_bytes()
     prompt_sha = hashlib.sha256(prompt_bytes).hexdigest()
     prompt_template = prompt_bytes.decode("utf-8")
-    existing_bundle = build_retrieval_bundle(root, raw_title, store=ObsidianStore(root, view=view)).to_dict()
-    prompt, prompt_prefix, prompt_suffix = _render_prompt_parts(
-        prompt_template,
-        {
-            "raw_path": raw_rel_path,
-            "raw_body": raw_body,
-            "existing_bundle": json.dumps(existing_bundle, ensure_ascii=False, indent=2),
-            "page_rules": _render_page_rules(),
-            "response_schema": _response_schema_path().read_text(encoding="utf-8"),
-        },
-    )
 
     source_provenance = provenance or raw_rel_path
+    max_catalog_bytes = config.propose.max_catalog_bytes
     with secret_scope((profile.api_key,)):
+        try:
+            budget = load_budget()
+            policy = load_policy()
+        except (PolicyError, ValueError) as exc:
+            raise ProposeInputError(str(exc)) from None
+
+        catalog_text = ""
+        if max_catalog_bytes > 0:
+            try:
+                catalog_result = build_wiki_catalog(
+                    root,
+                    raw_body=raw_body,
+                    policy=policy,
+                    endpoint=profile.base_url,
+                    model=profile.model,
+                    max_catalog_bytes=max_catalog_bytes,
+                )
+            except ProfileError as exc:
+                raise ProposeInputError(str(exc)) from None
+            if not catalog_result.allowed:
+                denial_msg = _policy_denial_message(
+                    catalog_result.disposition,
+                    profile_name=profile_key,
+                    endpoint=profile.base_url,
+                    model=profile.model,
+                )
+                _defer(
+                    root,
+                    catalog_result.disposition,
+                    0,
+                    source_provenance,
+                    diagnostic=denial_msg,
+                    message=denial_msg,
+                )
+            catalog_text = catalog_result.text
+            if catalog_result.stderr_warning:
+                print(catalog_result.stderr_warning, file=sys.stderr)
+
+        prompt, prompt_segments = _render_prompt_segments(
+            prompt_template,
+            {
+                "raw_path": raw_rel_path,
+                "raw_body": raw_body,
+                "existing_catalog": catalog_text,
+                "page_rules": _render_page_rules(),
+                "response_schema": _response_schema_path().read_text(encoding="utf-8"),
+            },
+        )
+
         client = ChatClient(**profile.as_client_kwargs())
         try:
             (
@@ -208,8 +248,11 @@ def propose_from_raw(
                 profile_name=profile_key,
                 source_sha256=raw_sha,
                 raw_body=raw_body,
-                prompt_prefix=prompt_prefix,
-                prompt_suffix=prompt_suffix,
+                catalog_text=catalog_text,
+                max_catalog_bytes=max_catalog_bytes,
+                prompt_segments=prompt_segments,
+                budget=budget,
+                policy=policy,
             )
         except LLMError as exc:
             raise ProposeRuntimeError(str(exc)) from None
@@ -617,16 +660,20 @@ def _request_proposal_json(
     profile_name: str = "default",
     source_sha256: str | None = None,
     raw_body: str = "",
-    prompt_prefix: str | None = None,
-    prompt_suffix: str | None = None,
+    catalog_text: str = "",
+    max_catalog_bytes: int = 0,
+    prompt_segments: tuple[str, str, str] | None = None,
+    budget=None,
+    policy=None,
 ) -> tuple[Any, str, str, bool, int, str, str, str]:
     base_messages = [{"role": "user", "content": prompt}]
     messages = list(base_messages)
-    try:
-        budget = load_budget()
-        policy = load_policy()
-    except (PolicyError, ValueError) as exc:
-        raise ProposeInputError(str(exc)) from None
+    if budget is None or policy is None:
+        try:
+            budget = budget or load_budget()
+            policy = policy or load_policy()
+        except (PolicyError, ValueError) as exc:
+            raise ProposeInputError(str(exc)) from None
     last_body_len = 0
     last_body_sha = hashlib.sha256(b"").hexdigest()
     response_format = {"type": "json_object"}
@@ -648,8 +695,9 @@ def _request_proposal_json(
             source_path=provenance,
             source_sha256=source_sha256,
             raw_body=raw_body,
-            prompt_prefix=prompt_prefix,
-            prompt_suffix=prompt_suffix,
+            catalog_text=catalog_text,
+            max_catalog_bytes=max_catalog_bytes,
+            prompt_segments=prompt_segments,
         )
         if sent.replayed:
             return _UNPARSED, sent.content, sent.key, True, attempt, sent.base_digest, sent.attempt_digest, sent.served_model
@@ -708,8 +756,9 @@ def _controlled_send(
     source_path: str,
     source_sha256: str | None = None,
     raw_body: str = "",
-    prompt_prefix: str | None = None,
-    prompt_suffix: str | None = None,
+    catalog_text: str = "",
+    max_catalog_bytes: int = 0,
+    prompt_segments: tuple[str, str, str] | None = None,
 ) -> _Send:
     base = _bind_request(
         policy,
@@ -764,14 +813,15 @@ def _controlled_send(
             _defer(vault, bound.decision.disposition, 0, source_path, diagnostic=denial_msg, message=denial_msg)
     redacted = bound.redacted
     decision = bound.decision
-    lines_ok, expected_lines, actual_lines = _check_redaction_line_preservation(
+    lines_ok, expected_lines, actual_lines, catalog_ok, catalog_bytes = _check_redaction_line_preservation(
         policy,
         endpoint=endpoint,
         model=model,
         raw_body=raw_body,
+        catalog_text=catalog_text,
+        max_catalog_bytes=max_catalog_bytes,
         redacted_messages=redacted,
-        prompt_prefix=prompt_prefix,
-        prompt_suffix=prompt_suffix,
+        prompt_segments=prompt_segments,
     )
     if not lines_ok:
         detail = (
@@ -782,6 +832,19 @@ def _controlled_send(
             vault,
             "redaction_changes_lines",
             len(raw_body.encode("utf-8")),
+            source_path,
+            diagnostic=detail,
+            message=detail,
+        )
+    if not catalog_ok:
+        detail = (
+            f"catalog_cap_exceeded: redacted catalog ({catalog_bytes} bytes) exceeds "
+            f"propose.max_catalog_bytes ({max_catalog_bytes})"
+        )
+        _defer(
+            vault,
+            "catalog_cap_exceeded",
+            catalog_bytes,
             source_path,
             diagnostic=detail,
             message=detail,
@@ -1030,38 +1093,48 @@ def _check_redaction_line_preservation(
     endpoint: str,
     model: str,
     raw_body: str,
+    catalog_text: str,
+    max_catalog_bytes: int,
     redacted_messages: list[dict],
-    prompt_prefix: str | None,
-    prompt_suffix: str | None,
-) -> tuple[bool, int, int]:
+    prompt_segments: tuple[str, str, str] | None,
+) -> tuple[bool, int, int, bool, int]:
     expected_lines = len(raw_body.splitlines())
-    if prompt_prefix is not None and prompt_suffix is not None and redacted_messages:
+    if prompt_segments is not None and redacted_messages:
+        part0, part1, part2 = prompt_segments
         check = policy.apply(
             endpoint=endpoint,
             model=model,
-            texts=[raw_body, prompt_prefix, prompt_suffix],
+            texts=[raw_body, catalog_text, part0, part1, part2],
         )
         if not check.allowed:
-            return False, expected_lines, -1
-        r_raw, r_prefix, r_suffix = check.texts
+            return False, expected_lines, -1, True, 0
+        r_raw, r_cat, r_p0, r_p1, r_p2 = check.texts
         raw_lines = len(r_raw.splitlines())
+        cat_bytes = len(r_cat.encode("utf-8"))
+        cat_ok = (cat_bytes == 0) if max_catalog_bytes <= 0 else (cat_bytes <= max_catalog_bytes)
         if raw_lines != expected_lines:
-            return False, expected_lines, raw_lines
+            return False, expected_lines, raw_lines, cat_ok, cat_bytes
         final_msg = str(redacted_messages[0].get("content") or "")
+        if final_msg == r_p0 + r_raw + r_p1 + r_cat + r_p2:
+            return True, expected_lines, raw_lines, cat_ok, cat_bytes
+        tail = r_p1 + r_cat + r_p2
         if (
-            final_msg.startswith(r_prefix)
-            and final_msg.endswith(r_suffix)
-            and len(final_msg) >= len(r_prefix) + len(r_suffix)
+            final_msg.startswith(r_p0)
+            and final_msg.endswith(tail)
+            and len(final_msg) >= len(r_p0) + len(tail)
         ):
-            transmitted_raw = final_msg[len(r_prefix) : len(final_msg) - len(r_suffix)]
+            transmitted_raw = final_msg[len(r_p0) : len(final_msg) - len(tail)]
             actual_lines = len(transmitted_raw.splitlines())
-            return actual_lines == expected_lines, expected_lines, actual_lines
-        return False, expected_lines, -1
-    check = policy.apply(endpoint=endpoint, model=model, texts=[raw_body])
+            return actual_lines == expected_lines, expected_lines, actual_lines, cat_ok, cat_bytes
+        return False, expected_lines, -1, cat_ok, cat_bytes
+    check = policy.apply(endpoint=endpoint, model=model, texts=[raw_body, catalog_text])
     if not check.allowed:
-        return False, expected_lines, -1
-    actual_lines = len(check.texts[0].splitlines())
-    return actual_lines == expected_lines, expected_lines, actual_lines
+        return False, expected_lines, -1, True, 0
+    r_raw, r_cat = check.texts
+    actual_lines = len(r_raw.splitlines())
+    cat_bytes = len(r_cat.encode("utf-8"))
+    cat_ok = (cat_bytes == 0) if max_catalog_bytes <= 0 else (cat_bytes <= max_catalog_bytes)
+    return actual_lines == expected_lines, expected_lines, actual_lines, cat_ok, cat_bytes
 
 
 def _render_page_rules() -> str:
@@ -1085,13 +1158,19 @@ def _render_page_rules() -> str:
     return "\n".join(lines)
 
 
-def _render_prompt_parts(template: str, values: dict[str, str]) -> tuple[str, str | None, str | None]:
-    parts = re.split(r"\{\{\s*raw_body\s*\}\}", template, maxsplit=1)
-    if len(parts) == 2:
-        prefix = _render_template(parts[0], values)
-        suffix = _render_template(parts[1], values)
-        return prefix + values.get("raw_body", "") + suffix, prefix, suffix
-    return _render_template(template, values), None, None
+def _render_prompt_segments(
+    template: str, values: dict[str, str]
+) -> tuple[str, tuple[str, str, str] | None]:
+    raw_split = re.split(r"\{\{\s*raw_body\s*\}\}", template, maxsplit=1)
+    if len(raw_split) == 2:
+        cat_split = re.split(r"\{\{\s*existing_catalog\s*\}\}", raw_split[1], maxsplit=1)
+        if len(cat_split) == 2:
+            part0 = _render_template(raw_split[0], values)
+            part1 = _render_template(cat_split[0], values)
+            part2 = _render_template(cat_split[1], values)
+            full = part0 + values.get("raw_body", "") + part1 + values.get("existing_catalog", "") + part2
+            return full, (part0, part1, part2)
+    return _render_template(template, values), None
 
 
 def _validate_inputs(raw_file: Path, vault: Path) -> None:
