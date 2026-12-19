@@ -59,7 +59,6 @@ from octopus_kb_compound.resolver import (
 from octopus_kb_compound.lineage import (
     PartBindingError,
     managed_source,
-    proposal_sources,
     trusted_part_binding,
     write_lineage,
 )
@@ -175,7 +174,7 @@ def propose_from_raw(
     prompt_template = prompt_bytes.decode("utf-8")
 
     source_provenance = provenance or raw_rel_path
-    lineage_required = _require_lineage or _source_requires_lineage(root, raw_rel_path, canonical)
+    lineage_required = _require_lineage or _source_requires_lineage(root, canonical)
     max_catalog_bytes = config.propose.max_catalog_bytes
     with secret_scope((profile.api_key,)):
         _assert_local_fields_credential_free(
@@ -599,6 +598,18 @@ def _proposal_matches(
     return False
 
 
+def _loads_no_duplicate_keys(raw_text: str) -> Any:
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise _DuplicateJsonKeyError("duplicate_json_key")
+            obj[key] = value
+        return obj
+
+    return json.loads(raw_text, object_pairs_hook=_pairs_hook)
+
+
 def _load_existing_proposal(root: Path, proposal_id: str) -> tuple[dict[str, Any] | None, bool]:
     target = root / ".octopus-kb" / "proposals" / f"{proposal_id}.json"
     try:
@@ -611,8 +622,8 @@ def _load_existing_proposal(root: Path, proposal_id: str) -> tuple[dict[str, Any
             f"(control_dir_symlink:.octopus-kb/proposals/{proposal_id}.json)"
         )
     try:
-        parsed = json.loads(target.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        parsed = _loads_no_duplicate_keys(target.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError, _DuplicateJsonKeyError):
         return None, True
     return (parsed if isinstance(parsed, dict) else None), True
 
@@ -621,11 +632,9 @@ def _staged_part_evidence_exists(root: Path, digest: str) -> bool:
     """Strictly check whether ``.octopus-kb/staging/*/*/<digest>.json`` exists.
 
     Returns ``False`` only when ``.octopus-kb/staging`` is absent or every directory
-    along depth 0/1/2 was enumerated cleanly with no matching record. Any ``OSError``
-    while checking directories or opening a matching record raises ``ProposeRuntimeError``.
+    along depth 0/1/2 was enumerated cleanly with no matching record. A present non-directory
+    staging root, symlinked staging directory, or any ``OSError`` raises ``ProposeRuntimeError``.
     """
-    if not digest:
-        return False
     staging = root / ".octopus-kb" / "staging"
     try:
         st = os.lstat(staging)
@@ -633,7 +642,9 @@ def _staged_part_evidence_exists(root: Path, digest: str) -> bool:
         return False
     except OSError as exc:
         raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
-    if not stat.S_ISDIR(st.st_mode):
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ProposeRuntimeError("staging_unreadable: .octopus-kb/staging is not a directory")
+    if not digest:
         return False
 
     target_name = f"{digest}.json"
@@ -649,6 +660,8 @@ def _staged_part_evidence_exists(root: Path, digest: str) -> bool:
             st1 = l1.stat(follow_symlinks=False)
         except OSError as exc:
             raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+        if stat.S_ISLNK(st1.st_mode):
+            raise ProposeRuntimeError(f"staging_unreadable: symlink in staging ({l1.name})")
         if not stat.S_ISDIR(st1.st_mode):
             continue
         try:
@@ -661,6 +674,8 @@ def _staged_part_evidence_exists(root: Path, digest: str) -> bool:
                 st2 = l2.stat(follow_symlinks=False)
             except OSError as exc:
                 raise ProposeRuntimeError(f"staging_unreadable: {exc}") from None
+            if stat.S_ISLNK(st2.st_mode):
+                raise ProposeRuntimeError(f"staging_unreadable: symlink in staging ({l2.name})")
             if not stat.S_ISDIR(st2.st_mode):
                 continue
             candidate = Path(l2.path) / target_name
@@ -683,28 +698,21 @@ def _staged_part_evidence_exists(root: Path, digest: str) -> bool:
     return found_any
 
 
-def _source_requires_lineage(root: Path, raw_rel_path: str, canonical: str | None) -> bool:
+def _source_requires_lineage(root: Path, canonical: str | None) -> bool:
     if canonical is None:
         return False
     if is_revision_tree(canonical):
         return True
     if canonical.startswith(".octopus-kb/part-propose/"):
         digest = Path(canonical).name.removesuffix(".md")
-        if _staged_part_evidence_exists(root, digest):
-            return True
+        has_staged = _staged_part_evidence_exists(root, digest)
+        binding = trusted_part_binding(root, canonical)
+        if has_staged and binding is None:
+            raise ProposeRuntimeError(
+                f"staging_unreadable: staged record for {digest} has no trusted binding"
+            )
+        return binding is not None
     return trusted_part_binding(root, canonical) is not None
-
-
-def _lineage_is_required(root: Path, proposal: dict[str, Any], *, bound_part: bool) -> bool:
-    if bound_part:
-        return True
-    for item in proposal_sources(proposal):
-        managed = managed_source(root, item["path"])
-        if managed is None:
-            continue
-        if _source_requires_lineage(root, item["path"], managed):
-            return True
-    return False
 
 
 def _stamp_proposal(
@@ -756,6 +764,10 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
         binding = trusted_part_binding(root, relpath, proposed=part)
     except PartBindingError as exc:
         raise ProposeInputError(exc.reason) from exc
+    if has_staged and binding is None:
+        raise ProposeRuntimeError(
+            f"staging_unreadable: staged record for {claimed} has no trusted binding"
+        )
     source_rel = binding.raw_path if binding is not None else relpath
     source_candidate = root / source_rel
     try:
@@ -785,7 +797,7 @@ def propose_from_part(part: dict, vault: Path, *, profile_name: str | None = Non
         root,
         profile_name=profile_name,
         provenance=provenance,
-        _require_lineage=(binding is not None or has_staged),
+        _require_lineage=(binding is not None),
     )
 
 

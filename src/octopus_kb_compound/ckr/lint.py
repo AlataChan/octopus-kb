@@ -180,22 +180,52 @@ def recorded_part_pages_by_revision(
         except (OSError, ValueError, UnicodeDecodeError):
             recorded[rev] = frozenset()
             continue
+        if not isinstance(data, dict):
+            recorded[rev] = frozenset()
+            continue
+        data_rev = data.get("revision_id")
+        data_logical = data.get("logical_document_id")
+        raw_parts = data.get("parts")
         if (
-            not isinstance(data, dict)
-            or data.get("revision_id") != rev
-            or data.get("logical_document_id") not in logicals
-            or not isinstance(data.get("parts"), list)
+            not isinstance(data_rev, str)
+            or data_rev != rev
+            or not isinstance(data_logical, str)
+            or data_logical not in logicals
+            or not isinstance(raw_parts, list)
         ):
             recorded[rev] = frozenset()
             continue
-        expected_prefix = f".octopus-kb/revisions/{rev}/"
         pages: set[str] = set()
-        for item in data["parts"]:
-            if isinstance(item, dict):
-                page = item.get("page")
-                if isinstance(page, str) and page.startswith(expected_prefix):
-                    pages.add(page)
-        recorded[rev] = frozenset(pages)
+        seen_indexes: set[int] = set()
+        seen_pages: set[str] = set()
+        malformed = False
+        for item in raw_parts:
+            if not isinstance(item, dict):
+                continue
+            index = item.get("index")
+            part_id = item.get("part_id")
+            page = item.get("page")
+            valid_index = isinstance(index, int) and not isinstance(index, bool)
+            if valid_index:
+                if index in seen_indexes:
+                    malformed = True
+                    break
+                seen_indexes.add(index)
+            if isinstance(page, str) and page:
+                if page in seen_pages:
+                    malformed = True
+                    break
+                seen_pages.add(page)
+            if (
+                valid_index
+                and index >= 0
+                and isinstance(part_id, str)
+                and bool(part_id.strip())
+                and isinstance(page, str)
+                and page == f".octopus-kb/revisions/{rev}/{index:04d}.md"
+            ):
+                pages.add(page)
+        recorded[rev] = frozenset() if malformed else frozenset(pages)
     return recorded
 
 
