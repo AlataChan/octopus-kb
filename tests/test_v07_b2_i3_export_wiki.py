@@ -808,13 +808,20 @@ def test_g3_enumerated_regular_page_resolution_failure_refuses_cli_and_mcp(
         return real_resolve(self, *args, **kwargs)
 
     def fault_stat(p, *args, **kwargs):
-        if failure_kind == "not_regular" and Path(p) == target and not triggered:
+        caller = sys._getframe(1).f_code
+        if (
+            failure_kind == "not_regular"
+            and Path(p) == target
+            and not triggered
+            and caller.co_name == "_collect_wiki_markdown_files"
+            and caller.co_filename == export_mod.__file__
+        ):
             triggered.append("not_regular")
             return real_stat(vault / "wiki")
         return real_stat(p, *args, **kwargs)
 
     patcher = (
-        patch.object(os, "stat", side_effect=fault_stat)
+        patch.object(os, "stat", new=fault_stat)
         if failure_kind == "not_regular"
         else patch.object(Path, "resolve", new=fault_resolve)
     )
