@@ -529,7 +529,7 @@ def test_f4_readme_cloud_strong_and_config_schema_match():
     assert cheap["base_url"] == "https://api.deepseek.com/v1"
     assert cheap["model"] == "deepseek-flash"
     assert cheap["api_key_env"] == "DEEPSEEK_API_KEY"
-    assert cheap["max_output_tokens"] == 16000
+    assert cheap["max_output_tokens"] == 32000
     assert cheap["timeout"] == 300
     assert "send_temperature" not in cheap
     assert "json_mode" not in cheap

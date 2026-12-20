@@ -188,7 +188,7 @@ timeout = 180
 base_url = "https://api.deepseek.com/v1"
 model = "deepseek-flash"
 api_key_env = "DEEPSEEK_API_KEY"
-max_output_tokens = 16000
+max_output_tokens = 32000  # includes thinking, which varies widely between runs
 timeout = 300
 
 [llm.profiles.cloud-strong]
