@@ -45,8 +45,8 @@ _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _PDF_JOINED_RUN_MIN_LEN = 26
 _PDF_JOINED_RUN_THRESHOLD = 10
 _URL_FOR_LATIN_COUNT_RE = re.compile(
-    r"(?:(?:https?|ftp)://|mailto:|www\.)(?:[^\s<>()\[\]\"']|\([^\s<>()\[\]\"']*\))+",
-    re.IGNORECASE | re.ASCII,
+    r"(?ai:(?:https?|ftp)://|mailto:|www\.)(?:\[[0-9a-fA-F:.]+\])?"
+    r"(?:[^\s<>()\[\]\"']|\([^\s<>()\[\]\"']*\))+"
 )
 _LONG_LATIN_RUN_RE = re.compile(rf"[A-Za-z]{{{_PDF_JOINED_RUN_MIN_LEN},}}", re.ASCII)
 
@@ -307,7 +307,7 @@ def convert_file_to_markdown(
     ingest_method = "markitdown"
     conversion_warnings: list[str] = []
     if original_format == "pdf":
-        markitdown_runs = _count_joined_latin_runs(body)
+        markitdown_runs, joined_chars = _joined_latin_stats(body)
         if markitdown_runs >= _PDF_JOINED_RUN_THRESHOLD:
             fallback_body: str | None = None
             try:
@@ -318,11 +318,12 @@ def convert_file_to_markdown(
                     fallback_body = extracted
             except Exception:
                 fallback_body = None
+            fallback_runs, fallback_joined_chars = _joined_latin_stats(fallback_body or "")
             if (
                 fallback_body is not None
-                and _count_non_whitespace_chars(fallback_body) * 5
-                >= _count_non_whitespace_chars(body) * 4
-                and _count_joined_latin_runs(fallback_body) * 4 <= markitdown_runs
+                and fallback_runs * 4 <= markitdown_runs
+                and fallback_joined_chars <= joined_chars
+                and _alnum_count(fallback_body) * 5 >= _alnum_count(body) * 4
             ):
                 body = fallback_body
                 ingest_method = "pdfminer"
@@ -353,13 +354,17 @@ def convert_file_to_markdown(
     return body, meta_out
 
 
-def _count_joined_latin_runs(text: str) -> int:
+def _joined_latin_stats(text: str) -> tuple[int, int]:
     stripped = _URL_FOR_LATIN_COUNT_RE.sub(" ", text)
-    return len(_LONG_LATIN_RUN_RE.findall(stripped))
+    runs = chars = 0
+    for match in _LONG_LATIN_RUN_RE.finditer(stripped):
+        runs += 1
+        chars += match.end() - match.start()
+    return runs, chars
 
 
-def _count_non_whitespace_chars(text: str) -> int:
-    return len("".join(text.split()))
+def _alnum_count(text: str) -> int:
+    return sum(map(str.isalnum, re.sub(r"\(cid:\d+\)", "", text)))
 
 
 def _escape_markdown_link_target(rel_posix: str) -> str:

@@ -70,7 +70,7 @@ def test_f2_joined_pdf_switches_to_pdfminer_when_runs_drop_to_at_most_quarter(
     pdf_bytes = b"%PDF-1.4 synthetic joined pdf\n"
     pdf_path.write_bytes(pdf_bytes)
 
-    # 12 runs of 26+ Latin letters -> quarter threshold is 3 runs; fallback keeps >=80% non-whitespace text.
+    # 12 runs of 26+ Latin letters -> quarter threshold is 3 runs. Text retention exceeds 80%.
     markitdown_text = "# Joined Paper\n\n" + _joined_runs(12, length=30) + "\n"
     pdfminer_text = (
         "Clean Paper\n\nNormal spaced words "
@@ -115,7 +115,8 @@ def test_f2_joined_pdf_keeps_markitdown_and_warns_when_pdfminer_not_better(
 
     # 10 runs -> at most a quarter is 2; 3 runs is NOT at most a quarter (3 * 4 = 12 > 10).
     markitdown_text = "# Converter Paper\n\n" + _joined_runs(10, length=28) + "\n"
-    pdfminer_text = "Still noisy " + _joined_runs(3, length=28) + "\n"
+    pdfminer_text = "Still noisy " + _joined_runs(3, length=28) + " " + _spaced_words_exact_non_ws(210) + "\n"
+    assert sum(map(str.isalnum, pdfminer_text)) >= sum(map(str.isalnum, markitdown_text))
     _install_fake_markitdown(monkeypatch, markitdown_text)
     pdfminer_calls = _install_fake_pdfminer(monkeypatch, lambda _data: pdfminer_text)
 
@@ -305,7 +306,7 @@ def test_a2_pdf_fallback_rejected_when_nearly_all_text_lost(
     assert len("".join(body.split())) == 12_600
 
 
-def test_a2_pdf_fallback_80_percent_non_whitespace_boundary(
+def test_a2_pdf_fallback_80_percent_alphanumeric_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
     pdf_path = tmp_path / "boundary.pdf"
@@ -380,3 +381,39 @@ def test_a2_whitespace_differences_alone_never_block_pdf_fallback(
     res_b = ingest.ingest_file(pdf_path, vault_b)
     fm_b, _ = parse_document(res_b.path.read_text(encoding="utf-8"), strict=True)
     assert fm_b["ingest_method"] == "pdfminer"
+
+
+@pytest.mark.parametrize("text,expected_calls", [
+    ("https://[2001:db8::1]/abcdefghijklmnopqrstuvwxyz", 0),
+    ("https://example.org/a\u00a0abcdefghijklmnopqrstuvwxyz", 1),
+    ("https://[::1]:8000/a\u3000abcdefghijklmnopqrstuvwxyz", 1),
+])
+def test_pdf_url_authority_and_unicode_word_boundary(tmp_path, monkeypatch, text, expected_calls):
+    pdf = tmp_path / "urls.pdf"
+    pdf.write_bytes(b"%PDF synthetic")
+    _install_fake_markitdown(monkeypatch, (text + "\n") * 10)
+    calls = _install_fake_pdfminer(monkeypatch, lambda _: "")
+    ingest.convert_file_to_markdown(str(pdf))
+    assert len(calls) == expected_calls
+
+
+@pytest.mark.parametrize("original,fallback,expected", [
+    pytest.param(_joined_runs(10) + ("\n| 甲 | 2 |" * 40),
+                 _spaced_words_exact_non_ws(260) + ("\n甲 2" * 40), "pdfminer", id="table-bars"),
+    pytest.param(_joined_runs(10) + ("甲2" * 40), _spaced_words_exact_non_ws(260),
+                 "markitdown", id="lost-unicode-letters-and-digits"),
+    pytest.param(_joined_runs(10), "(cid:42)" * 100, "markitdown", id="unreadable-placeholders"),
+    pytest.param(_joined_runs(10) + "(cid:42)" * 100, _spaced_words_exact_non_ws(260),
+                 "pdfminer", id="ignore-original-placeholders"),
+    pytest.param(_joined_runs(10), "a" * 261, "markitdown", id="more-joined-letters"),
+    pytest.param(_joined_runs(10), "a" * 260, "pdfminer", id="equal-joined-letters"),
+])
+def test_pdf_fallback_text_retention_and_joined_coverage(tmp_path, monkeypatch, original, fallback, expected):
+    pdf = tmp_path / "coverage.pdf"
+    pdf.write_bytes(b"%PDF synthetic")
+    _install_fake_markitdown(monkeypatch, original)
+    calls = _install_fake_pdfminer(monkeypatch, lambda _: fallback)
+    body, meta = ingest.convert_file_to_markdown(str(pdf))
+    assert len(calls) == 1
+    assert meta["ingest_method"] == expected
+    assert body == (fallback if expected == "pdfminer" else original)

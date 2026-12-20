@@ -217,10 +217,12 @@ def test_f3_chinese_docx_with_base64_image_still_detects_zh(
     vault = _seed_vault(tmp_path)
     docx = tmp_path / "zh-img.docx"
     docx.write_bytes(b"PK\x03\x04stub")
-    # Raw base64 payload contains many Latin runs before image extraction; rewritten body is Chinese.
-    body = f"# 中文图解\n\n这段中文文档包含一张内嵌示意图。\n\n![图](data:image/png;base64,{_PNG_1X1_B64})\n"
+    # The data URI tips the balance toward English until it is replaced by the asset link.
+    body = f"# 中文图解\n\n示意图\n\n![图](data:image/png;base64,{_PNG_1X1_B64})\n"
+    assert migrate._detect_lang(body) == "en"
     _install_fake_markitdown(monkeypatch, body)
 
     res = ingest.ingest_file(docx, vault)
-    fm, _ = parse_document(res.path.read_text(encoding="utf-8"), strict=True)
-    assert fm["lang"] == "zh"
+    fm, rewritten = parse_document(res.path.read_text(encoding="utf-8"), strict=True)
+    assert "assets/" in rewritten and "data:image" not in rewritten
+    assert fm["lang"] == migrate._detect_lang(rewritten) == "zh"
