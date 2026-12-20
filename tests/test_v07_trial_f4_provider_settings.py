@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
 import tomllib
 
+import httpx
 import jsonschema
 import pytest
 
-from octopus_kb_compound import cli, llm
+from octopus_kb_compound import cli, llm, propose as propose_mod
 from octopus_kb_compound.config import ConfigError, load_config
 from octopus_kb_compound.controls import load_budget, request_digest
 from octopus_kb_compound.llm import ChatClient, ChatRequest, LLMError, LLMOutputTruncatedError
 from octopus_kb_compound.propose import ProposeDeferred, ProposeRuntimeError, propose_from_raw
+from octopus_kb_compound.proposals import validate_propose_response_error_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _ACCOUNTING = {
@@ -113,10 +116,47 @@ def _set_policy(monkeypatch: pytest.MonkeyPatch, *, base_url: str, model: str, o
     )
 
 
+def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
+    # Captured from 1ec3b6f before the trial changes, with the vault and default policy below.
+    monkeypatch.delenv("OCTOPUS_KB_CONFIG", raising=False)
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    monkeypatch.delenv("OCTOPUS_KB_TENANT", raising=False)
+    for name in llm._PROXY_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    vault, raw = _seed_vault(tmp_path, 'base_url = "http://localhost:11434/v1"\nmodel = "qwen2.5:7b-instruct"')
+    wire = []
+    replies = iter([_valid_reply_json(), "bad", _valid_reply_json()])
+
+    def capture(self, request):
+        wire.append(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": next(replies)}}]}, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", capture)
+    ChatClient("http://localhost:11434/v1").chat(ChatRequest(
+        messages=[{"role": "user", "content": "hi"}], json_object=True, max_tokens=4000,
+    ))
+    assert wire[0] == (
+        b'{"model":"qwen2.5:7b-instruct","messages":[{"role":"user","content":"hi"}],'
+        b'"temperature":0.1,"max_tokens":4000,"response_format":{"type":"json_object"}}'
+    )
+    result = propose_from_raw(raw, vault)
+    assert result.proposal_id == "380f7bccf974006585adeaba71a9529f33ffef157d8d0f1dddafbe80d9426ef2"
+    assert propose_from_raw(raw, vault).replayed
+    assert [hashlib.sha256(body).hexdigest() for body in wire[1:]] == [
+        "7412bb71b2e3d8ed4a12761c50a2f072f53fc4c36e1cee6c404a3b3643e9ace4",
+        "4f7cb15b0ca0f641070a928d7fbdc04848609f504e8179a8b0195b6bb7c2218e",
+    ]
+    records = (vault / ".octopus-kb/interpretations/records").glob("*.json")
+    assert {json.loads(path.read_text())["request_digest"] for path in records} == {
+        "b9a9e59a7ffa0bc81426b55668c1cb072107a6519bbddf5597a6643a6bf9394a",
+        "a359efb533ef2dcdd9aad89709c8dba71ceb8798952360f7d3c90008e22c003a",
+    }
+
+
 def test_f4_default_and_changed_request_bodies_exact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
 
-    # 1. Default profile (omitted settings) -> exact legacy body bytes and keys.
+    # 1. Default profile (omitted settings) keeps the legacy fields and order.
     vault_def, raw_def = _seed_vault(
         tmp_path / "def",
         'base_url = "http://localhost:11434/v1"\nmodel = "qwen2.5:7b-instruct"',
@@ -275,7 +315,9 @@ def test_f4_json_mode_none_stays_strict_and_never_strips_markdown_fences(
     assert not list((vault / ".octopus-kb" / "proposals").glob("*.json"))
 
     # Unknown top-level field is still refused in json_mode="none".
-    bad_extra = json.dumps({"operations": [], "unexpected_field": True})
+    valid = json.loads(_valid_reply_json())
+    assert not validate_propose_response_error_paths(valid)
+    bad_extra = json.dumps({**valid, "unexpected_field": True})
     _install_stub_transport(
         monkeypatch,
         [
@@ -465,6 +507,9 @@ def test_f4_readme_cloud_strong_and_config_schema_match():
     assert policy_match, "README missing OCTOPUS_KB_MODEL_POLICY example"
     policy_doc = json.loads(policy_match.group(1))
     endpoints_by_name = {ep["name"]: ep for ep in policy_doc["endpoints"]}
+    default = parsed_toml["llm"]["default_profile"]
+    for key in ("base_url", "model"):
+        assert endpoints_by_name[default][key] == parsed_toml["llm"]["profiles"][default][key]
     assert endpoints_by_name["cloud-cheap"]["base_url"] == "https://api.deepseek.com/v1"
     assert endpoints_by_name["cloud-cheap"]["model"] == "deepseek-flash"
     assert endpoints_by_name["cloud-strong"]["base_url"] == "https://api.anthropic.com/v1"
@@ -589,8 +634,6 @@ def test_f4_t1_client_invalid_served_model_with_length_and_null_content_stays_in
 def test_f4_t1_propose_finish_reason_length_null_content_exits_1_settles_budget_and_publishes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, message: dict
 ):
-    from octopus_kb_compound import propose as propose_mod
-
     monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
     vault, raw = _seed_vault(
         tmp_path,
@@ -642,3 +685,113 @@ def test_f4_t1_propose_finish_reason_length_null_content_exits_1_settles_budget_
     assert budgets[0].used.input_tokens == 250
     assert budgets[0].used.output_tokens == 4300
     assert budgets[0].blocked is False
+
+
+@pytest.mark.parametrize("bad", [-1, True, False, 1.0, 1.5, "3", "bad", [], {}, None])
+def test_malformed_usage_is_unknown_and_does_not_break_valid_content(bad):
+    data = {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": bad, "completion_tokens": bad}}
+    response = ChatClient("http://localhost/v1", transport=lambda *args: (200, data)).chat(ChatRequest(messages=[]))
+    assert response.content == "ok"
+    assert response.input_tokens is None and response.output_tokens is None
+
+
+def test_invalid_json_error_carries_valid_usage_including_zero():
+    data = {"choices": [{"message": {"content": "bad"}}], "usage": {"prompt_tokens": 0, "completion_tokens": 10}}
+    client = ChatClient("http://localhost/v1", transport=lambda *args: (200, data))
+    with pytest.raises(llm.LLMInvalidOutputError) as caught:
+        client.chat(ChatRequest(messages=[], json_object=True))
+    assert (caught.value.input_tokens, caught.value.output_tokens) == (0, 10)
+
+
+def test_invalid_counter_on_output_error_cannot_reduce_budget():
+    error = llm.LLMInvalidOutputError("bad reply", input_tokens=-1, output_tokens=0)
+    reserved = propose_mod.Reservation(calls=1, input_tokens=90, output_tokens=500)
+    observed = propose_mod._observed_usage(error, reserved)
+    assert (observed.input_tokens, observed.output_tokens) == (90, 0)
+
+
+@pytest.mark.parametrize("mode", ["json_object", "none"])
+@pytest.mark.parametrize("reported,limit,expected_calls,used", [
+    (8001, 16000, 1, 8001), (10, 8010, 2, 15), (-1, 8000, 1, 8000), (True, 8001, 1, 8000),
+])
+def test_invalid_json_usage_controls_schema_retry(tmp_path, monkeypatch, mode, reported, limit, expected_calls, used):
+    _set_policy(monkeypatch, base_url="http://localhost:11434/v1", model="m", output_tokens=limit)
+    vault, raw = _seed_vault(
+        tmp_path,
+        'base_url = "http://localhost:11434/v1"\nmodel = "m"\n'
+        f'json_mode = "{mode}"\nmax_output_tokens = 8000',
+    )
+    budget = load_budget()
+    monkeypatch.setattr(propose_mod, "load_budget", lambda: budget)
+    calls = _install_stub_transport(monkeypatch, [
+        {"choices": [{"message": {"content": "bad"}}], "usage": {"prompt_tokens": 20, "completion_tokens": reported}},
+        {"choices": [{"message": {"content": _valid_reply_json()}}], "usage": {"prompt_tokens": 7, "completion_tokens": 5}},
+    ])
+    if expected_calls == 1:
+        with pytest.raises(ProposeDeferred):
+            propose_from_raw(raw, vault)
+        assert not list((vault / ".octopus-kb/proposals").glob("*.json"))
+    else:
+        assert (vault / propose_from_raw(raw, vault).path).is_file()
+    assert len(calls) == budget.used.calls == expected_calls
+    assert budget.used.input_tokens == (20 if expected_calls == 1 else 27)
+    assert budget.used.output_tokens == used
+    assert budget.blocked is (reported == 8001)
+
+
+@pytest.mark.parametrize("model,expected", [("m", "cut off"), ("served-v2", "served_model_mismatch")])
+def test_cutoff_checks_served_model_and_keeps_unknown_reservation(tmp_path, monkeypatch, model, expected):
+    _set_policy(monkeypatch, base_url="http://localhost:11434/v1", model="m")
+    vault, raw = _seed_vault(tmp_path, 'base_url = "http://localhost:11434/v1"\nmodel = "m"')
+    budget = load_budget()
+    monkeypatch.setattr(propose_mod, "load_budget", lambda: budget)
+    calls = _install_stub_transport(monkeypatch, [{
+        "choices": [{"message": {"content": None}, "finish_reason": "length"}], "model": model,
+        "usage": {"prompt_tokens": 15, "completion_tokens": -5},
+    }])
+    with pytest.raises(ProposeRuntimeError, match=expected) as caught:
+        propose_from_raw(raw, vault)
+    if model != "m":
+        assert "served-v2" in str(caught.value) and "cut off" not in str(caught.value)
+    assert len(calls) == 1
+    assert (budget.used.input_tokens, budget.used.output_tokens) == (15, 4000)
+    assert not list((vault / ".octopus-kb/interpretations/records").glob("*.json"))
+
+
+@pytest.mark.parametrize("reason,content", [
+    ("length", "\ud800"), ("stop", "\udfff"), ("stop", _valid_reply_json("\ud800")),
+])
+def test_unpaired_surrogate_in_reply_is_one_line_error(tmp_path, monkeypatch, capsys, reason, content):
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    vault, raw = _seed_vault(tmp_path, 'base_url = "http://localhost:11434/v1"\nmodel = "qwen2.5:7b-instruct"')
+    calls = _install_stub_transport(monkeypatch, [{
+        "choices": [{"message": {"content": content}, "finish_reason": reason}],
+    }])
+    assert cli.main(["propose", str(raw), "--vault", str(vault)]) == 1
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1 and "UnicodeEncodeError" not in err
+    assert len(calls) == 1 and not list((vault / ".octopus-kb/proposals").glob("*.json"))
+
+
+def test_redirect_cannot_supply_a_completion(tmp_path, monkeypatch):
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    vault, raw = _seed_vault(tmp_path, 'base_url = "http://localhost:11434/v1"\nmodel = "qwen2.5:7b-instruct"')
+    sends = []
+
+    def redirect(*args):
+        sends.append(1)
+        return 307, {"choices": [{"message": {"content": _valid_reply_json()}}]}
+
+    monkeypatch.setattr(llm, "_default_transport", lambda: redirect)
+    with pytest.raises(ProposeRuntimeError, match="307"):
+        propose_from_raw(raw, vault)
+    assert len(sends) == 1 and not list((vault / ".octopus-kb/proposals").glob("*.json"))
+
+
+@pytest.mark.parametrize("body", [{"error": "\ud800"}, llm._NonJsonBody("\ud800", "text/plain")])
+def test_http_error_with_surrogate_is_printable(body):
+    client = ChatClient("http://localhost/v1", transport=lambda *args: (400, body))
+    with pytest.raises(LLMError) as caught:
+        client.chat(ChatRequest(messages=[]))
+    assert caught.value.status_code == 400
+    assert len(str(caught.value).encode("utf-8").splitlines()) == 1

@@ -183,7 +183,7 @@ def propose_from_raw(
     source_provenance = provenance or raw_rel_path
     lineage_required = _require_lineage or _source_requires_lineage(root, canonical)
     max_catalog_bytes = config.propose.max_catalog_bytes
-    with secret_scope((profile.api_key,)):
+    with secret_scope((profile.api_key, *llm_mod._proxy_passwords())):
         _assert_local_fields_credential_free(
             source_path=raw_rel_path,
             provenance=source_provenance,
@@ -550,6 +550,9 @@ def _validate_selected_proposal(
         raise ProposeRuntimeError("proposal schema invalid")
 
     normalized_reply = json.dumps({"operations": stamped_ops}, ensure_ascii=False, sort_keys=True)
+    # JSON escapes can decode to lone surrogates even when the original text was valid UTF-8.
+    if re.search(r"[\ud800-\udfff]", normalized_reply):
+        raise ProposeRuntimeError("LLM response contained invalid Unicode")
     try:
         assert_no_active_secret(normalized_reply, candidate)
     except ActiveSecretLeakError:
@@ -1151,7 +1154,7 @@ def _controlled_send(
             )
             raise
         except LLMInvalidOutputError as exc:
-            budget.settle(reservation, None)
+            budget.settle(reservation, _observed_usage(exc, reservation))
             return _Send(
                 "",
                 base.key,
@@ -1163,19 +1166,8 @@ def _controlled_send(
                 body_sha256=exc.body_sha256,
             )
         except LLMOutputTruncatedError as exc:
-            budget.settle(reservation, _observed_usage(exc, reservation))
-            safe_profile = safe_diag(profile_name, limit=128)
-            raise LLMOutputTruncatedError(
-                f"LLM response was cut off at max_output_tokens ({output_allowance}); "
-                f"raise max_output_tokens under [llm.profiles.{safe_profile}] in .octopus-kb/config.toml",
-                status_code=exc.status_code,
-                content_type=exc.content_type,
-                body_length=exc.body_length,
-                body_sha256=exc.body_sha256,
-                max_tokens=output_allowance,
-                input_tokens=exc.input_tokens,
-                output_tokens=exc.output_tokens,
-            ) from None
+            # Settle usage and verify the served model before reporting the cutoff.
+            response = exc
         except (LLMRateLimitError, LLMNetworkError) as exc:
             budget.settle(reservation, None, timeout=True)
             last_error = exc
@@ -1207,6 +1199,20 @@ def _controlled_send(
                 f"'{safe_requested}', but the provider served '{raw_served}'. "
                 f"To allow the served model, update the profile's model to '{raw_served}' "
                 f"and allowlist it via OCTOPUS_KB_MODEL_POLICY='{snippet}'"
+            ) from None
+        if isinstance(response, LLMOutputTruncatedError):
+            safe_profile = safe_diag(profile_name, limit=128)
+            raise LLMOutputTruncatedError(
+                f"LLM response was cut off at max_output_tokens ({output_allowance}); "
+                f"raise max_output_tokens under [llm.profiles.{safe_profile}] in .octopus-kb/config.toml",
+                status_code=response.status_code,
+                content_type=response.content_type,
+                body_length=response.body_length,
+                body_sha256=response.body_sha256,
+                model=raw_served,
+                max_tokens=output_allowance,
+                input_tokens=response.input_tokens,
+                output_tokens=response.output_tokens,
             ) from None
         return _Send(response.content, base.key, False, base.digest, bound.digest, raw_served)
     if last_error is not None:
@@ -1260,12 +1266,14 @@ def _bind_request(
 
 def _observed_usage(response, reserved: Reservation) -> Reservation | None:
     """Provider token counts. An unknown dimension keeps its reservation."""
-    if response.input_tokens is None and response.output_tokens is None:
+    input_tokens = llm_mod._usage_count(response.input_tokens)
+    output_tokens = llm_mod._usage_count(response.output_tokens)
+    if input_tokens is None and output_tokens is None:
         return None
     return Reservation(
         calls=1,
-        input_tokens=reserved.input_tokens if response.input_tokens is None else int(response.input_tokens),
-        output_tokens=reserved.output_tokens if response.output_tokens is None else int(response.output_tokens),
+        input_tokens=reserved.input_tokens if input_tokens is None else input_tokens,
+        output_tokens=reserved.output_tokens if output_tokens is None else output_tokens,
         images=reserved.images,
     )
 

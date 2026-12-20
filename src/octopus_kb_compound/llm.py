@@ -5,12 +5,13 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import time
 import traceback
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -62,19 +63,23 @@ class LLMError(RuntimeError):
         content_type: str | None = None,
         body_length: int | None = None,
         body_sha256: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(re.sub(r"[\ud800-\udfff]", "\ufffd", message))
         self.status_code = status_code
         self.content_type = content_type
         self.body_length = body_length
         self.body_sha256 = body_sha256
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
     def persisted_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = {}
         if self.status_code is not None:
             meta["status_code"] = self.status_code
         if self.content_type is not None:
-            meta["content_type"] = self.content_type
+            meta["content_type"] = _extract_content_type(self.content_type)
         if self.body_length is not None:
             meta["byte_length"] = self.body_length
         if self.body_sha256 is not None:
@@ -83,7 +88,7 @@ class LLMError(RuntimeError):
 
     def persisted_summary(self) -> str:
         if self.status_code is not None:
-            ct = f" ({self.content_type})" if self.content_type else ""
+            ct = f" ({_extract_content_type(self.content_type)})" if self.content_type else ""
             parts = [f"HTTP {self.status_code}{ct}"]
             if self.body_length is not None:
                 parts.append(f"{self.body_length} bytes")
@@ -135,24 +140,13 @@ class LLMOutputTruncatedError(LLMError):
         self,
         message: str,
         *,
-        status_code: int | None = None,
-        content_type: str | None = None,
-        body_length: int | None = None,
-        body_sha256: str | None = None,
+        model: str | None = None,
         max_tokens: int | None = None,
-        input_tokens: int | None = None,
-        output_tokens: int | None = None,
+        **meta: Any,
     ) -> None:
-        super().__init__(
-            message,
-            status_code=status_code,
-            content_type=content_type,
-            body_length=body_length,
-            body_sha256=body_sha256,
-        )
+        super().__init__(message, **meta)
+        self.model = model
         self.max_tokens = max_tokens
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
 
 
 class LLMCredentialLeakError(LLMError):
@@ -282,14 +276,17 @@ def _install_http_log_filter() -> None:
 
 def _completion_url(base_url: str) -> str:
     """Append ``/chat/completions`` to the parsed URL path, preserving any query string."""
-    parts = urlsplit(base_url.strip())
+    try:
+        parts = urlsplit(base_url.strip())
+    except ValueError:
+        raise LLMError("Invalid LLM base_url") from None
     path = f"{parts.path.rstrip('/')}/chat/completions"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def _extract_content_type(raw: str) -> str:
-    media_type = str(raw or "").split(";", 1)[0].strip()
-    return safe_diag(media_type, limit=64) if media_type else ""
+    # A decoded password can itself contain a semicolon.
+    return safe_diag(raw, limit=64).partition(";")[0].strip()
 
 
 Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, Any]]
@@ -303,11 +300,27 @@ _PROXY_ENV_NAMES = (
     "https_proxy",
     "all_proxy",
 )
-_ANY_SCHEME_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+._-]*://|//)([^\s'\"<>/@]+@)",
-    re.ASCII,
-)
-_BARE_USERINFO_RE = re.compile(r"[^\s'\"<>/@:]+:[^\s'\"<>/@]+@", re.ASCII)
+_PROXY_AUTH_ERROR = "LLM proxy authentication failed, check the proxy variables"
+_INVALID_HEADER = "LLM request header or API key contains a character that is not allowed"
+_ANY_SCHEME_USERINFO_RE = re.compile(r"//[^\s'\"<>/@]+@")
+
+
+def _proxy_passwords() -> list[str]:
+    """Collect both spellings for secret_scope, which ignores values shorter than eight."""
+    passwords = []
+    for name in _PROXY_ENV_NAMES:
+        value = os.environ.get(name, "")
+        if "@" not in value:
+            continue
+        if "://" not in value and not value.startswith("//"):
+            value = "//" + value
+        try:
+            password = urlsplit(value).password
+        except ValueError:
+            continue  # Let HTTPX diagnose malformed proxy configuration if used.
+        if password:
+            passwords.extend((password, unquote(password)))
+    return passwords
 
 
 def _scrub_proxy_credentials(text: str) -> str:
@@ -319,74 +332,62 @@ def _scrub_proxy_credentials(text: str) -> str:
         value = os.environ.get(name, "")
         if value and ("://" in value or "@" in value) and value in cleaned:
             cleaned = cleaned.replace(value, "<redacted-proxy>")
-    cleaned = _ANY_SCHEME_USERINFO_RE.sub(r"\1<redacted>@", cleaned)
-    cleaned = _BARE_USERINFO_RE.sub("<redacted>@", cleaned)
-    return cleaned
+    return _ANY_SCHEME_USERINFO_RE.sub("//<redacted>@", cleaned)
 
 
 def _validate_request_headers(headers: dict[str, str]) -> None:
-    """Reject headers or API keys with non-ASCII or control characters before calling httpx."""
+    """Require HTTP token names and printable ASCII values with only internal SP/HTAB."""
     for name, value in headers.items():
-        try:
-            name.encode("ascii")
-            value.encode("ascii")
-        except UnicodeEncodeError:
-            raise LLMError(
-                "LLM request header or API key contains a character that is not allowed"
-            ) from None
-        if any(ch in "\r\n\x00" for ch in name) or any(ch in "\r\n\x00" for ch in value):
-            raise LLMError(
-                "LLM request header or API key contains a character that is not allowed"
-            ) from None
+        if (
+            not re.fullmatch(r"[-!#$%&'*+.^_`|~0-9A-Za-z]+", name)
+            or value != value.strip()
+            or not re.fullmatch(r"[\t\x20-\x7e]*", value)
+        ):
+            raise LLMError(_INVALID_HEADER)
+
+
+def _bypass_env_proxy(url: str) -> bool:
+    """Decide trust_env without resolving names or widening the model policy."""
+    normalized = url.translate(str.maketrans("。．｡", "..."))
+    if _is_loopback_endpoint(normalized):
+        return True
+    host = (urlsplit(normalized).hostname or "").rstrip(".")
     try:
-        httpx.Headers(headers)
-    except UnicodeEncodeError:
-        raise LLMError(
-            "LLM request header or API key contains a character that is not allowed"
-        ) from None
+        if ":" in host:
+            return socket.inet_pton(socket.AF_INET6, host) == bytes(16)
+        address = socket.inet_aton(host)
+    except (OSError, ValueError):
+        return False
+    return address[0] == 127 or address == bytes(4)
 
 
 def _probe_env_proxy_error(url: str, original_exc: BaseException) -> LLMNetworkError | None:
     """Return a credential-free proxy setup error iff environment proxy setup itself fails."""
+    if not any(os.environ.get(name) for name in _PROXY_ENV_NAMES):
+        return None
     try:
         with httpx.Client(trust_env=True):
             return None
-    except ImportError as exc:
-        if not isinstance(original_exc, ImportError):
+    except (ImportError, httpx.InvalidURL, ValueError) as exc:
+        if type(exc) is not type(original_exc) or str(exc) != str(original_exc):
             return None
-        safe_url = sanitize_endpoint(url)
-        low = str(exc).lower()
-        if "socksio" in low or "socks" in low:
-            return LLMNetworkError(
-                f"LLM proxy setup for {safe_url} failed: missing 'socksio' package for SOCKS proxy "
-                "(install 'httpx[socks]' or unset proxy environment variables)",
-                retryable=False,
-            )
-        return LLMNetworkError(
-            f"LLM proxy setup for {safe_url} failed: missing proxy dependency ({type(exc).__name__})",
-            retryable=False,
-        )
-    except (httpx.InvalidURL, ValueError) as exc:
-        if not isinstance(original_exc, (httpx.InvalidURL, ValueError)):
-            return None
-        safe_url = sanitize_endpoint(url)
-        low = str(exc).lower()
-        if "scheme" in low:
-            detail = "unsupported proxy URL scheme in environment"
-        else:
+        if isinstance(exc, ImportError) and "socksio" in str(exc).lower():
+            detail = "missing 'socksio' package for SOCKS proxy (install 'httpx[socks]')"
+        elif isinstance(exc, httpx.InvalidURL) or "proxy url" in str(exc).lower():
             detail = "invalid proxy URL in environment"
-        return LLMNetworkError(
-            f"LLM proxy setup for {safe_url} failed: {detail} (check HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)",
-            retryable=False,
-        )
+        else:
+            return None
+    return LLMNetworkError(
+        f"LLM proxy setup for {sanitize_endpoint(url)} failed: {detail} (check HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)",
+        retryable=False,
+    )
 
 
 def _default_transport() -> Transport:
     def _call(method: str, url: str, headers: dict[str, str], json_body: dict[str, Any], timeout: int) -> tuple[int, Any]:
         if method.upper() != "POST":
             raise ValueError(f"Unsupported method: {method}")
-        _validate_request_headers(headers)
-        trust_env = not _is_loopback_endpoint(url)
+        trust_env = not _bypass_env_proxy(url)
         try:
             response = httpx.post(
                 url,
@@ -395,12 +396,8 @@ def _default_transport() -> Transport:
                 timeout=timeout,
                 trust_env=trust_env,
             )
-        except UnicodeEncodeError:
-            raise LLMError(
-                "LLM request header or API key contains a character that is not allowed"
-            ) from None
         except (ImportError, httpx.InvalidURL, ValueError) as exc:
-            if trust_env:
+            if trust_env and not isinstance(exc, UnicodeEncodeError):
                 proxy_err = _probe_env_proxy_error(url, exc)
                 if proxy_err is not None:
                     raise proxy_err from None
@@ -411,7 +408,7 @@ def _default_transport() -> Transport:
         raw_bytes = response.content
         body_length = len(raw_bytes)
         body_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        content_type = _extract_content_type(response.headers.get("content-type", ""))
+        content_type = response.headers.get("content-type", "")
         try:
             payload = response.json()
         except ValueError:
@@ -444,7 +441,7 @@ _SENSITIVE_HEADER_TOKENS = ("auth", "key", "token", "secret", "cookie", "pass", 
 
 
 def _request_secrets(headers: dict[str, str], api_key: str | None) -> tuple[str, ...]:
-    vals: list[str] = []
+    vals = _proxy_passwords()
     if api_key:
         vals.append(api_key)
     for name, value in headers.items():
@@ -507,7 +504,10 @@ class ChatClient:
             "User-Agent": f"octopus-kb/{__version__}",
         }
         if self.api_key:
+            if self.api_key[0].isspace():
+                raise LLMError(_INVALID_HEADER)
             headers["Authorization"] = f"Bearer {self.api_key}"
+        _validate_request_headers(headers)
 
         with secret_scope(_request_secrets(headers, self.api_key)):
             known = active_secrets()
@@ -539,7 +539,7 @@ class ChatClient:
             try:
                 assert_no_active_secret(parsed.content, decoded_json)
             except ActiveSecretLeakError:
-                raw_bytes = parsed.content.encode("utf-8")
+                raw_bytes = parsed.content.encode("utf-8", errors="backslashreplace")
                 raise LLMCredentialLeakError(
                     "model_output_contains_credential: model response contained an active credential",
                     status_code=200,
@@ -547,7 +547,7 @@ class ChatClient:
                     body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
                 ) from None
             if parsed.finish_reason == "length":
-                raw_bytes = parsed.content.encode("utf-8")
+                raw_bytes = parsed.content.encode("utf-8", errors="backslashreplace")
                 raise LLMOutputTruncatedError(
                     f"LLM response was cut off at max_output_tokens ({req.max_tokens}); "
                     "raise max_output_tokens under [llm.profiles.<name>] in .octopus-kb/config.toml",
@@ -555,10 +555,13 @@ class ChatClient:
                     content_type="application/json",
                     body_length=len(raw_bytes),
                     body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                    model=parsed.model,
                     max_tokens=req.max_tokens,
                     input_tokens=parsed.input_tokens,
                     output_tokens=parsed.output_tokens,
                 ) from None
+            if re.search(r"[\ud800-\udfff]", parsed.content):
+                raise LLMError("LLM response contained invalid Unicode")
             if invalid_json:
                 raw_bytes = parsed.content.encode("utf-8")
                 raise LLMInvalidOutputError(
@@ -567,6 +570,8 @@ class ChatClient:
                     content_type="application/json",
                     body_length=len(raw_bytes),
                     body_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                    input_tokens=parsed.input_tokens,
+                    output_tokens=parsed.output_tokens,
                 ) from None
             return parsed
 
@@ -583,7 +588,11 @@ class ChatClient:
         for attempt in range(attempts):
             try:
                 status, response_json = self._transport(method, url, headers, body, self.timeout)
+            except httpx.LocalProtocolError:
+                raise LLMError("LLM request failed (local HTTP protocol error)") from None
             except httpx.HTTPError as exc:
+                if isinstance(exc, httpx.ProxyError) and str(exc).partition(" ")[0] == "407":
+                    raise LLMAuthError(_PROXY_AUTH_ERROR, status_code=407) from None
                 safe_url = sanitize_endpoint(url)
                 detail = " ".join(_scrub_proxy_credentials(safe_diag(exc, limit=None)).split())[:200]
                 err_msg = f"LLM request to {safe_url} failed ({type(exc).__name__})"
@@ -598,11 +607,13 @@ class ChatClient:
                 detail = safe_diag(exc, limit=200)
                 raise LLMError(f"LLM returned non-JSON response: {detail}") from None
 
+            if status == 407:
+                raise LLMAuthError(_PROXY_AUTH_ERROR, status_code=407)
             raw_meta: dict[str, Any] | None = None
             if isinstance(response_json, _JsonBody):
                 raw_meta = {
                     "status_code": status,
-                    "content_type": response_json.content_type or "application/json",
+                    "content_type": _extract_content_type(response_json.content_type) or "application/json",
                     "body_length": response_json.body_length,
                     "body_sha256": response_json.body_sha256,
                 }
@@ -621,7 +632,7 @@ class ChatClient:
                     raw_bytes = (
                         response_json.raw_bytes
                         if isinstance(response_json, _NonJsonBody) and response_json.raw_bytes is not None
-                        else raw_text.encode("utf-8")
+                        else raw_text.encode("utf-8", errors="backslashreplace")
                     )
                     body_length = len(raw_bytes)
                     body_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -646,11 +657,12 @@ class ChatClient:
                     continue
                 raise LLMError(msg, **meta)
 
-            if status >= 400:
+            if not 200 <= status < 300:
                 if raw_meta is not None:
                     meta = raw_meta
                 else:
-                    raw_bytes = json.dumps(response_json, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    raw_text = json.dumps(response_json, sort_keys=True, ensure_ascii=False)
+                    raw_bytes = raw_text.encode("utf-8", errors="backslashreplace")
                     meta = {
                         "status_code": status,
                         "content_type": "application/json",
@@ -674,6 +686,11 @@ class ChatClient:
             return response_json
 
         raise LLMNetworkError(str(last_error) if last_error else "LLM request failed")
+
+
+def _usage_count(value: object) -> int | None:
+    """Reject booleans, negatives and coercible strings/floats before model validation."""
+    return value if type(value) is int and value >= 0 else None
 
 
 def _parse_response(data: dict, default_model: str) -> ChatResponse:
@@ -708,8 +725,8 @@ def _parse_response(data: dict, default_model: str) -> ChatResponse:
         return ChatResponse(
             content=raw_content,
             model=served_model,
-            input_tokens=usage.get("prompt_tokens"),
-            output_tokens=usage.get("completion_tokens"),
+            input_tokens=_usage_count(usage.get("prompt_tokens")),
+            output_tokens=_usage_count(usage.get("completion_tokens")),
             finish_reason=finish_reason,
         )
     except ValidationError as exc:

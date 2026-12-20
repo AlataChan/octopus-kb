@@ -258,7 +258,7 @@ def test_rc_schema_rejection_stores_pointer_length_sha256_only(
 
 
 @pytest.mark.parametrize("field", ["usage", "finish"])
-def test_rc_malformed_response_pydantic_error_is_sanitized_and_wrapped(tmp_path, monkeypatch, capsys, field):
+def test_rc_malformed_response_metadata_is_sanitized(tmp_path, monkeypatch, capsys, field):
     vault, raw = _vault(tmp_path)
     _configure(tmp_path, vault, monkeypatch, REMOTE)
     data = json.loads(_proposal("unused"))
@@ -269,10 +269,14 @@ def test_rc_malformed_response_pydantic_error_is_sanitized_and_wrapped(tmp_path,
     _install_transport(monkeypatch, [json.dumps(data)])
 
     rc = cli.main(["propose", str(raw), "--vault", str(vault), "--json"])
-    assert rc == 1
-    stderr = capsys.readouterr().err
-    assert "malformed response metadata" in stderr
-    _assert_zero_canaries(vault, stderr=stderr)
+    captured = capsys.readouterr()
+    if field == "usage":
+        assert rc == 0  # Unusable counts leave the reservation in place.
+        assert "malformed response metadata" not in captured.err
+    else:
+        assert rc == 1
+        assert "malformed response metadata" in captured.err
+    _assert_zero_canaries(vault, stderr=captured.err, extra_text=captured.out)
 
 
 def test_rc_exception_raised_with_from_none_drops_raw_cause_chain(tmp_path, monkeypatch):

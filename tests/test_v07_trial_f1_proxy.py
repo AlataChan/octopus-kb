@@ -5,9 +5,12 @@ from __future__ import annotations
 import builtins
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
+import socket
 import threading
 import tomllib
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 import urllib.request
 
@@ -16,7 +19,8 @@ import pytest
 
 from octopus_kb_compound import cli, llm
 from octopus_kb_compound.llm import ChatClient, ChatRequest, LLMError, LLMNetworkError
-from octopus_kb_compound.propose import propose_from_raw
+from octopus_kb_compound.controls import request_digest
+from octopus_kb_compound.propose import ProposeDeferred, ProposeRuntimeError, propose_from_raw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _ACCOUNTING = {
@@ -141,7 +145,7 @@ def _seed_vault(tmp_path: Path, *, base_url: str, model: str = "qwen2.5:7b-instr
         encoding="utf-8",
     )
     (vault / ".octopus-kb" / "config.toml").write_text(
-        f'version = 1\n\n[llm]\ndefault_profile = "test"\n\n[llm.profiles.test]\nbase_url = "{base_url}"\nmodel = "{model}"\nmax_retries = 0\n',
+        f'version = 1\n\n[llm]\ndefault_profile = "test"\n\n[llm.profiles.test]\nbase_url = "{base_url}"\nmodel = "{model}"\nmax_retries = 2\n',
         encoding="utf-8",
     )
     return vault, raw
@@ -233,6 +237,14 @@ def test_f1_non_loopback_endpoint_still_uses_env_proxy(tmp_path, monkeypatch):
         model_srv.server_close()
 
 
+@pytest.fixture
+def counted_post(monkeypatch):
+    post = Mock(wraps=httpx.post)
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(llm, "_sleep", lambda _: pytest.fail("unexpected retry"))
+    return post
+
+
 @pytest.mark.parametrize(
     "env_var,bad_proxy",
     [
@@ -243,7 +255,7 @@ def test_f1_non_loopback_endpoint_still_uses_env_proxy(tmp_path, monkeypatch):
     ],
 )
 def test_f1_broken_proxy_url_with_password_gives_one_line_error_without_password(
-    tmp_path, monkeypatch, capsys, env_var, bad_proxy
+    tmp_path, monkeypatch, capsys, env_var, bad_proxy, counted_post
 ):
     _clear_proxy_env(monkeypatch)
     monkeypatch.setenv(env_var, bad_proxy)
@@ -264,9 +276,11 @@ def test_f1_broken_proxy_url_with_password_gives_one_line_error_without_password
         ),
     )
 
-    client = ChatClient(base_url=remote_url, default_model="remote-model", max_retries=0)
+    client = ChatClient(base_url=remote_url, default_model="remote-model", max_retries=2)
     with pytest.raises(LLMNetworkError) as caught:
         client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert counted_post.call_count == 1
+    assert caught.value.retryable is False
     msg = str(caught.value)
     assert "\n" not in msg and "\r" not in msg
     assert "SuperSecretProxyPw99" not in msg
@@ -275,6 +289,7 @@ def test_f1_broken_proxy_url_with_password_gives_one_line_error_without_password
     vault, raw = _seed_vault(tmp_path, base_url=remote_url, model="remote-model")
     rc = cli.main(["propose", str(raw), "--vault", str(vault)])
     captured = capsys.readouterr()
+    assert counted_post.call_count == 2  # one direct call and one CLI call
     assert rc == 1
     lines = [line for line in captured.err.splitlines() if line.strip()]
     assert len(lines) == 1, captured.err
@@ -283,7 +298,7 @@ def test_f1_broken_proxy_url_with_password_gives_one_line_error_without_password
     assert "alice" not in captured.err
 
 
-def test_f1_missing_socksio_gives_one_line_llm_network_error_and_exit_1(tmp_path, monkeypatch, capsys):
+def test_f1_missing_socksio_gives_one_line_llm_network_error_and_exit_1(tmp_path, monkeypatch, capsys, counted_post):
     _clear_proxy_env(monkeypatch)
     monkeypatch.setenv("ALL_PROXY", "socks5://alice:SocksSecretPw88@proxy.invalid:1080")
     remote_url = "http://nonloopback.invalid/v1"
@@ -312,9 +327,11 @@ def test_f1_missing_socksio_gives_one_line_llm_network_error_and_exit_1(tmp_path
 
     monkeypatch.setattr(builtins, "__import__", block_socksio)
 
-    client = ChatClient(base_url=remote_url, default_model="remote-model", max_retries=0)
+    client = ChatClient(base_url=remote_url, default_model="remote-model", max_retries=2)
     with pytest.raises(LLMNetworkError) as caught:
         client.chat(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+    assert counted_post.call_count == 1
+    assert caught.value.retryable is False
     msg = str(caught.value)
     assert "\n" not in msg and "\r" not in msg
     assert "SocksSecretPw88" not in msg
@@ -323,6 +340,7 @@ def test_f1_missing_socksio_gives_one_line_llm_network_error_and_exit_1(tmp_path
     vault, raw = _seed_vault(tmp_path, base_url=remote_url, model="remote-model")
     rc = cli.main(["propose", str(raw), "--vault", str(vault)])
     captured = capsys.readouterr()
+    assert counted_post.call_count == 2
     assert rc == 1
     lines = [line for line in captured.err.splitlines() if line.strip()]
     assert len(lines) == 1, captured.err
@@ -418,6 +436,7 @@ def test_a1_curly_quote_api_key_reports_header_error_without_key_or_proxy_blame(
     [
         lambda: ValueError("internal failure carrying NonProxySecretCanary777"),
         lambda: httpx.InvalidURL("http://u:NonProxySecretCanary777@bad.invalid:port"),
+        lambda: UnicodeEncodeError("utf-8", "\ud800", 0, 1, "unencodable body"),
     ],
 )
 def test_a1_non_proxy_value_error_or_invalid_url_gives_neutral_one_line_error_without_credentials(
@@ -443,3 +462,217 @@ def test_a1_non_proxy_value_error_or_invalid_url_gives_neutral_one_line_error_wi
     assert "proxy" not in msg.lower()
     assert "HTTP_PROXY" not in msg
     assert "NonProxySecretCanary777" not in msg
+    assert "header" not in msg.lower() and "api key" not in msg.lower()
+
+
+@pytest.mark.parametrize("key", ["DemoAlpha\fDemoOmega", "DemoAlphaDemoOmega ", "\tDemoAlphaDemoOmega"])
+def test_invalid_key_is_rejected_before_transport(tmp_path, monkeypatch, capsys, key):
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    monkeypatch.setenv("BAD_KEY", key)
+    vault, raw = _seed_vault(tmp_path, base_url="http://localhost:11434/v1")
+    with (vault / ".octopus-kb/config.toml").open("a") as config:
+        config.write('api_key_env = "BAD_KEY"\n')
+    post = Mock(side_effect=httpx.LocalProtocolError(r"illegal header DemoAlpha\x0cDemoOmega"))
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(llm, "_sleep", lambda _: None)
+    assert cli.main(["propose", str(raw), "--vault", str(vault)]) == 1
+    err = capsys.readouterr().err
+    assert post.call_count == 0, err
+    assert len(err.splitlines()) == 1 and "header or API key contains a character that is not allowed" in err
+    assert "DemoAlpha" not in err and "DemoOmega" not in err
+    _assert_no_secret_in_control_dir(vault, ["DemoAlpha", "DemoOmega"])
+
+
+def test_header_validation_matches_http_tokens_and_ascii_field_values():
+    llm._validate_request_headers({"X-Custom": "one\ttwo", "Empty": ""})
+    for char in [chr(i) for i in range(32) if i != 9] + ["\x7f"]:
+        with pytest.raises(LLMError, match="not allowed"):
+            llm._validate_request_headers({"X": "a" + char + "b"})
+    for name in ["", "Bad Header", "Bad:Header", "Bad\tHeader", "Bad\x7fHeader"]:
+        with pytest.raises(LLMError, match="not allowed"):
+            llm._validate_request_headers({name: "ok"})
+    for value in [" leading", "trailing ", "\tleading", "trailing\t"]:
+        with pytest.raises(LLMError, match="not allowed"):
+            llm._validate_request_headers({"X": value})
+
+
+def test_local_protocol_error_never_echoes_details_or_retries(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    vault, raw = _seed_vault(tmp_path, base_url="http://localhost:11434/v1")
+    send = Mock(side_effect=httpx.LocalProtocolError("PrivateDetails\nBanned"))
+    monkeypatch.setattr(llm, "_default_transport", lambda: send)
+    monkeypatch.setattr(llm, "_sleep", lambda _: None)
+    assert cli.main(["propose", str(raw), "--vault", str(vault)]) == 1
+    err = capsys.readouterr().err
+    assert send.call_count == 1, err
+    assert len(err.splitlines()) == 1 and "PrivateDetails" not in err and "Banned" not in err
+
+
+@pytest.mark.parametrize("host,trust_env", [
+    ("127.1", False), ("2130706433", False), ("0x7f000001", False), ("0177.1", False),
+    ("127.99.0.3", False), ("0.0.0.0", False), ("0", False), ("[::]", False), ("[::1]", False),
+    ("[0:0:0:0:0:0:0:0]", False), ("[::ffff:127.0.0.1]", False),
+    ("localhost。", False), ("lab。LOCALHOST｡", False), ("LOCALHOST．", False),
+    ("LOCALHOST.", False), ("lab.localhost.", False),
+    ("example.invalid", True), ("localhost.example", True), ("127.example", True),
+    ("0x80000001", True), ("[2001:db8::1]", True),
+])
+def test_proxy_selection_without_dns(monkeypatch, host, trust_env):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a: pytest.fail("unexpected DNS lookup"))
+    post = Mock(return_value=httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}))
+    monkeypatch.setattr(httpx, "post", post)
+    ChatClient(f"http://{host}/v1").chat(ChatRequest(messages=[]))
+    assert post.call_args.kwargs["trust_env"] is trust_env
+
+
+@pytest.mark.parametrize("proxy", [None, "http://proxy.invalid:8080"])
+def test_missing_certifi_is_not_a_proxy_failure(monkeypatch, proxy):
+    _clear_proxy_env(monkeypatch)
+    if proxy:
+        monkeypatch.setenv("HTTPS_PROXY", proxy)
+    real_import = builtins.__import__
+
+    def block_certifi(name, *args, **kwargs):
+        if name == "certifi":
+            raise ImportError("No module named 'certifi'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_certifi)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *a: pytest.fail("unexpected send"))
+    with pytest.raises(LLMError) as caught:
+        ChatClient("https://example.invalid/v1").chat(ChatRequest(messages=[]))
+    assert "proxy" not in str(caught.value).lower()
+    assert "api key" not in str(caught.value).lower()
+
+
+def test_malformed_ipv6_base_url_is_a_single_line_cli_error(tmp_path, monkeypatch, capsys):
+    url = "http://[::1/v1"
+    vault, raw = _seed_vault(tmp_path, base_url=url, model="m")
+    monkeypatch.setenv("OCTOPUS_KB_MODEL_POLICY", json.dumps({
+        "endpoints": [{"base_url": url, "model": "m", "accounting": _ACCOUNTING}],
+    }))
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: pytest.fail("unexpected send"))
+    assert cli.main(["propose", str(raw), "--vault", str(vault)]) in (1, 2)
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1 and "Traceback" not in err
+
+
+_PROXY_PASSWORD = "Demo%2BKey89"
+_DECODED_PASSWORD = "Demo+Key89"
+_PROXY_URL = f"socks5://alice:{_PROXY_PASSWORD}@127.0.0.1:1080"
+
+
+@pytest.mark.parametrize("name", ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+def test_proxy_password_masked_in_direct_chat_errors_and_http_logs(monkeypatch, caplog, name):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv(name, _PROXY_URL)
+    text = f"{_PROXY_PASSWORD} and {_DECODED_PASSWORD}"
+
+    def send(method, url, headers, body, timeout):
+        logging.getLogger("httpcore.proxy").warning("echo %s", text)
+        assert body["messages"][0]["content"] == "[REDACTED_SECRET] and [REDACTED_SECRET]"
+        return 400, {"error": {"message": text}}
+
+    client = ChatClient("http://example.invalid/v1", transport=send)
+    with pytest.raises(LLMError) as caught:
+        client.chat(ChatRequest(messages=[{"role": "user", "content": text}]))
+    assert "echo" in caplog.text
+    for secret in (_PROXY_PASSWORD, _DECODED_PASSWORD):
+        assert secret not in caplog.text + str(caught.value)
+
+
+@pytest.mark.parametrize("echo", [False, True])
+def test_proxy_password_masked_before_identity_and_refused_in_proposals(tmp_path, monkeypatch, echo):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    monkeypatch.setenv("ALL_PROXY", _PROXY_URL)
+    monkeypatch.setenv("http_proxy", "http://alice:article@proxy.invalid:8080")
+    vault, raw = _seed_vault(tmp_path, base_url="http://localhost:11434/v1")
+    raw.write_text(f"article {_PROXY_URL} {_DECODED_PASSWORD}\n", encoding="utf-8")
+    entry = _PROXY_URL if echo else "article"
+    reply = json.dumps({"operations": [{
+        "op": "append_log", "path": "wiki/LOG.md", "entry": entry, "rationale": "test", "confidence": 1.0,
+    }]})
+    send = Mock(return_value=(200, {"choices": [{"message": {"content": reply}}]}))
+    monkeypatch.setattr(llm, "_default_transport", lambda: send)
+    if echo:
+        with pytest.raises(ProposeRuntimeError, match="model_output_contains_credential"):
+            propose_from_raw(raw, vault)
+        assert not list((vault / ".octopus-kb/proposals").glob("*.json"))
+        assert not list((vault / ".octopus-kb/interpretations/records").glob("*.json"))
+    else:
+        result = propose_from_raw(raw, vault)
+        messages = send.call_args.args[3]["messages"]
+        assert "article socks5://alice:[REDACTED_SECRET]@127.0.0.1:1080 [REDACTED_SECRET]" in messages[0]["content"]
+        records = (vault / ".octopus-kb/interpretations/records").glob("*.json")
+        rows = [json.loads(path.read_text()) for path in records]
+        winner = next(row for row in rows if row["accepted"])
+        assert winner["request_digest"] == request_digest(messages, {"type": "json_object"})
+        assert propose_from_raw(raw, vault).proposal_id == result.proposal_id
+    assert send.call_count == 1
+    _assert_no_secret_in_control_dir(vault, [_PROXY_PASSWORD, _DECODED_PASSWORD])
+
+
+@pytest.mark.parametrize("kind", ["json", "text", "connect"])
+def test_407_has_fixed_diagnostic_and_one_attempt(monkeypatch, kind):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("ALL_PROXY", _PROXY_URL)
+    echo = f"Details alice:{_DECODED_PASSWORD}@127.0.0.1:1080"
+    if kind == "connect":
+        post = Mock(side_effect=httpx.ProxyError("407 " + echo))
+    elif kind == "json":
+        post = Mock(return_value=httpx.Response(407, json={"error": {"message": echo}}))
+    else:
+        post = Mock(return_value=httpx.Response(407, text=echo))
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(llm, "_sleep", lambda _: None)
+    with pytest.raises(LLMError) as caught:
+        ChatClient("https://example.invalid/v1", max_retries=2).chat(ChatRequest(messages=[]))
+    assert post.call_count == 1
+    assert caught.value.status_code == 407
+    assert str(caught.value) == "LLM proxy authentication failed, check the proxy variables"
+
+
+@pytest.mark.parametrize("body", [b"unavailable", b'{"error":"unavailable"}', None])
+def test_proxy_password_not_persisted_in_deferred_content_type(tmp_path, monkeypatch, body):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("ALL_PROXY", _PROXY_URL)
+    url = "https://example.invalid/v1"
+    monkeypatch.setenv("OCTOPUS_KB_MODEL_POLICY", json.dumps({
+        "endpoints": [{"base_url": url, "model": "m", "accounting": _ACCOUNTING}],
+        "budget": {"calls": 1, "input_tokens": 50000, "output_tokens": 8000, "images": 0},
+    }))
+    vault, raw = _seed_vault(tmp_path, base_url=url, model="m")
+    content_type = f"text/{_DECODED_PASSWORD}"
+    if body is None:
+        send = Mock(side_effect=LLMNetworkError("upstream", status_code=502, content_type=content_type))
+        monkeypatch.setattr(llm, "_default_transport", lambda: send)
+    else:
+        send = Mock(return_value=httpx.Response(502, content=body, headers={"content-type": content_type}))
+        monkeypatch.setattr(httpx, "post", send)
+    monkeypatch.setattr(llm, "_sleep", lambda _: None)
+    with pytest.raises(ProposeDeferred) as caught:
+        propose_from_raw(raw, vault)
+    assert send.call_count == 1
+    record = json.loads((vault / caught.value.path).read_text())
+    assert record["upstream"]["content_type"] == "text/[REDACTED_SECRET]"
+    _assert_no_secret_in_control_dir(vault, [_PROXY_PASSWORD, _DECODED_PASSWORD])
+
+
+def test_proxy_diagnostics_mask_userinfo_after_any_scheme(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    prefix = "a" * 8000
+    assert llm._scrub_proxy_credentials(prefix + " socks5://bob:pwd@host") == prefix + " socks5://<redacted>@host"
+
+
+@pytest.mark.parametrize("prefix", ["http://", "//", ""])
+def test_mask_proxy_password_before_stripping_content_type_parameters(monkeypatch, prefix):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", prefix + "alice:DemoAlpha%3BDemoOmega@proxy.invalid")
+    response = httpx.Response(400, text="bad", headers={"content-type": "text/DemoAlpha;DemoOmega; charset=utf-8"})
+    monkeypatch.setattr(httpx, "post", Mock(return_value=response))
+    with pytest.raises(LLMError) as caught:
+        ChatClient("http://example.invalid/v1").chat(ChatRequest(messages=[]))
+    assert caught.value.content_type == "text/[REDACTED_SECRET]"
+    assert "DemoAlpha" not in str(caught.value)

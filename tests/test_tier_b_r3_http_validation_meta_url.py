@@ -173,6 +173,8 @@ def test_c4_pydantic_validation_error_omits_input_values_and_fragments(tmp_path,
     _configure(tmp_path, monkeypatch, REMOTE)
     data = json.loads(_proposal("unused"))
     data["usage"]["prompt_tokens"] = OPAQUE_KEY
+    # Invalid counts are ignored. Exercise a field that still fails metadata validation.
+    data["choices"][0]["finish_reason"] = {"unexpected": OPAQUE_KEY}
     _install_transport(monkeypatch, [json.dumps(data)])
 
     if via == "client":
@@ -196,8 +198,9 @@ def test_c4_pydantic_validation_error_omits_input_values_and_fragments(tmp_path,
         assert cli.main(["propose", str(raw), "--vault", str(vault), "--json"]) == 1
         output = capsys.readouterr().err
 
-    assert "input_tokens" in output
-    assert "int_parsing" in output
+    assert "input_tokens" not in output
+    assert "finish_reason" in output
+    assert "string_type" in output
     assert OPAQUE_KEY not in output
     assert OPAQUE_KEY[:12] not in output
     assert OPAQUE_KEY[-12:] not in output
