@@ -413,6 +413,8 @@ These settings come from the deployment, not from a request:
 | `OCTOPUS_KB_APPROVAL_KEYS` | JSON map of `key_id` to a base64 Ed25519 public key. Pins trust locally. This process does not fetch the parser's key route to decide what to trust. |
 | `OCTOPUS_KB_MODEL_POLICY` | Optional JSON policy and budget for `propose`. Unset keeps the local default endpoint and a wide `kb.propose` budget. |
 
+MCP `kb_ingest` automatically detects `zh` or `en` from the supplied Markdown, just like `ingest-file` and `ingest-url`. Python callers can override detection with `tools.ingest(..., lang="zh")`.
+
 `kb_ingest_envelope` stages delivery parts and activates one revision with compare-and-swap. Reads (`lookup`, `retrieve-bundle`, `neighbors`, `export`, and `lint`) use the active revision only. Provenance is taken from the activation record that matches the pointer. A page with no matching record is `unledgered`.
 
 An identical replayed `propose` returns the stored proposal with `replayed: true` and does not call the transport. A different body under the same id is still a collision.

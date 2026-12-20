@@ -90,7 +90,7 @@ def ingest(
     *,
     title: str | None = None,
     tags: list[str] | None = None,
-    lang: str = "zh",
+    lang: str | None = None,
 ) -> dict[str, Any]:
     root = resolve_vault(vault)
     metadata: dict[str, Any] = {"ingest_method": "alata"}

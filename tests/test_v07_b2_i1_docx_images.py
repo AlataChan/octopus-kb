@@ -477,7 +477,7 @@ def test_i1_mcp_kb_ingest_unchanged_and_s0_golden_pinned(tmp_path: Path):
     from octopus_kb_mcp.tools import ingest as mcp_ingest
 
     vault = _seed(tmp_path / "vault")
-    res = mcp_ingest(vault, "# Golden Source\n\nFixed body.\n", title="Golden Source", tags=["golden"])
+    res = mcp_ingest(vault, "# Golden Source\n\nFixed body.\n", title="Golden Source", tags=["golden"], lang="zh")
     written = (vault / res["path"]).read_bytes()
     pinned = (FIXTURES_DIR / "phase1c" / "s0" / "ingest-bytes.bin").read_bytes()
     assert written == pinned

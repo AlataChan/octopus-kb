@@ -45,7 +45,7 @@ def _capture(tmp_path: Path) -> dict:
     export_graph_artifacts(VAULT, export_dir)
     copy = tmp_path / "vault"
     shutil.copytree(VAULT, copy)
-    ingested = ingest(copy, INGEST_MARKDOWN, title="Golden Source", tags=["golden"])
+    ingested = ingest(copy, INGEST_MARKDOWN, title="Golden Source", tags=["golden"], lang="zh")
     written = (copy / ingested["path"]).read_bytes()
     assert written == (FIXTURE / "ingest-bytes.bin").read_bytes()
     return {

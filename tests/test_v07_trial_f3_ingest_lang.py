@@ -1,4 +1,4 @@
-"""Trial F3 RED-first tests: auto language detection for ingest-file and ingest-url."""
+"""Trial F3 RED-first tests: auto language detection for CLI, Python, and MCP ingest."""
 
 from __future__ import annotations
 
@@ -186,6 +186,29 @@ def test_f3_python_functions_default_to_none_detect_and_override(
     res_explicit = ingest.ingest_file(src, vault, lang="zh")
     fm_exp, _ = parse_document(res_explicit.path.read_text(encoding="utf-8"), strict=True)
     assert fm_exp["lang"] == "zh"
+
+
+def test_f3_mcp_ingest_override_changes_only_lang(tmp_path: Path):
+    from octopus_kb_mcp import tools
+
+    vault = _seed_vault(tmp_path)
+    markdown = "# English Paper\n\nPlain English content.\n"
+    auto = tools.ingest(vault, markdown)
+    forced = tools.ingest(vault, markdown, lang="ja")
+    page = (vault / auto["path"]).read_bytes()
+    assert b"\nlang: en\n" in page
+    assert (vault / forced["path"]).read_bytes() == page.replace(b"\nlang: en\n", b"\nlang: ja\n", 1)
+
+
+@pytest.mark.parametrize("markdown,expected_lang", [("English text.", "en"), ("中文内容。", "zh")])
+def test_f3_mcp_server_ingest_detects_lang(tmp_path: Path, markdown: str, expected_lang: str):
+    pytest.importorskip("mcp.server.fastmcp")
+    from octopus_kb_mcp.server import kb_ingest
+
+    vault = _seed_vault(tmp_path)
+    result = kb_ingest(str(vault), markdown)
+    fm, _ = parse_document((vault / result["path"]).read_text(encoding="utf-8"), strict=True)
+    assert fm["lang"] == expected_lang
 
 
 def test_f3_chinese_docx_with_base64_image_still_detects_zh(
