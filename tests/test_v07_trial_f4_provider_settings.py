@@ -143,8 +143,10 @@ def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
     linking = (
         "In each create_page body, link related pages in prose with [[Page Title]] wikilinks.\n"
         "Link only to pages created in this same response or listed in the catalog. Never invent a target.\n"
-        "Use the exact title. Skip ambiguous titles, titles with slashes or a .md suffix, and titles containing link markup.\n"
-        "Where the source supports it, link to each new page from at least one other new page. Do not force unrelated links.\n"
+        "Use the exact title. Never link by title if it is ambiguous, has a slash or a .md suffix, "
+        "or contains `#`, `|`, `[` or `]`. You may still create pages with those titles.\n"
+        "Where the source supports it, link to each new page with an eligible title from at least one other new page. "
+        "Do not force unrelated links.\n"
     )
     template = propose_mod._prompt_path().read_bytes()
     assert template.count(linking.encode()) == 1
@@ -169,18 +171,18 @@ def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
     # The same source needs a fresh call. Both requests change only by the instruction.
     current = propose_from_raw(raw, vault)
     assert not current.replayed
-    assert current.proposal_id == "a82183c47dae4dfa4f12e64a3a5ce0ae6b92ee7b771973c0ebfc43f45c636f08"
+    assert current.proposal_id == "972c4866f897df4785ad235e9dc99aede7bdc86b0598f38659389759b94d159a"
     assert propose_from_raw(raw, vault).replayed
     added = json.dumps(linking)[1:-1].encode()
     assert [body.replace(added, b"", 1) for body in wire[3:]] == wire[1:3]
     assert [hashlib.sha256(body).hexdigest() for body in wire[3:]] == [
-        "5f01262fc1edf45aa56a81b90fdbf8b65945e485d2d90a8a60bff04c710e4af7",
-        "34a59ccd0bd5f79cbd0551a4e724ab6a6c60ea92e19df164a31e062df1277047",
+        "9dcfaa5de73d47dd4558a7ecbcad042890875a0c92ae1868065b70953f70e50e",
+        "c23a3354133f59d9f35789cf2ad90afd6243e87834e10b9a03ebac8037ee472f",
     ]
     new_records = set(records.glob("*.json")) - old_records
     assert {json.loads(path.read_text())["request_digest"] for path in new_records} == {
-        "3b0927f64b40110b7788e23a28c5fdf6a70f30a2e520f731f9b40bd752c688e6",
-        "0f4e57a82ab42dc918bc59ab84eec7fed39a85c650d753b371e9cbe7da10e3b3",
+        "88cf9d42987f7adfc1f6a6afbdfcfc45db7bef49e181dfea0ea028d6e7f2858d",
+        "38bbf71ec301464360580d6753d4d90446c5d5ad0bc9ebd409f3616899a4f2f8",
     }
 
 

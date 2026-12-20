@@ -356,7 +356,7 @@ def _bypass_env_proxy(url: str) -> bool:
             address = socket.inet_pton(socket.AF_INET6, host)
             if not address.startswith(bytes(10) + b"\xff\xff"):
                 return address in (bytes(16), bytes(15) + b"\x01")
-            address = address[-4:]  # Apply the same IPv4 rule to mapped addresses.
+            address = address[-4:]
         else:
             address = socket.inet_aton(host)
     except (OSError, ValueError):

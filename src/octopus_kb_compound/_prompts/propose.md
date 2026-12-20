@@ -16,8 +16,8 @@ Operations supported: create_page, add_alias, append_log. Each op requires: rati
 Keep proposed filenames under 120 UTF-8 bytes.
 In each create_page body, link related pages in prose with [[Page Title]] wikilinks.
 Link only to pages created in this same response or listed in the catalog. Never invent a target.
-Use the exact title. Skip ambiguous titles, titles with slashes or a .md suffix, and titles containing link markup.
-Where the source supports it, link to each new page from at least one other new page. Do not force unrelated links.
+Use the exact title. Never link by title if it is ambiguous, has a slash or a .md suffix, or contains `#`, `|`, `[` or `]`. You may still create pages with those titles.
+Where the source supports it, link to each new page with an eligible title from at least one other new page. Do not force unrelated links.
 Line numbers in source_span refer to the original raw source file, including its frontmatter (1-based). You may omit source_span.path; the system stamps it from the source.
 
 RESPONSE SCHEMA:

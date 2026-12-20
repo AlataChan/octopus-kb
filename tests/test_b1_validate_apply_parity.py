@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from octopus_kb_compound.active import load_view
 from octopus_kb_compound.apply import (
     ValidateInputError,
     apply_proposal,
@@ -16,8 +17,11 @@ from octopus_kb_compound.apply import (
 from octopus_kb_compound.cli import main as cli_main
 from octopus_kb_compound.inbox import accept_inbox, review_inbox
 from octopus_kb_compound.lineage import write_lineage
+from octopus_kb_compound.lint import lint_pages
+from octopus_kb_compound.propose import propose_from_raw
 from tests.test_a2_create_and_write_containment import _create_op
 from tests.test_apply import _RAW_SOURCE_SHA, _append_log_proposal, _seed, _write_proposal
+from tests.test_phase1c_controls import _install_transport
 from tests.test_phase2a_lineage import NOW, _activate_partial, _seed_wiki, world  # noqa: F401
 
 
@@ -339,6 +343,49 @@ def test_r12_6_overlay_lint_parity_broken_link_and_duplicate_canonical(tmp_path)
     app_c = validate_proposal_file(col_path, vault, apply=True)
     assert dry_c.status == "rejected_post_lint"
     assert app_c.status == "rejected_post_lint"
+
+
+@pytest.mark.parametrize("extra_link", ["", " See [[C# Basics]]."], ids=["linked", "broken-title"])
+def test_proposed_wikilinks_preflight(tmp_path, monkeypatch, extra_link):
+    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    monkeypatch.delenv("OCTOPUS_KB_CONFIG", raising=False)
+    vault = _seed(tmp_path)
+    _seed_concept(vault, "wiki/concepts/guide.md", "Language Guide")
+    ops = [
+        _create_op("wiki/concepts/types.md", "Data Types", "See [[Classes]] and [[Language Guide]]." + extra_link),
+        _create_op("wiki/concepts/classes.md", "Classes", "Classes define [[Objects]]."),
+        _create_op("wiki/concepts/objects.md", "Objects", "See [[Data Types]]."),
+        _create_op("wiki/concepts/csharp.md", "C# Basics", "C# supports [[Classes]]."),
+    ]
+    calls = _install_transport(monkeypatch, [json.dumps({"operations": ops}).encode()])
+    result = propose_from_raw(vault / "raw/x.md", vault)
+    prompt = calls[0]["messages"][0]["content"]
+    assert "Language Guide" in prompt
+    path = vault / result.path
+    before = _snapshot_tree(vault)
+    dry = validate_proposal_file(path, vault)
+    assert _snapshot_tree(vault) == before
+    applied = validate_proposal_file(path, vault, apply=True)
+
+    if extra_link:
+        assert dry.status == applied.status == "rejected_post_lint"
+        # A refused apply records the decision without changing any vault content.
+        after = _snapshot_tree(vault)
+        rejection = after.pop(f".octopus-kb/rejections/{result.proposal_id}.json")
+        assert json.loads(rejection[1])["decision_status"] == "rejected_post_lint"
+        assert after == before | {".octopus-kb/rejections": ("dir", None)}
+        return
+
+    assert dry.status == "pass"
+    assert applied.status == "applied"
+    pages = load_view(vault).pages
+    titles = {page.path: page.title for page in pages}
+    for op in ops:
+        assert titles[op["path"]] == op["frontmatter"]["title"]
+    findings = lint_pages(pages, vault_root=vault)
+    assert not any(f.code == "BROKEN_LINK" for f in findings)
+    assert {f.path for f in findings if f.code == "ORPHAN_PAGE"} == {"wiki/concepts/csharp.md"}
+    assert "contains `#`, `|`, `[` or `]`" in prompt
 
 
 # --- D7 / R12.8: Dry validate performs ZERO writes (whole-vault tree snapshot) ---
