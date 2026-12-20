@@ -183,7 +183,7 @@ def propose_from_raw(
     source_provenance = provenance or raw_rel_path
     lineage_required = _require_lineage or _source_requires_lineage(root, canonical)
     max_catalog_bytes = config.propose.max_catalog_bytes
-    with secret_scope((profile.api_key, *llm_mod._proxy_passwords())):
+    with secret_scope((profile.api_key, *llm_mod._proxy_passwords(profile.base_url))):
         _assert_local_fields_credential_free(
             source_path=raw_rel_path,
             provenance=source_provenance,

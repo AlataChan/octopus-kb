@@ -18,6 +18,7 @@ from octopus_kb_compound.controls import load_budget, request_digest
 from octopus_kb_compound.llm import ChatClient, ChatRequest, LLMError, LLMOutputTruncatedError
 from octopus_kb_compound.propose import ProposeDeferred, ProposeRuntimeError, propose_from_raw
 from octopus_kb_compound.proposals import validate_propose_response_error_paths
+from tests.test_v07_trial_f1_proxy import _clear_proxy_env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _ACCOUNTING = {
@@ -121,11 +122,10 @@ def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
     monkeypatch.delenv("OCTOPUS_KB_CONFIG", raising=False)
     monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
     monkeypatch.delenv("OCTOPUS_KB_TENANT", raising=False)
-    for name in llm._PROXY_ENV_NAMES:
-        monkeypatch.delenv(name, raising=False)
+    _clear_proxy_env(monkeypatch)
     vault, raw = _seed_vault(tmp_path, 'base_url = "http://localhost:11434/v1"\nmodel = "qwen2.5:7b-instruct"')
     wire = []
-    replies = iter([_valid_reply_json(), "bad", _valid_reply_json()])
+    replies = iter([_valid_reply_json(), "bad", _valid_reply_json(), "bad", _valid_reply_json()])
 
     def capture(self, request):
         wire.append(request.content)
@@ -139,17 +139,48 @@ def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
         b'{"model":"qwen2.5:7b-instruct","messages":[{"role":"user","content":"hi"}],'
         b'"temperature":0.1,"max_tokens":4000,"response_format":{"type":"json_object"}}'
     )
-    result = propose_from_raw(raw, vault)
-    assert result.proposal_id == "380f7bccf974006585adeaba71a9529f33ffef157d8d0f1dddafbe80d9426ef2"
-    assert propose_from_raw(raw, vault).replayed
+    # Remove only the new instruction to exercise every original pin, including replay.
+    linking = (
+        "In each create_page body, link related pages in prose with [[Page Title]] wikilinks.\n"
+        "Link only to pages created in this same response or listed in the catalog. Never invent a target.\n"
+        "Use the exact title. Skip ambiguous titles, titles with slashes or a .md suffix, and titles containing link markup.\n"
+        "Where the source supports it, link to each new page from at least one other new page. Do not force unrelated links.\n"
+    )
+    template = propose_mod._prompt_path().read_bytes()
+    assert template.count(linking.encode()) == 1
+    old_prompt = tmp_path / "pre-links.md"
+    old_prompt.write_bytes(template.replace(linking.encode(), b""))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(propose_mod, "_prompt_path", lambda: old_prompt)
+        result = propose_from_raw(raw, vault)
+        assert result.proposal_id == "380f7bccf974006585adeaba71a9529f33ffef157d8d0f1dddafbe80d9426ef2"
+        assert propose_from_raw(raw, vault).replayed
     assert [hashlib.sha256(body).hexdigest() for body in wire[1:]] == [
         "7412bb71b2e3d8ed4a12761c50a2f072f53fc4c36e1cee6c404a3b3643e9ace4",
         "4f7cb15b0ca0f641070a928d7fbdc04848609f504e8179a8b0195b6bb7c2218e",
     ]
-    records = (vault / ".octopus-kb/interpretations/records").glob("*.json")
-    assert {json.loads(path.read_text())["request_digest"] for path in records} == {
+    records = vault / ".octopus-kb/interpretations/records"
+    old_records = set(records.glob("*.json"))
+    assert {json.loads(path.read_text())["request_digest"] for path in old_records} == {
         "b9a9e59a7ffa0bc81426b55668c1cb072107a6519bbddf5597a6643a6bf9394a",
         "a359efb533ef2dcdd9aad89709c8dba71ceb8798952360f7d3c90008e22c003a",
+    }
+
+    # The same source needs a fresh call. Both requests change only by the instruction.
+    current = propose_from_raw(raw, vault)
+    assert not current.replayed
+    assert current.proposal_id == "a82183c47dae4dfa4f12e64a3a5ce0ae6b92ee7b771973c0ebfc43f45c636f08"
+    assert propose_from_raw(raw, vault).replayed
+    added = json.dumps(linking)[1:-1].encode()
+    assert [body.replace(added, b"", 1) for body in wire[3:]] == wire[1:3]
+    assert [hashlib.sha256(body).hexdigest() for body in wire[3:]] == [
+        "5f01262fc1edf45aa56a81b90fdbf8b65945e485d2d90a8a60bff04c710e4af7",
+        "34a59ccd0bd5f79cbd0551a4e724ab6a6c60ea92e19df164a31e062df1277047",
+    ]
+    new_records = set(records.glob("*.json")) - old_records
+    assert {json.loads(path.read_text())["request_digest"] for path in new_records} == {
+        "3b0927f64b40110b7788e23a28c5fdf6a70f30a2e520f731f9b40bd752c688e6",
+        "0f4e57a82ab42dc918bc59ab84eec7fed39a85c650d753b371e9cbe7da10e3b3",
     }
 
 

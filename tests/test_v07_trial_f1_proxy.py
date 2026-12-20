@@ -6,6 +6,7 @@ import builtins
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
 from pathlib import Path
 import socket
 import threading
@@ -109,17 +110,9 @@ def _make_forwarding_proxy_server(target_port: int):
 
 
 def _clear_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ):
-        monkeypatch.delenv(var, raising=False)
+    for var in list(os.environ):
+        if var.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
+            monkeypatch.delenv(var)
 
 
 def _seed_vault(tmp_path: Path, *, base_url: str, model: str = "qwen2.5:7b-instruct") -> tuple[Path, Path]:
@@ -169,7 +162,7 @@ def test_f1_loopback_bypasses_all_env_proxies_and_reaches_only_model(
         base_url = f"http://{host}:{model_srv.server_port}/v1"
         proxy_url = f"http://127.0.0.1:{proxy_srv.server_port}"
         monkeypatch.setenv("HTTP_PROXY", proxy_url)
-        monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+        monkeypatch.setenv("HTTPS_PROXY", f"http://bob:password@127.0.0.1:{proxy_srv.server_port}")
         if include_socks_all_proxy:
             monkeypatch.setenv("ALL_PROXY", f"socks5://user:LoopbackSecret99@127.0.0.1:{proxy_srv.server_port}")
         monkeypatch.setenv(
@@ -188,10 +181,12 @@ def test_f1_loopback_bypasses_all_env_proxies_and_reaches_only_model(
             ),
         )
         vault, raw = _seed_vault(tmp_path, base_url=base_url)
+        raw = raw.rename(raw.with_name("password-reset.md"))
 
         result = propose_from_raw(raw, vault)
         assert (vault / result.path).is_file()
         assert len(model_hits) == 1
+        assert "raw/password-reset.md" in model_hits[0]["body"]["messages"][0]["content"]
         assert len(proxy_hits) == 0, f"loopback call leaked to proxy: {proxy_hits}"
     finally:
         proxy_srv.shutdown()
@@ -251,6 +246,7 @@ def counted_post(monkeypatch):
         ("HTTP_PROXY", "not_a_url://alice:SuperSecretProxyPw99@proxy.invalid:8080"),
         ("HTTP_PROXY", "bogus://alice:SuperSecretProxyPw99@proxy.invalid:8080"),
         ("HTTP_PROXY", "http://alice:SuperSecretProxyPw99"),
+        ("Https_Proxy", "bogus://alice:SuperSecretProxyPw99@proxy.invalid:8080"),
         ("ALL_PROXY", "http://alice:SuperSecretProxyPw99@proxy.invalid:notaport"),
     ],
 )
@@ -526,6 +522,15 @@ def test_proxy_selection_without_dns(monkeypatch, host, trust_env):
     assert post.call_args.kwargs["trust_env"] is trust_env
 
 
+@pytest.mark.parametrize("host,bypass", [
+    ("::1", True), ("::ffff:127.0.0.1", True), ("::ffff:7f00:1", True),
+    ("::ffff:0.0.0.0", True), ("::ffff:192.0.2.1", False),
+])
+def test_ipv6_proxy_bypass_without_ipaddress_loopback(monkeypatch, host, bypass):
+    monkeypatch.setattr(llm, "_is_loopback_endpoint", lambda _: False)
+    assert llm._bypass_env_proxy(f"http://[{host}]/v1") is bypass
+
+
 @pytest.mark.parametrize("proxy", [None, "http://proxy.invalid:8080"])
 def test_missing_certifi_is_not_a_proxy_failure(monkeypatch, proxy):
     _clear_proxy_env(monkeypatch)
@@ -563,6 +568,16 @@ _DECODED_PASSWORD = "Demo+Key89"
 _PROXY_URL = f"socks5://alice:{_PROXY_PASSWORD}@127.0.0.1:1080"
 
 
+def test_direct_loopback_chat_does_not_bind_unused_proxy_password(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://bob:password@proxy:3128")
+    send = Mock(return_value=(200, {"choices": [{"message": {"content": "reset password"}}]}))
+    client = ChatClient("http://localhost:11434/v1", transport=send)
+    messages = [{"role": "user", "content": "password reset"}]
+    assert client.chat(ChatRequest(messages=messages)).content == "reset password"
+    assert send.call_args.args[3]["messages"] == messages
+
+
 @pytest.mark.parametrize("name", ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
 def test_proxy_password_masked_in_direct_chat_errors_and_http_logs(monkeypatch, caplog, name):
     _clear_proxy_env(monkeypatch)
@@ -585,10 +600,13 @@ def test_proxy_password_masked_in_direct_chat_errors_and_http_logs(monkeypatch, 
 @pytest.mark.parametrize("echo", [False, True])
 def test_proxy_password_masked_before_identity_and_refused_in_proposals(tmp_path, monkeypatch, echo):
     _clear_proxy_env(monkeypatch)
-    monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
+    url = "https://example.invalid/v1"
+    monkeypatch.setenv("OCTOPUS_KB_MODEL_POLICY", json.dumps({
+        "endpoints": [{"base_url": url, "model": "m", "accounting": _ACCOUNTING}],
+    }))
     monkeypatch.setenv("ALL_PROXY", _PROXY_URL)
     monkeypatch.setenv("http_proxy", "http://alice:article@proxy.invalid:8080")
-    vault, raw = _seed_vault(tmp_path, base_url="http://localhost:11434/v1")
+    vault, raw = _seed_vault(tmp_path, base_url=url, model="m")
     raw.write_text(f"article {_PROXY_URL} {_DECODED_PASSWORD}\n", encoding="utf-8")
     entry = _PROXY_URL if echo else "article"
     reply = json.dumps({"operations": [{
@@ -634,16 +652,36 @@ def test_407_has_fixed_diagnostic_and_one_attempt(monkeypatch, kind):
     assert str(caught.value) == "LLM proxy authentication failed, check the proxy variables"
 
 
-@pytest.mark.parametrize("body", [b"unavailable", b'{"error":"unavailable"}', None])
-def test_proxy_password_not_persisted_in_deferred_content_type(tmp_path, monkeypatch, body):
+def _proxy_error_vault(tmp_path, monkeypatch, name):
     _clear_proxy_env(monkeypatch)
-    monkeypatch.setenv("ALL_PROXY", _PROXY_URL)
+    monkeypatch.setenv(name, _PROXY_URL)
     url = "https://example.invalid/v1"
     monkeypatch.setenv("OCTOPUS_KB_MODEL_POLICY", json.dumps({
         "endpoints": [{"base_url": url, "model": "m", "accounting": _ACCOUNTING}],
         "budget": {"calls": 1, "input_tokens": 50000, "output_tokens": 8000, "images": 0},
     }))
-    vault, raw = _seed_vault(tmp_path, base_url=url, model="m")
+    return _seed_vault(tmp_path, base_url=url, model="m")
+
+
+def test_mixed_case_proxy_password_not_stored_or_printed_on_502(tmp_path, monkeypatch, capsys):
+    vault, raw = _proxy_error_vault(tmp_path, monkeypatch, "Https_Proxy")
+    response = httpx.Response(502, text="unavailable", headers={"Content-Type": f"text/{_DECODED_PASSWORD}"})
+    post = Mock(return_value=response)
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(llm, "_sleep", lambda _: None)
+    assert cli.main(["propose", str(raw), "--vault", str(vault)]) == 1
+    captured = capsys.readouterr()
+    assert post.call_count == 1
+    for secret in (_PROXY_PASSWORD, _DECODED_PASSWORD):
+        assert secret not in captured.out + captured.err
+    record, = (vault / ".octopus-kb/deferred").glob("*.json")
+    assert json.loads(record.read_text())["upstream"]["content_type"] == "text/[REDACTED_SECRET]"
+    _assert_no_secret_in_control_dir(vault, [_PROXY_PASSWORD, _DECODED_PASSWORD])
+
+
+@pytest.mark.parametrize("body", [b"unavailable", b'{"error":"unavailable"}', None])
+def test_proxy_password_not_persisted_in_deferred_content_type(tmp_path, monkeypatch, body):
+    vault, raw = _proxy_error_vault(tmp_path, monkeypatch, "ALL_PROXY")
     content_type = f"text/{_DECODED_PASSWORD}"
     if body is None:
         send = Mock(side_effect=LLMNetworkError("upstream", status_code=502, content_type=content_type))

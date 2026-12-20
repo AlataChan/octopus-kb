@@ -9,7 +9,7 @@ import socket
 import sys
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -292,24 +292,24 @@ def _extract_content_type(raw: str) -> str:
 Transport = Callable[[str, str, dict[str, str], dict[str, Any], int], tuple[int, Any]]
 
 
-_PROXY_ENV_NAMES = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
+_PROXY_ENV_NAMES = {"http_proxy", "https_proxy", "all_proxy"}
 _PROXY_AUTH_ERROR = "LLM proxy authentication failed, check the proxy variables"
 _INVALID_HEADER = "LLM request header or API key contains a character that is not allowed"
 _ANY_SCHEME_USERINFO_RE = re.compile(r"//[^\s'\"<>/@]+@")
 
 
-def _proxy_passwords() -> list[str]:
+def _env_proxy_urls() -> Iterator[str]:
+    for name, value in os.environ.items():
+        if name.lower() in _PROXY_ENV_NAMES and value:
+            yield value
+
+
+def _proxy_passwords(endpoint: str) -> list[str]:
     """Collect both spellings for secret_scope, which ignores values shorter than eight."""
+    if _bypass_env_proxy(endpoint):
+        return []
     passwords = []
-    for name in _PROXY_ENV_NAMES:
-        value = os.environ.get(name, "")
+    for value in _env_proxy_urls():
         if "@" not in value:
             continue
         if "://" not in value and not value.startswith("//"):
@@ -328,9 +328,8 @@ def _scrub_proxy_credentials(text: str) -> str:
     if not text:
         return ""
     cleaned = text
-    for name in _PROXY_ENV_NAMES:
-        value = os.environ.get(name, "")
-        if value and ("://" in value or "@" in value) and value in cleaned:
+    for value in _env_proxy_urls():
+        if ("://" in value or "@" in value) and value in cleaned:
             cleaned = cleaned.replace(value, "<redacted-proxy>")
     return _ANY_SCHEME_USERINFO_RE.sub("//<redacted>@", cleaned)
 
@@ -351,11 +350,15 @@ def _bypass_env_proxy(url: str) -> bool:
     normalized = url.translate(str.maketrans("。．｡", "..."))
     if _is_loopback_endpoint(normalized):
         return True
-    host = (urlsplit(normalized).hostname or "").rstrip(".")
     try:
+        host = (urlsplit(normalized).hostname or "").rstrip(".")
         if ":" in host:
-            return socket.inet_pton(socket.AF_INET6, host) == bytes(16)
-        address = socket.inet_aton(host)
+            address = socket.inet_pton(socket.AF_INET6, host)
+            if not address.startswith(bytes(10) + b"\xff\xff"):
+                return address in (bytes(16), bytes(15) + b"\x01")
+            address = address[-4:]  # Apply the same IPv4 rule to mapped addresses.
+        else:
+            address = socket.inet_aton(host)
     except (OSError, ValueError):
         return False
     return address[0] == 127 or address == bytes(4)
@@ -363,7 +366,7 @@ def _bypass_env_proxy(url: str) -> bool:
 
 def _probe_env_proxy_error(url: str, original_exc: BaseException) -> LLMNetworkError | None:
     """Return a credential-free proxy setup error iff environment proxy setup itself fails."""
-    if not any(os.environ.get(name) for name in _PROXY_ENV_NAMES):
+    if not any(_env_proxy_urls()):
         return None
     try:
         with httpx.Client(trust_env=True):
@@ -440,8 +443,8 @@ def _default_transport() -> Transport:
 _SENSITIVE_HEADER_TOKENS = ("auth", "key", "token", "secret", "cookie", "pass", "cred")
 
 
-def _request_secrets(headers: dict[str, str], api_key: str | None) -> tuple[str, ...]:
-    vals = _proxy_passwords()
+def _request_secrets(headers: dict[str, str], api_key: str | None, endpoint: str) -> tuple[str, ...]:
+    vals = _proxy_passwords(endpoint)
     if api_key:
         vals.append(api_key)
     for name, value in headers.items():
@@ -509,7 +512,7 @@ class ChatClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         _validate_request_headers(headers)
 
-        with secret_scope(_request_secrets(headers, self.api_key)):
+        with secret_scope(_request_secrets(headers, self.api_key, self.base_url)):
             known = active_secrets()
             body: dict[str, Any] = {
                 "model": self.default_model,

@@ -188,6 +188,17 @@ def test_f3_python_functions_default_to_none_detect_and_override(
     assert fm_exp["lang"] == "zh"
 
 
+def test_f3_mcp_default_ingest_changes_only_golden_lang(tmp_path: Path):
+    from octopus_kb_mcp import tools
+    from tests.test_phase1c_s0_goldens import FIXTURE, INGEST_MARKDOWN
+
+    vault = _seed_vault(tmp_path)
+    result = tools.ingest(vault, INGEST_MARKDOWN, title="Golden Source", tags=["golden"])
+    pinned = (FIXTURE / "ingest-bytes.bin").read_bytes()
+    assert migrate._detect_lang(INGEST_MARKDOWN) == "en"
+    assert (vault / result["path"]).read_bytes() == pinned.replace(b"\nlang: zh\n", b"\nlang: en\n", 1)
+
+
 def test_f3_mcp_ingest_override_changes_only_lang(tmp_path: Path):
     from octopus_kb_mcp import tools
 
