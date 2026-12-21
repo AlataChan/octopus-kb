@@ -347,3 +347,52 @@ def test_relations_roundtrip_via_add_alias_preserves_nested_structures(tmp_path:
     flow_after_fm, _ = parse_document(flow_after, strict=True)
     assert flow_after_fm["aliases"] == ["Flow Alias"]
     assert _typed_equal(flow_after_fm["relations"], flow_orig_fm["relations"])
+
+
+def test_symlink_control_dir_without_schema_matches_absent_control_dir_byte_for_byte(
+    tmp_path: Path,
+):
+    """F1 regression: symlinked .octopus-kb without domain-schema.yaml is treated as absent
+    and produces byte-identical outputs to a vault with no .octopus-kb."""
+    from octopus_kb_compound.domain_index import load_domain_schema
+
+    _, mcp_tools = _import_mcp()
+    empty_target = (tmp_path / "empty_ctrl_target").resolve()
+    empty_target.mkdir()
+
+    def _run_all(slot_name: str, *, add_symlink_ctrl: bool) -> dict:
+        run_root = (tmp_path / slot_name).resolve()
+        run_root.mkdir()
+        root_bytes = str(run_root).encode("utf-8")
+        vault = run_root / "vault"
+        shutil.copytree(LEGACY_VAULT, vault)
+        if add_symlink_ctrl:
+            (vault / ".octopus-kb").symlink_to(empty_target)
+        assert load_domain_schema(vault) is None
+
+        lint_txt = _run_cli(cli_main, ["lint", str(vault)])
+        lint_json = _run_cli(cli_main, ["lint", str(vault), "--json"])
+        nb_txt = _run_cli(cli_main, ["neighbors", TARGET_PAGE, "--vault", str(vault)])
+        nb_json = _run_cli(cli_main, ["neighbors", TARGET_PAGE, "--vault", str(vault), "--json"])
+        graph_out = run_root / "graph_out"
+        eg = _run_cli(cli_main, ["export-graph", str(vault), "--out", str(graph_out)])
+        mcp_graph = json.dumps(
+            mcp_tools.export_graph(vault), ensure_ascii=False, sort_keys=True
+        ).encode("utf-8")
+
+        return {
+            "lint_txt": (lint_txt[0], _encode_bytes(lint_txt[1], root_bytes), _encode_bytes(lint_txt[2], root_bytes)),
+            "lint_json": (lint_json[0], _encode_bytes(lint_json[1], root_bytes), _encode_bytes(lint_json[2], root_bytes)),
+            "nb_txt": (nb_txt[0], _encode_bytes(nb_txt[1], root_bytes), _encode_bytes(nb_txt[2], root_bytes)),
+            "nb_json": (nb_json[0], _encode_bytes(nb_json[1], root_bytes), _encode_bytes(nb_json[2], root_bytes)),
+            "eg": (eg[0], _encode_bytes(eg[1], root_bytes), _encode_bytes(eg[2], root_bytes)),
+            "graph_files": _snapshot_dir_bytes(graph_out, root_bytes),
+            "mcp_graph": _encode_bytes(mcp_graph, root_bytes),
+        }
+
+    plain = _run_all("no_ctrl", add_symlink_ctrl=False)
+    symlinked = _run_all("symlink_ctrl", add_symlink_ctrl=True)
+    assert symlinked == plain
+    assert symlinked["lint_txt"][0] == 0
+    assert symlinked["eg"][0] == 0
+    assert symlinked["nb_txt"][0] == 0

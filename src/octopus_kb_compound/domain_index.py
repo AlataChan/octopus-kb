@@ -264,8 +264,19 @@ def load_domain_schema(vault: str | Path) -> DomainSchema | None:
     """
     vault_real = Path(vault).resolve()
     control_dir = vault_real / MANAGED_DIR
+    schema_entry = control_dir / DOMAIN_SCHEMA_FILENAME
 
     # Absence check FIRST (never reads bytes; succeeds on unsupported platforms when absent).
+    try:
+        os.lstat(schema_entry)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _schema_error(
+            "unreadable", f"cannot inspect {DOMAIN_SCHEMA_FILENAME} (errno={exc.errno})"
+        ) from exc
+
+    # Leaf entry exists: reject symlinked or non-directory .octopus-kb before secure read.
     try:
         st_dir = os.lstat(control_dir)
     except FileNotFoundError:
@@ -276,16 +287,6 @@ def load_domain_schema(vault: str | Path) -> DomainSchema | None:
         ) from exc
     if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
         raise _schema_error("control_dir_unsafe", f"{MANAGED_DIR} must be a real directory")
-
-    schema_entry = control_dir / DOMAIN_SCHEMA_FILENAME
-    try:
-        os.lstat(schema_entry)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise _schema_error(
-            "unreadable", f"cannot inspect {DOMAIN_SCHEMA_FILENAME} (errno={exc.errno})"
-        ) from exc
 
     # Step 6: refuse if platform lacks dir_fd / O_NOFOLLOW (never fall back to insecure read).
     if not _has_secure_read_support():

@@ -1239,3 +1239,23 @@ governance_checks:
         ("wiki/u2.md", "DOMAIN_UNDIFFERENTIATED_VARIANT"),
         ("wiki/u3.md", "DOMAIN_UNDIFFERENTIATED_VARIANT"),
     ]
+
+
+def test_loader_returns_none_for_symlink_control_dir_without_schema(tmp_path: Path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    empty_dir = tmp_path / "empty_ctrl"
+    empty_dir.mkdir()
+    (vault / ".octopus-kb").symlink_to(empty_dir)
+
+    assert load_domain_schema(vault) is None
+
+
+def test_loader_rejects_regular_file_control_dir(tmp_path: Path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / ".octopus-kb").write_text("not a directory\n", encoding="utf-8")
+
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    _assert_bounded_oneline(exc_info.value, forbidden="not a directory")
