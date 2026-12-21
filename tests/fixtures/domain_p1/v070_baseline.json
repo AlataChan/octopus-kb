@@ -1,0 +1,343 @@
+{
+  "cli_export_graph": {
+    "files": {
+      "aliases.json": "ewogICJhZ2VudHMiOiAiTGVnYWN5IFZhdWx0IFNjaGVtYSIsCiAgImFnZW50c21kIjogIkxlZ2FjeSBWYXVsdCBTY2hlbWEiLAogICJpbmRleCI6ICJJTkRFWCIsCiAgImluZGV4bWQiOiAiSU5ERVgiLAogICJsZWdhY3l2YXVsdHNjaGVtYSI6ICJMZWdhY3kgVmF1bHQgU2NoZW1hIiwKICAibG9nIjogIkxPRyIsCiAgImxvZ21kIjogIkxPRyIsCiAgInB1bXBiZWFyaW5nbGVnYWN5IjogIlB1bXAgQmVhcmluZyBMZWdhY3kiLAogICJwdW1wYmVhcmluZ2xlZ2FjeW1kIjogIlB1bXAgQmVhcmluZyBMZWdhY3kiLAogICJwdW1wZmllbGRub3RlcyI6ICJQdW1wIEZpZWxkIE5vdGVzIiwKICAicHVtcG5vdGVzIjogIlB1bXAgRmllbGQgTm90ZXMiLAogICJwdW1wbm90ZXNtZCI6ICJQdW1wIEZpZWxkIE5vdGVzIiwKICAicHVtcHNlYWxsZWdhY3kiOiAiUHVtcCBTZWFsIExlZ2FjeSIsCiAgInB1bXBzZWFsbGVnYWN5bWQiOiAiUHVtcCBTZWFsIExlZ2FjeSIsCiAgInB1bXBzcGVjbGVnYWN5IjogIlB1bXAgU3BlYyBMZWdhY3kiLAogICJwdW1wc3BlY2xlZ2FjeW1kIjogIlB1bXAgU3BlYyBMZWdhY3kiLAogICJyYXdwdW1wbm90ZXMiOiAiUHVtcCBGaWVsZCBOb3RlcyIsCiAgInJhd3B1bXBub3Rlc21kIjogIlB1bXAgRmllbGQgTm90ZXMiLAogICJzZWFsZ3VpZGVsZWdhY3kiOiAiUHVtcCBTZWFsIExlZ2FjeSIsCiAgIndpa2lndWlkZXNwdW1wYmVhcmluZ2xlZ2FjeSI6ICJQdW1wIEJlYXJpbmcgTGVnYWN5IiwKICAid2lraWd1aWRlc3B1bXBiZWFyaW5nbGVnYWN5bWQiOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIsCiAgIndpa2lndWlkZXNwdW1wc2VhbGxlZ2FjeSI6ICJQdW1wIFNlYWwgTGVnYWN5IiwKICAid2lraWd1aWRlc3B1bXBzZWFsbGVnYWN5bWQiOiAiUHVtcCBTZWFsIExlZ2FjeSIsCiAgIndpa2lpbmRleCI6ICJJTkRFWCIsCiAgIndpa2lpbmRleG1kIjogIklOREVYIiwKICAid2lraWxvZyI6ICJMT0ciLAogICJ3aWtpbG9nbWQiOiAiTE9HIiwKICAid2lraXNwZWNzcHVtcHNwZWNsZWdhY3kiOiAiUHVtcCBTcGVjIExlZ2FjeSIsCiAgIndpa2lzcGVjc3B1bXBzcGVjbGVnYWN5bWQiOiAiUHVtcCBTcGVjIExlZ2FjeSIKfQo=",
+      "edges.json": "WwogIHsKICAgICJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwKICAgICJzb3VyY2UiOiAicGFnZTpyYXcvcHVtcC1ub3Rlcy5tZCIsCiAgICAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCIKICB9LAogIHsKICAgICJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwKICAgICJzb3VyY2UiOiAicGFnZTp3aWtpL0lOREVYLm1kIiwKICAgICJ0YXJnZXQiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kIgogIH0sCiAgewogICAgInJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLAogICAgInNvdXJjZSI6ICJwYWdlOndpa2kvSU5ERVgubWQiLAogICAgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiCiAgfSwKICB7CiAgICAicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsCiAgICAic291cmNlIjogInBhZ2U6d2lraS9JTkRFWC5tZCIsCiAgICAidGFyZ2V0IjogInBhZ2U6d2lraS9zcGVjcy9wdW1wLXNwZWMtbGVnYWN5Lm1kIgogIH0sCiAgewogICAgInJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLAogICAgInNvdXJjZSI6ICJwYWdlOndpa2kvSU5ERVgubWQiLAogICAgInRhcmdldCI6ICJwYWdlOndpa2kvTE9HLm1kIgogIH0sCiAgewogICAgInJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLAogICAgInNvdXJjZSI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiLAogICAgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiCiAgfSwKICB7CiAgICAicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsCiAgICAic291cmNlIjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCIsCiAgICAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIKICB9LAogIHsKICAgICJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwKICAgICJzb3VyY2UiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kIiwKICAgICJ0YXJnZXQiOiAicGFnZTp3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQiCiAgfSwKICB7CiAgICAicmVsYXRpb25fdHlwZSI6ICJhbGlhcyIsCiAgICAic291cmNlIjogImFsaWFzOnNlYWxndWlkZWxlZ2FjeSIsCiAgICAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCIKICB9LAogIHsKICAgICJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwKICAgICJzb3VyY2UiOiAicGFnZTp3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQiLAogICAgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiCiAgfQpdCg==",
+      "manifest.json": "ewogICJwYWdlcyI6IFsKICAgICJBR0VOVFMubWQiLAogICAgInJhdy9wdW1wLW5vdGVzLm1kIiwKICAgICJ3aWtpL0lOREVYLm1kIiwKICAgICJ3aWtpL0xPRy5tZCIsCiAgICAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsCiAgICAid2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCIsCiAgICAid2lraS9zcGVjcy9wdW1wLXNwZWMtbGVnYWN5Lm1kIgogIF0sCiAgInByb3ZlbmFuY2UiOiB7CiAgICAiQUdFTlRTLm1kIjogewogICAgICAiYWNjZXNzX2xhYmVsIjogbnVsbCwKICAgICAgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsCiAgICAgICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwKICAgICAgInJldmlzaW9uX2lkIjogbnVsbAogICAgfSwKICAgICJyYXcvcHVtcC1ub3Rlcy5tZCI6IHsKICAgICAgImFjY2Vzc19sYWJlbCI6IG51bGwsCiAgICAgICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLAogICAgICAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsCiAgICAgICJyZXZpc2lvbl9pZCI6IG51bGwKICAgIH0sCiAgICAid2lraS9JTkRFWC5tZCI6IHsKICAgICAgImFjY2Vzc19sYWJlbCI6IG51bGwsCiAgICAgICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLAogICAgICAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsCiAgICAgICJyZXZpc2lvbl9pZCI6IG51bGwKICAgIH0sCiAgICAid2lraS9MT0cubWQiOiB7CiAgICAgICJhY2Nlc3NfbGFiZWwiOiBudWxsLAogICAgICAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwKICAgICAgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLAogICAgICAicmV2aXNpb25faWQiOiBudWxsCiAgICB9LAogICAgIndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiOiB7CiAgICAgICJhY2Nlc3NfbGFiZWwiOiBudWxsLAogICAgICAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwKICAgICAgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLAogICAgICAicmV2aXNpb25faWQiOiBudWxsCiAgICB9LAogICAgIndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiOiB7CiAgICAgICJhY2Nlc3NfbGFiZWwiOiBudWxsLAogICAgICAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwKICAgICAgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLAogICAgICAicmV2aXNpb25faWQiOiBudWxsCiAgICB9LAogICAgIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCI6IHsKICAgICAgImFjY2Vzc19sYWJlbCI6IG51bGwsCiAgICAgICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLAogICAgICAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsCiAgICAgICJyZXZpc2lvbl9pZCI6IG51bGwKICAgIH0KICB9Cn0K",
+      "nodes.json": "WwogIHsKICAgICJhbGlhc2VzIjogW10sCiAgICAiaWQiOiAicGFnZTpBR0VOVFMubWQiLAogICAgImxheWVyIjogIndpa2kiLAogICAgInJvbGUiOiAic2NoZW1hIiwKICAgICJ0aXRsZSI6ICJMZWdhY3kgVmF1bHQgU2NoZW1hIiwKICAgICJ0eXBlIjogIm1ldGEiCiAgfSwKICB7CiAgICAiYWxpYXNlcyI6IFtdLAogICAgImlkIjogInBhZ2U6cmF3L3B1bXAtbm90ZXMubWQiLAogICAgImxheWVyIjogInNvdXJjZSIsCiAgICAicm9sZSI6ICJyYXdfc291cmNlIiwKICAgICJ0aXRsZSI6ICJQdW1wIEZpZWxkIE5vdGVzIiwKICAgICJ0eXBlIjogInJhd19zb3VyY2UiCiAgfSwKICB7CiAgICAiYWxpYXNlcyI6IFtdLAogICAgImlkIjogInBhZ2U6d2lraS9JTkRFWC5tZCIsCiAgICAibGF5ZXIiOiAid2lraSIsCiAgICAicm9sZSI6ICJpbmRleCIsCiAgICAidGl0bGUiOiAiSU5ERVgiLAogICAgInR5cGUiOiAibWV0YSIKICB9LAogIHsKICAgICJhbGlhc2VzIjogW10sCiAgICAiaWQiOiAicGFnZTp3aWtpL0xPRy5tZCIsCiAgICAibGF5ZXIiOiAid2lraSIsCiAgICAicm9sZSI6ICJsb2ciLAogICAgInRpdGxlIjogIkxPRyIsCiAgICAidHlwZSI6ICJsb2ciCiAgfSwKICB7CiAgICAiYWxpYXNlcyI6IFtdLAogICAgImlkIjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsCiAgICAibGF5ZXIiOiAid2lraSIsCiAgICAicm9sZSI6ICJjb25jZXB0IiwKICAgICJ0aXRsZSI6ICJQdW1wIEJlYXJpbmcgTGVnYWN5IiwKICAgICJ0eXBlIjogImNvbmNlcHQiCiAgfSwKICB7CiAgICAiYWxpYXNlcyI6IFsKICAgICAgIlNlYWwgR3VpZGUgTGVnYWN5IgogICAgXSwKICAgICJpZCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiLAogICAgImxheWVyIjogIndpa2kiLAogICAgInJvbGUiOiAiY29uY2VwdCIsCiAgICAidGl0bGUiOiAiUHVtcCBTZWFsIExlZ2FjeSIsCiAgICAidHlwZSI6ICJjb25jZXB0IgogIH0sCiAgewogICAgImFsaWFzZXMiOiBbXSwKICAgICJpZCI6ICJwYWdlOndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsCiAgICAibGF5ZXIiOiAid2lraSIsCiAgICAicm9sZSI6ICJlbnRpdHkiLAogICAgInRpdGxlIjogIlB1bXAgU3BlYyBMZWdhY3kiLAogICAgInR5cGUiOiAiZW50aXR5IgogIH0sCiAgewogICAgImFsaWFzZXMiOiBbXSwKICAgICJpZCI6ICJhbGlhczpzZWFsZ3VpZGVsZWdhY3kiLAogICAgImxheWVyIjogbnVsbCwKICAgICJyb2xlIjogbnVsbCwKICAgICJ0aXRsZSI6ICJTZWFsIEd1aWRlIExlZ2FjeSIsCiAgICAidHlwZSI6ICJhbGlhcyIKICB9Cl0K"
+    },
+    "rc": 0,
+    "stderr": "",
+    "stdout": "X19DT05UUk9MTEVEX1JPT1RfXy9jbGlfZ3JhcGhfb3V0Cg=="
+  },
+  "cli_export_wiki_off": {
+    "files": {
+      "wiki/INDEX.md": "LS0tCnRpdGxlOiAiSU5ERVgiCnR5cGU6IG1ldGEKbGFuZzogZW4Kcm9sZTogaW5kZXgKbGF5ZXI6IHdpa2kKdGFnczogW10Kc3VtbWFyeTogIkVudHJ5IHBvaW50IGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIEluZGV4CgotIFtbUHVtcCBTZWFsIExlZ2FjeV1dCi0gW1tQdW1wIEJlYXJpbmcgTGVnYWN5XV0KLSBbW1B1bXAgU3BlYyBMZWdhY3ldXQotIFtbTE9HXV0K",
+      "wiki/LOG.md": "LS0tCnRpdGxlOiAiTE9HIgp0eXBlOiBsb2cKbGFuZzogZW4Kcm9sZTogbG9nCmxheWVyOiB3aWtpCnRhZ3M6IFtdCnN1bW1hcnk6ICJDaGFuZ2UgbG9nIGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIExvZwoKLSBJbml0aWFsaXplZCBsZWdhY3kgZml4dHVyZS4K",
+      "wiki/guides/pump-bearing-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgYmVhcmluZyBpbnNwZWN0aW9uIHBhZ2UgcmVmZXJlbmNpbmcgdGhlIHNlYWwgZ3VpZGUuIgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAyCmNvbXBvbmVudDogYmVhcmluZwp2YXJpYW50OiBoZWF2eV9kdXR5CmFwcGxpZXNfdG86IFBYLTIwMApyZWxhdGlvbnM6CiAgLSB0eXBlOiBzdWJfZ3VpZGUKICAgIHRhcmdldDogcGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCiAgICBub3RlOiAiUmV0dXJuIHRvIHNlYWwgcHJvY2VkdXJlIgotLS0KIyBQdW1wIEJlYXJpbmcgTGVnYWN5CgpTZWUgW1tQdW1wIFNlYWwgTGVnYWN5XV0gZmlyc3QsIHRoZW4gcmUtdmVyaWZ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dIGFmdGVyIGFsaWdubWVudC4K",
+      "wiki/guides/pump-seal-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTZWFsIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgc2VhbCByZXBhaXIgcGFnZSBjb250YWluaW5nIGRvbWFpbiBrZXlzIHdpdGhvdXQgYSBkb21haW4gc2NoZW1hLiIKYWxpYXNlczoKICAtICJTZWFsIEd1aWRlIExlZ2FjeSIKcmVsYXRlZF9lbnRpdGllczoKICAtICJQdW1wIEJlYXJpbmcgTGVnYWN5IgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAxCmNvbXBvbmVudDogbWVjaGFuaWNhbF9zZWFsCnZhcmlhbnQ6IHN0YW5kYXJkCmFwcGxpZXNfdG86CiAgLSBQWC0xMDAKICAtIFBYLTIwMApuZWdhdGl2ZV9jb25zdHJhaW50czoKICAtICJEbyBub3QgcmV1c2Ugc2NvcmVkIHNlYWwgZmFjZXMiCnJlbGF0aW9uczoKICAtIHR5cGU6IHN1Yl9ndWlkZQogICAgdGFyZ2V0OiBSRy1MRUctMDIKICAgIGNvbmRpdGlvbjogImJlYXJpbmcgcGxheSBleGNlZWRzIDAuMSBtbSIKICAgIHZpYV9jYXVzZTogc2hhZnRfcnVub3V0CiAgICBub3RlOiAiSW5zcGVjdCBiZWFyaW5nIGJlZm9yZSByZWFzc2VtYmx5IgogIC0gdHlwZTogcmVmZXJlbmNlc19zcGVjCiAgICB0YXJnZXQ6IFNQLUxFRy0wMQogICAgbm90ZTogIlRvcnF1ZSB0YWJsZSIKLS0tCiMgUHVtcCBTZWFsIExlZ2FjeQoKSW5zcGVjdCB0aGUgc2VhbCBob3VzaW5nIGFuZCBjcm9zcy1jaGVjayBbW1B1bXAgQmVhcmluZyBMZWdhY3ldXSBhbmQgW1tQdW1wIFNwZWMgTGVnYWN5XV0uCgohW1NlYWwgRGlhZ3JhbV0oLi4vLi4vcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQoKIVtbZGlhZ3JhbS5wbmddXQo=",
+      "wiki/specs/pump-spec-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTcGVjIExlZ2FjeSIKdHlwZTogZW50aXR5Cmxhbmc6IGVuCnJvbGU6IGVudGl0eQpsYXllcjogd2lraQpzb3VyY2Vfb2ZfdHJ1dGg6IGNhbm9uaWNhbAp0YWdzOgogIC0gcHVtcApzdW1tYXJ5OiAiTGVnYWN5IHRvcnF1ZSBhbmQgY2xlYXJhbmNlIHNwZWNpZmljYXRpb24gc2hlZXQuIgplbnRpdHlfdHlwZTogc3BlY19zaGVldAplbnRpdHlfaWQ6IFNQLUxFRy0wMQpyZWxhdGlvbnM6IFtdCi0tLQojIFB1bXAgU3BlYyBMZWdhY3kKClJlZmVyZW5jZSBzaGVldCB1c2VkIGJ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dLgo="
+    },
+    "rc": 0,
+    "stderr": "",
+    "stdout": "X19DT05UUk9MTEVEX1JPT1RfXy9jbGlfd2lraV9vZmYKcGFnZXNfZXhwb3J0ZWQ6IDUKbGlua3NfcmV3cml0dGVuOiAwCm5vdGU6IGV4cG9ydC5hc3NldF9iYXNlX3VybCBpcyBub3Qgc2V0OyByZWxhdGl2ZSBpbWFnZSBsaW5rcyB3ZXJlIGNvcGllZCBieXRlLWlkZW50aWNhbGx5IGFuZCBpbWFnZXMgd2lsbCBub3QgcmVuZGVyIGluIGRvd25zdHJlYW0gdG9vbHMgKHN1Y2ggYXMgRGlmeSkuCg=="
+  },
+  "cli_export_wiki_on": {
+    "files": {
+      "wiki/INDEX.md": "LS0tCnRpdGxlOiAiSU5ERVgiCnR5cGU6IG1ldGEKbGFuZzogZW4Kcm9sZTogaW5kZXgKbGF5ZXI6IHdpa2kKdGFnczogW10Kc3VtbWFyeTogIkVudHJ5IHBvaW50IGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIEluZGV4CgotIFtbUHVtcCBTZWFsIExlZ2FjeV1dCi0gW1tQdW1wIEJlYXJpbmcgTGVnYWN5XV0KLSBbW1B1bXAgU3BlYyBMZWdhY3ldXQotIFtbTE9HXV0K",
+      "wiki/LOG.md": "LS0tCnRpdGxlOiAiTE9HIgp0eXBlOiBsb2cKbGFuZzogZW4Kcm9sZTogbG9nCmxheWVyOiB3aWtpCnRhZ3M6IFtdCnN1bW1hcnk6ICJDaGFuZ2UgbG9nIGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIExvZwoKLSBJbml0aWFsaXplZCBsZWdhY3kgZml4dHVyZS4K",
+      "wiki/guides/pump-bearing-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgYmVhcmluZyBpbnNwZWN0aW9uIHBhZ2UgcmVmZXJlbmNpbmcgdGhlIHNlYWwgZ3VpZGUuIgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAyCmNvbXBvbmVudDogYmVhcmluZwp2YXJpYW50OiBoZWF2eV9kdXR5CmFwcGxpZXNfdG86IFBYLTIwMApyZWxhdGlvbnM6CiAgLSB0eXBlOiBzdWJfZ3VpZGUKICAgIHRhcmdldDogcGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCiAgICBub3RlOiAiUmV0dXJuIHRvIHNlYWwgcHJvY2VkdXJlIgotLS0KIyBQdW1wIEJlYXJpbmcgTGVnYWN5CgpTZWUgW1tQdW1wIFNlYWwgTGVnYWN5XV0gZmlyc3QsIHRoZW4gcmUtdmVyaWZ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dIGFmdGVyIGFsaWdubWVudC4K",
+      "wiki/guides/pump-seal-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTZWFsIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgc2VhbCByZXBhaXIgcGFnZSBjb250YWluaW5nIGRvbWFpbiBrZXlzIHdpdGhvdXQgYSBkb21haW4gc2NoZW1hLiIKYWxpYXNlczoKICAtICJTZWFsIEd1aWRlIExlZ2FjeSIKcmVsYXRlZF9lbnRpdGllczoKICAtICJQdW1wIEJlYXJpbmcgTGVnYWN5IgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAxCmNvbXBvbmVudDogbWVjaGFuaWNhbF9zZWFsCnZhcmlhbnQ6IHN0YW5kYXJkCmFwcGxpZXNfdG86CiAgLSBQWC0xMDAKICAtIFBYLTIwMApuZWdhdGl2ZV9jb25zdHJhaW50czoKICAtICJEbyBub3QgcmV1c2Ugc2NvcmVkIHNlYWwgZmFjZXMiCnJlbGF0aW9uczoKICAtIHR5cGU6IHN1Yl9ndWlkZQogICAgdGFyZ2V0OiBSRy1MRUctMDIKICAgIGNvbmRpdGlvbjogImJlYXJpbmcgcGxheSBleGNlZWRzIDAuMSBtbSIKICAgIHZpYV9jYXVzZTogc2hhZnRfcnVub3V0CiAgICBub3RlOiAiSW5zcGVjdCBiZWFyaW5nIGJlZm9yZSByZWFzc2VtYmx5IgogIC0gdHlwZTogcmVmZXJlbmNlc19zcGVjCiAgICB0YXJnZXQ6IFNQLUxFRy0wMQogICAgbm90ZTogIlRvcnF1ZSB0YWJsZSIKLS0tCiMgUHVtcCBTZWFsIExlZ2FjeQoKSW5zcGVjdCB0aGUgc2VhbCBob3VzaW5nIGFuZCBjcm9zcy1jaGVjayBbW1B1bXAgQmVhcmluZyBMZWdhY3ldXSBhbmQgW1tQdW1wIFNwZWMgTGVnYWN5XV0uCgohW1NlYWwgRGlhZ3JhbV0oaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20va2IvcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQoKIVtkaWFncmFtLnBuZ10oaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20va2IvcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQo=",
+      "wiki/specs/pump-spec-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTcGVjIExlZ2FjeSIKdHlwZTogZW50aXR5Cmxhbmc6IGVuCnJvbGU6IGVudGl0eQpsYXllcjogd2lraQpzb3VyY2Vfb2ZfdHJ1dGg6IGNhbm9uaWNhbAp0YWdzOgogIC0gcHVtcApzdW1tYXJ5OiAiTGVnYWN5IHRvcnF1ZSBhbmQgY2xlYXJhbmNlIHNwZWNpZmljYXRpb24gc2hlZXQuIgplbnRpdHlfdHlwZTogc3BlY19zaGVldAplbnRpdHlfaWQ6IFNQLUxFRy0wMQpyZWxhdGlvbnM6IFtdCi0tLQojIFB1bXAgU3BlYyBMZWdhY3kKClJlZmVyZW5jZSBzaGVldCB1c2VkIGJ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dLgo="
+    },
+    "rc": 0,
+    "stderr": "",
+    "stdout": "X19DT05UUk9MTEVEX1JPT1RfXy9jbGlfd2lraV9vbgpwYWdlc19leHBvcnRlZDogNQpsaW5rc19yZXdyaXR0ZW46IDIK"
+  },
+  "cli_lint_json": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "eyJmaW5kaW5ncyI6IFtdfQo="
+  },
+  "cli_lint_text": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": ""
+  },
+  "cli_neighbors_json": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "eyJwYWdlIjogIndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiLCAiaW5ib3VuZCI6IFt7InBhdGgiOiAicmF3L3B1bXAtbm90ZXMubWQiLCAidmlhIjogIndpa2lsaW5rIiwgImNvdW50IjogMn0sIHsicGF0aCI6ICJ3aWtpL2d1aWRlcy9wdW1wLWJlYXJpbmctbGVnYWN5Lm1kIiwgInZpYSI6ICJ3aWtpbGluayIsICJjb3VudCI6IDJ9LCB7InBhdGgiOiAid2lraS9JTkRFWC5tZCIsICJ2aWEiOiAid2lraWxpbmsiLCAiY291bnQiOiAxfSwgeyJwYXRoIjogIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsiLCAiY291bnQiOiAxfV0sICJvdXRib3VuZCI6IFt7InBhdGgiOiAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsICJ2aWEiOiAicmVsYXRlZF9lbnRpdGllcyJ9LCB7InBhdGgiOiAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifSwgeyJwYXRoIjogIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifV0sICJhbGlhc2VzIjogWyJTZWFsIEd1aWRlIExlZ2FjeSJdLCAiY2Fub25pY2FsX2lkZW50aXR5IjogInB1bXAgc2VhbCBsZWdhY3kiLCAibmV4dCI6IFsib2N0b3B1cy1rYiBpbXBhY3RlZC1wYWdlcyBcIndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWRcIiAtLXZhdWx0IFwiX19DT05UUk9MTEVEX1JPT1RfXy92YXVsdF9wbGFpblwiIC0tanNvbiJdLCAicHJvdmVuYW5jZSI6IHsibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwgInJldmlzaW9uX2lkIjogbnVsbCwgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLCAiYWNjZXNzX2xhYmVsIjogbnVsbH19Cg=="
+  },
+  "cli_neighbors_text": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "cGFnZQl3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCmNhbm9uaWNhbF9pZGVudGl0eQlwdW1wIHNlYWwgbGVnYWN5CmFsaWFzCVNlYWwgR3VpZGUgTGVnYWN5CmluYm91bmQJcmF3L3B1bXAtbm90ZXMubWQJd2lraWxpbmsJMgppbmJvdW5kCXdpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQJd2lraWxpbmsJMgppbmJvdW5kCXdpa2kvSU5ERVgubWQJd2lraWxpbmsJMQppbmJvdW5kCXdpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZAl3aWtpbGluawkxCm91dGJvdW5kCXdpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQJcmVsYXRlZF9lbnRpdGllcwpvdXRib3VuZAl3aWtpL2d1aWRlcy9wdW1wLWJlYXJpbmctbGVnYWN5Lm1kCXdpa2lsaW5rCm91dGJvdW5kCXdpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZAl3aWtpbGluawpuZXh0CW9jdG9wdXMta2IgaW1wYWN0ZWQtcGFnZXMgIndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiIC0tdmF1bHQgIl9fQ09OVFJPTExFRF9ST09UX18vdmF1bHRfcGxhaW4iIC0tanNvbgo="
+  },
+  "mcp_export_graph": {
+    "cli_rc": 0,
+    "cli_stderr": "",
+    "cli_stdout": "eyJlZGdlcyI6IFt7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6cmF3L3B1bXAtbm90ZXMubWQiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCJ9LCB7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6d2lraS9JTkRFWC5tZCIsICJ0YXJnZXQiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kIn0sIHsicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsICJzb3VyY2UiOiAicGFnZTp3aWtpL0lOREVYLm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQifSwgeyJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwgInNvdXJjZSI6ICJwYWdlOndpa2kvSU5ERVgubWQiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9zcGVjcy9wdW1wLXNwZWMtbGVnYWN5Lm1kIn0sIHsicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsICJzb3VyY2UiOiAicGFnZTp3aWtpL0lOREVYLm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvTE9HLm1kIn0sIHsicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsICJzb3VyY2UiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLWJlYXJpbmctbGVnYWN5Lm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQifSwgeyJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwgInNvdXJjZSI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCJ9LCB7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCIsICJ0YXJnZXQiOiAicGFnZTp3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQifSwgeyJyZWxhdGlvbl90eXBlIjogImFsaWFzIiwgInNvdXJjZSI6ICJhbGlhczpzZWFsZ3VpZGVsZWdhY3kiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCJ9LCB7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6d2lraS9zcGVjcy9wdW1wLXNwZWMtbGVnYWN5Lm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQifV0sICJub2RlcyI6IFt7ImFsaWFzZXMiOiBbXSwgImlkIjogInBhZ2U6QUdFTlRTLm1kIiwgImxheWVyIjogIndpa2kiLCAicm9sZSI6ICJzY2hlbWEiLCAidGl0bGUiOiAiTGVnYWN5IFZhdWx0IFNjaGVtYSIsICJ0eXBlIjogIm1ldGEifSwgeyJhbGlhc2VzIjogW10sICJpZCI6ICJwYWdlOnJhdy9wdW1wLW5vdGVzLm1kIiwgImxheWVyIjogInNvdXJjZSIsICJyb2xlIjogInJhd19zb3VyY2UiLCAidGl0bGUiOiAiUHVtcCBGaWVsZCBOb3RlcyIsICJ0eXBlIjogInJhd19zb3VyY2UifSwgeyJhbGlhc2VzIjogW10sICJpZCI6ICJwYWdlOndpa2kvSU5ERVgubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImluZGV4IiwgInRpdGxlIjogIklOREVYIiwgInR5cGUiOiAibWV0YSJ9LCB7ImFsaWFzZXMiOiBbXSwgImlkIjogInBhZ2U6d2lraS9MT0cubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImxvZyIsICJ0aXRsZSI6ICJMT0ciLCAidHlwZSI6ICJsb2cifSwgeyJhbGlhc2VzIjogW10sICJpZCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImNvbmNlcHQiLCAidGl0bGUiOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIsICJ0eXBlIjogImNvbmNlcHQifSwgeyJhbGlhc2VzIjogWyJTZWFsIEd1aWRlIExlZ2FjeSJdLCAiaWQiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kIiwgImxheWVyIjogIndpa2kiLCAicm9sZSI6ICJjb25jZXB0IiwgInRpdGxlIjogIlB1bXAgU2VhbCBMZWdhY3kiLCAidHlwZSI6ICJjb25jZXB0In0sIHsiYWxpYXNlcyI6IFtdLCAiaWQiOiAicGFnZTp3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImVudGl0eSIsICJ0aXRsZSI6ICJQdW1wIFNwZWMgTGVnYWN5IiwgInR5cGUiOiAiZW50aXR5In0sIHsiYWxpYXNlcyI6IFtdLCAiaWQiOiAiYWxpYXM6c2VhbGd1aWRlbGVnYWN5IiwgImxheWVyIjogbnVsbCwgInJvbGUiOiBudWxsLCAidGl0bGUiOiAiU2VhbCBHdWlkZSBMZWdhY3kiLCAidHlwZSI6ICJhbGlhcyJ9XSwgInByb3ZlbmFuY2UiOiB7IkFHRU5UUy5tZCI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH0sICJyYXcvcHVtcC1ub3Rlcy5tZCI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH0sICJ3aWtpL0lOREVYLm1kIjogeyJhY2Nlc3NfbGFiZWwiOiBudWxsLCAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLCAicmV2aXNpb25faWQiOiBudWxsfSwgIndpa2kvTE9HLm1kIjogeyJhY2Nlc3NfbGFiZWwiOiBudWxsLCAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLCAicmV2aXNpb25faWQiOiBudWxsfSwgIndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiOiB7ImFjY2Vzc19sYWJlbCI6IG51bGwsICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLCAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsICJyZXZpc2lvbl9pZCI6IG51bGx9LCAid2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH0sICJ3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQiOiB7ImFjY2Vzc19sYWJlbCI6IG51bGwsICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLCAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsICJyZXZpc2lvbl9pZCI6IG51bGx9fX0K",
+    "json_bytes": "eyJlZGdlcyI6IFt7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6cmF3L3B1bXAtbm90ZXMubWQiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCJ9LCB7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6d2lraS9JTkRFWC5tZCIsICJ0YXJnZXQiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kIn0sIHsicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsICJzb3VyY2UiOiAicGFnZTp3aWtpL0lOREVYLm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQifSwgeyJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwgInNvdXJjZSI6ICJwYWdlOndpa2kvSU5ERVgubWQiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9zcGVjcy9wdW1wLXNwZWMtbGVnYWN5Lm1kIn0sIHsicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsICJzb3VyY2UiOiAicGFnZTp3aWtpL0lOREVYLm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvTE9HLm1kIn0sIHsicmVsYXRpb25fdHlwZSI6ICJ3aWtpbGluayIsICJzb3VyY2UiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLWJlYXJpbmctbGVnYWN5Lm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQifSwgeyJyZWxhdGlvbl90eXBlIjogIndpa2lsaW5rIiwgInNvdXJjZSI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCJ9LCB7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCIsICJ0YXJnZXQiOiAicGFnZTp3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQifSwgeyJyZWxhdGlvbl90eXBlIjogImFsaWFzIiwgInNvdXJjZSI6ICJhbGlhczpzZWFsZ3VpZGVsZWdhY3kiLCAidGFyZ2V0IjogInBhZ2U6d2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCJ9LCB7InJlbGF0aW9uX3R5cGUiOiAid2lraWxpbmsiLCAic291cmNlIjogInBhZ2U6d2lraS9zcGVjcy9wdW1wLXNwZWMtbGVnYWN5Lm1kIiwgInRhcmdldCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQifV0sICJub2RlcyI6IFt7ImFsaWFzZXMiOiBbXSwgImlkIjogInBhZ2U6QUdFTlRTLm1kIiwgImxheWVyIjogIndpa2kiLCAicm9sZSI6ICJzY2hlbWEiLCAidGl0bGUiOiAiTGVnYWN5IFZhdWx0IFNjaGVtYSIsICJ0eXBlIjogIm1ldGEifSwgeyJhbGlhc2VzIjogW10sICJpZCI6ICJwYWdlOnJhdy9wdW1wLW5vdGVzLm1kIiwgImxheWVyIjogInNvdXJjZSIsICJyb2xlIjogInJhd19zb3VyY2UiLCAidGl0bGUiOiAiUHVtcCBGaWVsZCBOb3RlcyIsICJ0eXBlIjogInJhd19zb3VyY2UifSwgeyJhbGlhc2VzIjogW10sICJpZCI6ICJwYWdlOndpa2kvSU5ERVgubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImluZGV4IiwgInRpdGxlIjogIklOREVYIiwgInR5cGUiOiAibWV0YSJ9LCB7ImFsaWFzZXMiOiBbXSwgImlkIjogInBhZ2U6d2lraS9MT0cubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImxvZyIsICJ0aXRsZSI6ICJMT0ciLCAidHlwZSI6ICJsb2cifSwgeyJhbGlhc2VzIjogW10sICJpZCI6ICJwYWdlOndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImNvbmNlcHQiLCAidGl0bGUiOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIsICJ0eXBlIjogImNvbmNlcHQifSwgeyJhbGlhc2VzIjogWyJTZWFsIEd1aWRlIExlZ2FjeSJdLCAiaWQiOiAicGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kIiwgImxheWVyIjogIndpa2kiLCAicm9sZSI6ICJjb25jZXB0IiwgInRpdGxlIjogIlB1bXAgU2VhbCBMZWdhY3kiLCAidHlwZSI6ICJjb25jZXB0In0sIHsiYWxpYXNlcyI6IFtdLCAiaWQiOiAicGFnZTp3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQiLCAibGF5ZXIiOiAid2lraSIsICJyb2xlIjogImVudGl0eSIsICJ0aXRsZSI6ICJQdW1wIFNwZWMgTGVnYWN5IiwgInR5cGUiOiAiZW50aXR5In0sIHsiYWxpYXNlcyI6IFtdLCAiaWQiOiAiYWxpYXM6c2VhbGd1aWRlbGVnYWN5IiwgImxheWVyIjogbnVsbCwgInJvbGUiOiBudWxsLCAidGl0bGUiOiAiU2VhbCBHdWlkZSBMZWdhY3kiLCAidHlwZSI6ICJhbGlhcyJ9XSwgInByb3ZlbmFuY2UiOiB7IkFHRU5UUy5tZCI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH0sICJyYXcvcHVtcC1ub3Rlcy5tZCI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH0sICJ3aWtpL0lOREVYLm1kIjogeyJhY2Nlc3NfbGFiZWwiOiBudWxsLCAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLCAicmV2aXNpb25faWQiOiBudWxsfSwgIndpa2kvTE9HLm1kIjogeyJhY2Nlc3NfbGFiZWwiOiBudWxsLCAibGVkZ2VyX3N0YXR1cyI6ICJ1bmxlZGdlcmVkIiwgImxvZ2ljYWxfZG9jdW1lbnRfaWQiOiBudWxsLCAicmV2aXNpb25faWQiOiBudWxsfSwgIndpa2kvZ3VpZGVzL3B1bXAtYmVhcmluZy1sZWdhY3kubWQiOiB7ImFjY2Vzc19sYWJlbCI6IG51bGwsICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLCAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsICJyZXZpc2lvbl9pZCI6IG51bGx9LCAid2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZCI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH0sICJ3aWtpL3NwZWNzL3B1bXAtc3BlYy1sZWdhY3kubWQiOiB7ImFjY2Vzc19sYWJlbCI6IG51bGwsICJsZWRnZXJfc3RhdHVzIjogInVubGVkZ2VyZWQiLCAibG9naWNhbF9kb2N1bWVudF9pZCI6IG51bGwsICJyZXZpc2lvbl9pZCI6IG51bGx9fX0=",
+    "result": {
+      "edges": [
+        {
+          "relation_type": "wikilink",
+          "source": "page:raw/pump-notes.md",
+          "target": "page:wiki/guides/pump-seal-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/INDEX.md",
+          "target": "page:wiki/guides/pump-seal-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/INDEX.md",
+          "target": "page:wiki/guides/pump-bearing-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/INDEX.md",
+          "target": "page:wiki/specs/pump-spec-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/INDEX.md",
+          "target": "page:wiki/LOG.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/guides/pump-bearing-legacy.md",
+          "target": "page:wiki/guides/pump-seal-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/guides/pump-seal-legacy.md",
+          "target": "page:wiki/guides/pump-bearing-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/guides/pump-seal-legacy.md",
+          "target": "page:wiki/specs/pump-spec-legacy.md"
+        },
+        {
+          "relation_type": "alias",
+          "source": "alias:sealguidelegacy",
+          "target": "page:wiki/guides/pump-seal-legacy.md"
+        },
+        {
+          "relation_type": "wikilink",
+          "source": "page:wiki/specs/pump-spec-legacy.md",
+          "target": "page:wiki/guides/pump-seal-legacy.md"
+        }
+      ],
+      "nodes": [
+        {
+          "aliases": [],
+          "id": "page:AGENTS.md",
+          "layer": "wiki",
+          "role": "schema",
+          "title": "Legacy Vault Schema",
+          "type": "meta"
+        },
+        {
+          "aliases": [],
+          "id": "page:raw/pump-notes.md",
+          "layer": "source",
+          "role": "raw_source",
+          "title": "Pump Field Notes",
+          "type": "raw_source"
+        },
+        {
+          "aliases": [],
+          "id": "page:wiki/INDEX.md",
+          "layer": "wiki",
+          "role": "index",
+          "title": "INDEX",
+          "type": "meta"
+        },
+        {
+          "aliases": [],
+          "id": "page:wiki/LOG.md",
+          "layer": "wiki",
+          "role": "log",
+          "title": "LOG",
+          "type": "log"
+        },
+        {
+          "aliases": [],
+          "id": "page:wiki/guides/pump-bearing-legacy.md",
+          "layer": "wiki",
+          "role": "concept",
+          "title": "Pump Bearing Legacy",
+          "type": "concept"
+        },
+        {
+          "aliases": [
+            "Seal Guide Legacy"
+          ],
+          "id": "page:wiki/guides/pump-seal-legacy.md",
+          "layer": "wiki",
+          "role": "concept",
+          "title": "Pump Seal Legacy",
+          "type": "concept"
+        },
+        {
+          "aliases": [],
+          "id": "page:wiki/specs/pump-spec-legacy.md",
+          "layer": "wiki",
+          "role": "entity",
+          "title": "Pump Spec Legacy",
+          "type": "entity"
+        },
+        {
+          "aliases": [],
+          "id": "alias:sealguidelegacy",
+          "layer": null,
+          "role": null,
+          "title": "Seal Guide Legacy",
+          "type": "alias"
+        }
+      ],
+      "provenance": {
+        "AGENTS.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        },
+        "raw/pump-notes.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        },
+        "wiki/INDEX.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        },
+        "wiki/LOG.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        },
+        "wiki/guides/pump-bearing-legacy.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        },
+        "wiki/guides/pump-seal-legacy.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        },
+        "wiki/specs/pump-spec-legacy.md": {
+          "access_label": null,
+          "ledger_status": "unledgered",
+          "logical_document_id": null,
+          "revision_id": null
+        }
+      }
+    }
+  },
+  "mcp_export_wiki_off": {
+    "cli_files": {
+      "wiki/INDEX.md": "LS0tCnRpdGxlOiAiSU5ERVgiCnR5cGU6IG1ldGEKbGFuZzogZW4Kcm9sZTogaW5kZXgKbGF5ZXI6IHdpa2kKdGFnczogW10Kc3VtbWFyeTogIkVudHJ5IHBvaW50IGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIEluZGV4CgotIFtbUHVtcCBTZWFsIExlZ2FjeV1dCi0gW1tQdW1wIEJlYXJpbmcgTGVnYWN5XV0KLSBbW1B1bXAgU3BlYyBMZWdhY3ldXQotIFtbTE9HXV0K",
+      "wiki/LOG.md": "LS0tCnRpdGxlOiAiTE9HIgp0eXBlOiBsb2cKbGFuZzogZW4Kcm9sZTogbG9nCmxheWVyOiB3aWtpCnRhZ3M6IFtdCnN1bW1hcnk6ICJDaGFuZ2UgbG9nIGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIExvZwoKLSBJbml0aWFsaXplZCBsZWdhY3kgZml4dHVyZS4K",
+      "wiki/guides/pump-bearing-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgYmVhcmluZyBpbnNwZWN0aW9uIHBhZ2UgcmVmZXJlbmNpbmcgdGhlIHNlYWwgZ3VpZGUuIgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAyCmNvbXBvbmVudDogYmVhcmluZwp2YXJpYW50OiBoZWF2eV9kdXR5CmFwcGxpZXNfdG86IFBYLTIwMApyZWxhdGlvbnM6CiAgLSB0eXBlOiBzdWJfZ3VpZGUKICAgIHRhcmdldDogcGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCiAgICBub3RlOiAiUmV0dXJuIHRvIHNlYWwgcHJvY2VkdXJlIgotLS0KIyBQdW1wIEJlYXJpbmcgTGVnYWN5CgpTZWUgW1tQdW1wIFNlYWwgTGVnYWN5XV0gZmlyc3QsIHRoZW4gcmUtdmVyaWZ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dIGFmdGVyIGFsaWdubWVudC4K",
+      "wiki/guides/pump-seal-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTZWFsIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgc2VhbCByZXBhaXIgcGFnZSBjb250YWluaW5nIGRvbWFpbiBrZXlzIHdpdGhvdXQgYSBkb21haW4gc2NoZW1hLiIKYWxpYXNlczoKICAtICJTZWFsIEd1aWRlIExlZ2FjeSIKcmVsYXRlZF9lbnRpdGllczoKICAtICJQdW1wIEJlYXJpbmcgTGVnYWN5IgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAxCmNvbXBvbmVudDogbWVjaGFuaWNhbF9zZWFsCnZhcmlhbnQ6IHN0YW5kYXJkCmFwcGxpZXNfdG86CiAgLSBQWC0xMDAKICAtIFBYLTIwMApuZWdhdGl2ZV9jb25zdHJhaW50czoKICAtICJEbyBub3QgcmV1c2Ugc2NvcmVkIHNlYWwgZmFjZXMiCnJlbGF0aW9uczoKICAtIHR5cGU6IHN1Yl9ndWlkZQogICAgdGFyZ2V0OiBSRy1MRUctMDIKICAgIGNvbmRpdGlvbjogImJlYXJpbmcgcGxheSBleGNlZWRzIDAuMSBtbSIKICAgIHZpYV9jYXVzZTogc2hhZnRfcnVub3V0CiAgICBub3RlOiAiSW5zcGVjdCBiZWFyaW5nIGJlZm9yZSByZWFzc2VtYmx5IgogIC0gdHlwZTogcmVmZXJlbmNlc19zcGVjCiAgICB0YXJnZXQ6IFNQLUxFRy0wMQogICAgbm90ZTogIlRvcnF1ZSB0YWJsZSIKLS0tCiMgUHVtcCBTZWFsIExlZ2FjeQoKSW5zcGVjdCB0aGUgc2VhbCBob3VzaW5nIGFuZCBjcm9zcy1jaGVjayBbW1B1bXAgQmVhcmluZyBMZWdhY3ldXSBhbmQgW1tQdW1wIFNwZWMgTGVnYWN5XV0uCgohW1NlYWwgRGlhZ3JhbV0oLi4vLi4vcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQoKIVtbZGlhZ3JhbS5wbmddXQo=",
+      "wiki/specs/pump-spec-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTcGVjIExlZ2FjeSIKdHlwZTogZW50aXR5Cmxhbmc6IGVuCnJvbGU6IGVudGl0eQpsYXllcjogd2lraQpzb3VyY2Vfb2ZfdHJ1dGg6IGNhbm9uaWNhbAp0YWdzOgogIC0gcHVtcApzdW1tYXJ5OiAiTGVnYWN5IHRvcnF1ZSBhbmQgY2xlYXJhbmNlIHNwZWNpZmljYXRpb24gc2hlZXQuIgplbnRpdHlfdHlwZTogc3BlY19zaGVldAplbnRpdHlfaWQ6IFNQLUxFRy0wMQpyZWxhdGlvbnM6IFtdCi0tLQojIFB1bXAgU3BlYyBMZWdhY3kKClJlZmVyZW5jZSBzaGVldCB1c2VkIGJ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dLgo="
+    },
+    "cli_rc": 0,
+    "cli_stderr": "",
+    "cli_stdout": "eyJhc3NldF9iYXNlX3VybCI6IG51bGwsICJsaW5rc19yZXdyaXR0ZW4iOiAwLCAibm90ZSI6ICJleHBvcnQuYXNzZXRfYmFzZV91cmwgaXMgbm90IHNldDsgcmVsYXRpdmUgaW1hZ2UgbGlua3Mgd2VyZSBjb3BpZWQgYnl0ZS1pZGVudGljYWxseSBhbmQgaW1hZ2VzIHdpbGwgbm90IHJlbmRlciBpbiBkb3duc3RyZWFtIHRvb2xzIChzdWNoIGFzIERpZnkpLiIsICJvdXRfZGlyIjogIl9fQ09OVFJPTExFRF9ST09UX18vbWNwX2NsaV93aWtpX29mZiIsICJwYWdlc19leHBvcnRlZCI6IDUsICJ3YXJuaW5ncyI6IFtdfQo=",
+    "files": {
+      "wiki/INDEX.md": "LS0tCnRpdGxlOiAiSU5ERVgiCnR5cGU6IG1ldGEKbGFuZzogZW4Kcm9sZTogaW5kZXgKbGF5ZXI6IHdpa2kKdGFnczogW10Kc3VtbWFyeTogIkVudHJ5IHBvaW50IGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIEluZGV4CgotIFtbUHVtcCBTZWFsIExlZ2FjeV1dCi0gW1tQdW1wIEJlYXJpbmcgTGVnYWN5XV0KLSBbW1B1bXAgU3BlYyBMZWdhY3ldXQotIFtbTE9HXV0K",
+      "wiki/LOG.md": "LS0tCnRpdGxlOiAiTE9HIgp0eXBlOiBsb2cKbGFuZzogZW4Kcm9sZTogbG9nCmxheWVyOiB3aWtpCnRhZ3M6IFtdCnN1bW1hcnk6ICJDaGFuZ2UgbG9nIGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIExvZwoKLSBJbml0aWFsaXplZCBsZWdhY3kgZml4dHVyZS4K",
+      "wiki/guides/pump-bearing-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgYmVhcmluZyBpbnNwZWN0aW9uIHBhZ2UgcmVmZXJlbmNpbmcgdGhlIHNlYWwgZ3VpZGUuIgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAyCmNvbXBvbmVudDogYmVhcmluZwp2YXJpYW50OiBoZWF2eV9kdXR5CmFwcGxpZXNfdG86IFBYLTIwMApyZWxhdGlvbnM6CiAgLSB0eXBlOiBzdWJfZ3VpZGUKICAgIHRhcmdldDogcGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCiAgICBub3RlOiAiUmV0dXJuIHRvIHNlYWwgcHJvY2VkdXJlIgotLS0KIyBQdW1wIEJlYXJpbmcgTGVnYWN5CgpTZWUgW1tQdW1wIFNlYWwgTGVnYWN5XV0gZmlyc3QsIHRoZW4gcmUtdmVyaWZ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dIGFmdGVyIGFsaWdubWVudC4K",
+      "wiki/guides/pump-seal-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTZWFsIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgc2VhbCByZXBhaXIgcGFnZSBjb250YWluaW5nIGRvbWFpbiBrZXlzIHdpdGhvdXQgYSBkb21haW4gc2NoZW1hLiIKYWxpYXNlczoKICAtICJTZWFsIEd1aWRlIExlZ2FjeSIKcmVsYXRlZF9lbnRpdGllczoKICAtICJQdW1wIEJlYXJpbmcgTGVnYWN5IgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAxCmNvbXBvbmVudDogbWVjaGFuaWNhbF9zZWFsCnZhcmlhbnQ6IHN0YW5kYXJkCmFwcGxpZXNfdG86CiAgLSBQWC0xMDAKICAtIFBYLTIwMApuZWdhdGl2ZV9jb25zdHJhaW50czoKICAtICJEbyBub3QgcmV1c2Ugc2NvcmVkIHNlYWwgZmFjZXMiCnJlbGF0aW9uczoKICAtIHR5cGU6IHN1Yl9ndWlkZQogICAgdGFyZ2V0OiBSRy1MRUctMDIKICAgIGNvbmRpdGlvbjogImJlYXJpbmcgcGxheSBleGNlZWRzIDAuMSBtbSIKICAgIHZpYV9jYXVzZTogc2hhZnRfcnVub3V0CiAgICBub3RlOiAiSW5zcGVjdCBiZWFyaW5nIGJlZm9yZSByZWFzc2VtYmx5IgogIC0gdHlwZTogcmVmZXJlbmNlc19zcGVjCiAgICB0YXJnZXQ6IFNQLUxFRy0wMQogICAgbm90ZTogIlRvcnF1ZSB0YWJsZSIKLS0tCiMgUHVtcCBTZWFsIExlZ2FjeQoKSW5zcGVjdCB0aGUgc2VhbCBob3VzaW5nIGFuZCBjcm9zcy1jaGVjayBbW1B1bXAgQmVhcmluZyBMZWdhY3ldXSBhbmQgW1tQdW1wIFNwZWMgTGVnYWN5XV0uCgohW1NlYWwgRGlhZ3JhbV0oLi4vLi4vcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQoKIVtbZGlhZ3JhbS5wbmddXQo=",
+      "wiki/specs/pump-spec-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTcGVjIExlZ2FjeSIKdHlwZTogZW50aXR5Cmxhbmc6IGVuCnJvbGU6IGVudGl0eQpsYXllcjogd2lraQpzb3VyY2Vfb2ZfdHJ1dGg6IGNhbm9uaWNhbAp0YWdzOgogIC0gcHVtcApzdW1tYXJ5OiAiTGVnYWN5IHRvcnF1ZSBhbmQgY2xlYXJhbmNlIHNwZWNpZmljYXRpb24gc2hlZXQuIgplbnRpdHlfdHlwZTogc3BlY19zaGVldAplbnRpdHlfaWQ6IFNQLUxFRy0wMQpyZWxhdGlvbnM6IFtdCi0tLQojIFB1bXAgU3BlYyBMZWdhY3kKClJlZmVyZW5jZSBzaGVldCB1c2VkIGJ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dLgo="
+    },
+    "json_bytes": "eyJhc3NldF9iYXNlX3VybCI6IG51bGwsICJsaW5rc19yZXdyaXR0ZW4iOiAwLCAibm90ZSI6ICJleHBvcnQuYXNzZXRfYmFzZV91cmwgaXMgbm90IHNldDsgcmVsYXRpdmUgaW1hZ2UgbGlua3Mgd2VyZSBjb3BpZWQgYnl0ZS1pZGVudGljYWxseSBhbmQgaW1hZ2VzIHdpbGwgbm90IHJlbmRlciBpbiBkb3duc3RyZWFtIHRvb2xzIChzdWNoIGFzIERpZnkpLiIsICJvdXRfZGlyIjogIl9fQ09OVFJPTExFRF9ST09UX18vbWNwX3dpa2lfb2ZmIiwgInBhZ2VzX2V4cG9ydGVkIjogNSwgIndhcm5pbmdzIjogW119",
+    "result": {
+      "asset_base_url": null,
+      "links_rewritten": 0,
+      "note": "export.asset_base_url is not set; relative image links were copied byte-identically and images will not render in downstream tools (such as Dify).",
+      "out_dir": "__CONTROLLED_ROOT__/mcp_wiki_off",
+      "pages_exported": 5,
+      "warnings": []
+    }
+  },
+  "mcp_export_wiki_on": {
+    "cli_files": {
+      "wiki/INDEX.md": "LS0tCnRpdGxlOiAiSU5ERVgiCnR5cGU6IG1ldGEKbGFuZzogZW4Kcm9sZTogaW5kZXgKbGF5ZXI6IHdpa2kKdGFnczogW10Kc3VtbWFyeTogIkVudHJ5IHBvaW50IGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIEluZGV4CgotIFtbUHVtcCBTZWFsIExlZ2FjeV1dCi0gW1tQdW1wIEJlYXJpbmcgTGVnYWN5XV0KLSBbW1B1bXAgU3BlYyBMZWdhY3ldXQotIFtbTE9HXV0K",
+      "wiki/LOG.md": "LS0tCnRpdGxlOiAiTE9HIgp0eXBlOiBsb2cKbGFuZzogZW4Kcm9sZTogbG9nCmxheWVyOiB3aWtpCnRhZ3M6IFtdCnN1bW1hcnk6ICJDaGFuZ2UgbG9nIGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIExvZwoKLSBJbml0aWFsaXplZCBsZWdhY3kgZml4dHVyZS4K",
+      "wiki/guides/pump-bearing-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgYmVhcmluZyBpbnNwZWN0aW9uIHBhZ2UgcmVmZXJlbmNpbmcgdGhlIHNlYWwgZ3VpZGUuIgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAyCmNvbXBvbmVudDogYmVhcmluZwp2YXJpYW50OiBoZWF2eV9kdXR5CmFwcGxpZXNfdG86IFBYLTIwMApyZWxhdGlvbnM6CiAgLSB0eXBlOiBzdWJfZ3VpZGUKICAgIHRhcmdldDogcGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCiAgICBub3RlOiAiUmV0dXJuIHRvIHNlYWwgcHJvY2VkdXJlIgotLS0KIyBQdW1wIEJlYXJpbmcgTGVnYWN5CgpTZWUgW1tQdW1wIFNlYWwgTGVnYWN5XV0gZmlyc3QsIHRoZW4gcmUtdmVyaWZ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dIGFmdGVyIGFsaWdubWVudC4K",
+      "wiki/guides/pump-seal-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTZWFsIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgc2VhbCByZXBhaXIgcGFnZSBjb250YWluaW5nIGRvbWFpbiBrZXlzIHdpdGhvdXQgYSBkb21haW4gc2NoZW1hLiIKYWxpYXNlczoKICAtICJTZWFsIEd1aWRlIExlZ2FjeSIKcmVsYXRlZF9lbnRpdGllczoKICAtICJQdW1wIEJlYXJpbmcgTGVnYWN5IgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAxCmNvbXBvbmVudDogbWVjaGFuaWNhbF9zZWFsCnZhcmlhbnQ6IHN0YW5kYXJkCmFwcGxpZXNfdG86CiAgLSBQWC0xMDAKICAtIFBYLTIwMApuZWdhdGl2ZV9jb25zdHJhaW50czoKICAtICJEbyBub3QgcmV1c2Ugc2NvcmVkIHNlYWwgZmFjZXMiCnJlbGF0aW9uczoKICAtIHR5cGU6IHN1Yl9ndWlkZQogICAgdGFyZ2V0OiBSRy1MRUctMDIKICAgIGNvbmRpdGlvbjogImJlYXJpbmcgcGxheSBleGNlZWRzIDAuMSBtbSIKICAgIHZpYV9jYXVzZTogc2hhZnRfcnVub3V0CiAgICBub3RlOiAiSW5zcGVjdCBiZWFyaW5nIGJlZm9yZSByZWFzc2VtYmx5IgogIC0gdHlwZTogcmVmZXJlbmNlc19zcGVjCiAgICB0YXJnZXQ6IFNQLUxFRy0wMQogICAgbm90ZTogIlRvcnF1ZSB0YWJsZSIKLS0tCiMgUHVtcCBTZWFsIExlZ2FjeQoKSW5zcGVjdCB0aGUgc2VhbCBob3VzaW5nIGFuZCBjcm9zcy1jaGVjayBbW1B1bXAgQmVhcmluZyBMZWdhY3ldXSBhbmQgW1tQdW1wIFNwZWMgTGVnYWN5XV0uCgohW1NlYWwgRGlhZ3JhbV0oaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20va2IvcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQoKIVtkaWFncmFtLnBuZ10oaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20va2IvcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQo=",
+      "wiki/specs/pump-spec-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTcGVjIExlZ2FjeSIKdHlwZTogZW50aXR5Cmxhbmc6IGVuCnJvbGU6IGVudGl0eQpsYXllcjogd2lraQpzb3VyY2Vfb2ZfdHJ1dGg6IGNhbm9uaWNhbAp0YWdzOgogIC0gcHVtcApzdW1tYXJ5OiAiTGVnYWN5IHRvcnF1ZSBhbmQgY2xlYXJhbmNlIHNwZWNpZmljYXRpb24gc2hlZXQuIgplbnRpdHlfdHlwZTogc3BlY19zaGVldAplbnRpdHlfaWQ6IFNQLUxFRy0wMQpyZWxhdGlvbnM6IFtdCi0tLQojIFB1bXAgU3BlYyBMZWdhY3kKClJlZmVyZW5jZSBzaGVldCB1c2VkIGJ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dLgo="
+    },
+    "cli_rc": 0,
+    "cli_stderr": "",
+    "cli_stdout": "eyJhc3NldF9iYXNlX3VybCI6ICJodHRwczovL2Nkbi5leGFtcGxlLmNvbS9rYiIsICJsaW5rc19yZXdyaXR0ZW4iOiAyLCAibm90ZSI6IG51bGwsICJvdXRfZGlyIjogIl9fQ09OVFJPTExFRF9ST09UX18vbWNwX2NsaV93aWtpX29uIiwgInBhZ2VzX2V4cG9ydGVkIjogNSwgIndhcm5pbmdzIjogW119Cg==",
+    "files": {
+      "wiki/INDEX.md": "LS0tCnRpdGxlOiAiSU5ERVgiCnR5cGU6IG1ldGEKbGFuZzogZW4Kcm9sZTogaW5kZXgKbGF5ZXI6IHdpa2kKdGFnczogW10Kc3VtbWFyeTogIkVudHJ5IHBvaW50IGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIEluZGV4CgotIFtbUHVtcCBTZWFsIExlZ2FjeV1dCi0gW1tQdW1wIEJlYXJpbmcgTGVnYWN5XV0KLSBbW1B1bXAgU3BlYyBMZWdhY3ldXQotIFtbTE9HXV0K",
+      "wiki/LOG.md": "LS0tCnRpdGxlOiAiTE9HIgp0eXBlOiBsb2cKbGFuZzogZW4Kcm9sZTogbG9nCmxheWVyOiB3aWtpCnRhZ3M6IFtdCnN1bW1hcnk6ICJDaGFuZ2UgbG9nIGZvciB0aGUgbGVnYWN5IGNvbXBhdGliaWxpdHkgZml4dHVyZSB2YXVsdC4iCi0tLQojIExvZwoKLSBJbml0aWFsaXplZCBsZWdhY3kgZml4dHVyZS4K",
+      "wiki/guides/pump-bearing-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBCZWFyaW5nIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgYmVhcmluZyBpbnNwZWN0aW9uIHBhZ2UgcmVmZXJlbmNpbmcgdGhlIHNlYWwgZ3VpZGUuIgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAyCmNvbXBvbmVudDogYmVhcmluZwp2YXJpYW50OiBoZWF2eV9kdXR5CmFwcGxpZXNfdG86IFBYLTIwMApyZWxhdGlvbnM6CiAgLSB0eXBlOiBzdWJfZ3VpZGUKICAgIHRhcmdldDogcGFnZTp3aWtpL2d1aWRlcy9wdW1wLXNlYWwtbGVnYWN5Lm1kCiAgICBub3RlOiAiUmV0dXJuIHRvIHNlYWwgcHJvY2VkdXJlIgotLS0KIyBQdW1wIEJlYXJpbmcgTGVnYWN5CgpTZWUgW1tQdW1wIFNlYWwgTGVnYWN5XV0gZmlyc3QsIHRoZW4gcmUtdmVyaWZ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dIGFmdGVyIGFsaWdubWVudC4K",
+      "wiki/guides/pump-seal-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTZWFsIExlZ2FjeSIKdHlwZTogY29uY2VwdApsYW5nOiBlbgpyb2xlOiBjb25jZXB0CmxheWVyOiB3aWtpCnNvdXJjZV9vZl90cnV0aDogY2Fub25pY2FsCnRhZ3M6CiAgLSBwdW1wCnN1bW1hcnk6ICJMZWdhY3kgc2VhbCByZXBhaXIgcGFnZSBjb250YWluaW5nIGRvbWFpbiBrZXlzIHdpdGhvdXQgYSBkb21haW4gc2NoZW1hLiIKYWxpYXNlczoKICAtICJTZWFsIEd1aWRlIExlZ2FjeSIKcmVsYXRlZF9lbnRpdGllczoKICAtICJQdW1wIEJlYXJpbmcgTGVnYWN5IgplbnRpdHlfdHlwZTogcmVwYWlyX2d1aWRlCmVudGl0eV9pZDogUkctTEVHLTAxCmNvbXBvbmVudDogbWVjaGFuaWNhbF9zZWFsCnZhcmlhbnQ6IHN0YW5kYXJkCmFwcGxpZXNfdG86CiAgLSBQWC0xMDAKICAtIFBYLTIwMApuZWdhdGl2ZV9jb25zdHJhaW50czoKICAtICJEbyBub3QgcmV1c2Ugc2NvcmVkIHNlYWwgZmFjZXMiCnJlbGF0aW9uczoKICAtIHR5cGU6IHN1Yl9ndWlkZQogICAgdGFyZ2V0OiBSRy1MRUctMDIKICAgIGNvbmRpdGlvbjogImJlYXJpbmcgcGxheSBleGNlZWRzIDAuMSBtbSIKICAgIHZpYV9jYXVzZTogc2hhZnRfcnVub3V0CiAgICBub3RlOiAiSW5zcGVjdCBiZWFyaW5nIGJlZm9yZSByZWFzc2VtYmx5IgogIC0gdHlwZTogcmVmZXJlbmNlc19zcGVjCiAgICB0YXJnZXQ6IFNQLUxFRy0wMQogICAgbm90ZTogIlRvcnF1ZSB0YWJsZSIKLS0tCiMgUHVtcCBTZWFsIExlZ2FjeQoKSW5zcGVjdCB0aGUgc2VhbCBob3VzaW5nIGFuZCBjcm9zcy1jaGVjayBbW1B1bXAgQmVhcmluZyBMZWdhY3ldXSBhbmQgW1tQdW1wIFNwZWMgTGVnYWN5XV0uCgohW1NlYWwgRGlhZ3JhbV0oaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20va2IvcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQoKIVtkaWFncmFtLnBuZ10oaHR0cHM6Ly9jZG4uZXhhbXBsZS5jb20va2IvcmF3L2Fzc2V0cy9zZWFsL2RpYWdyYW0ucG5nKQo=",
+      "wiki/specs/pump-spec-legacy.md": "LS0tCnRpdGxlOiAiUHVtcCBTcGVjIExlZ2FjeSIKdHlwZTogZW50aXR5Cmxhbmc6IGVuCnJvbGU6IGVudGl0eQpsYXllcjogd2lraQpzb3VyY2Vfb2ZfdHJ1dGg6IGNhbm9uaWNhbAp0YWdzOgogIC0gcHVtcApzdW1tYXJ5OiAiTGVnYWN5IHRvcnF1ZSBhbmQgY2xlYXJhbmNlIHNwZWNpZmljYXRpb24gc2hlZXQuIgplbnRpdHlfdHlwZTogc3BlY19zaGVldAplbnRpdHlfaWQ6IFNQLUxFRy0wMQpyZWxhdGlvbnM6IFtdCi0tLQojIFB1bXAgU3BlYyBMZWdhY3kKClJlZmVyZW5jZSBzaGVldCB1c2VkIGJ5IFtbUHVtcCBTZWFsIExlZ2FjeV1dLgo="
+    },
+    "json_bytes": "eyJhc3NldF9iYXNlX3VybCI6ICJodHRwczovL2Nkbi5leGFtcGxlLmNvbS9rYiIsICJsaW5rc19yZXdyaXR0ZW4iOiAyLCAibm90ZSI6IG51bGwsICJvdXRfZGlyIjogIl9fQ09OVFJPTExFRF9ST09UX18vbWNwX3dpa2lfb24iLCAicGFnZXNfZXhwb3J0ZWQiOiA1LCAid2FybmluZ3MiOiBbXX0=",
+    "result": {
+      "asset_base_url": "https://cdn.example.com/kb",
+      "links_rewritten": 2,
+      "note": null,
+      "out_dir": "__CONTROLLED_ROOT__/mcp_wiki_on",
+      "pages_exported": 5,
+      "warnings": []
+    }
+  },
+  "mcp_neighbors": {
+    "cli_rc": 0,
+    "cli_stderr": "",
+    "cli_stdout": "eyJhbGlhc2VzIjogWyJTZWFsIEd1aWRlIExlZ2FjeSJdLCAiY2Fub25pY2FsX2lkZW50aXR5IjogInB1bXAgc2VhbCBsZWdhY3kiLCAiaW5ib3VuZCI6IFt7ImNvdW50IjogMiwgInBhdGgiOiAicmF3L3B1bXAtbm90ZXMubWQiLCAidmlhIjogIndpa2lsaW5rIn0sIHsiY291bnQiOiAyLCAicGF0aCI6ICJ3aWtpL2d1aWRlcy9wdW1wLWJlYXJpbmctbGVnYWN5Lm1kIiwgInZpYSI6ICJ3aWtpbGluayJ9LCB7ImNvdW50IjogMSwgInBhdGgiOiAid2lraS9JTkRFWC5tZCIsICJ2aWEiOiAid2lraWxpbmsifSwgeyJjb3VudCI6IDEsICJwYXRoIjogIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifV0sICJuZXh0IjogWyJvY3RvcHVzLWtiIGltcGFjdGVkLXBhZ2VzIFwid2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZFwiIC0tdmF1bHQgXCJfX0NPTlRST0xMRURfUk9PVF9fL3ZhdWx0X3BsYWluXCIgLS1qc29uIl0sICJvdXRib3VuZCI6IFt7InBhdGgiOiAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsICJ2aWEiOiAicmVsYXRlZF9lbnRpdGllcyJ9LCB7InBhdGgiOiAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifSwgeyJwYXRoIjogIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifV0sICJwYWdlIjogIndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiLCAicHJvdmVuYW5jZSI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH19Cg==",
+    "json_bytes": "eyJhbGlhc2VzIjogWyJTZWFsIEd1aWRlIExlZ2FjeSJdLCAiY2Fub25pY2FsX2lkZW50aXR5IjogInB1bXAgc2VhbCBsZWdhY3kiLCAiaW5ib3VuZCI6IFt7ImNvdW50IjogMiwgInBhdGgiOiAicmF3L3B1bXAtbm90ZXMubWQiLCAidmlhIjogIndpa2lsaW5rIn0sIHsiY291bnQiOiAyLCAicGF0aCI6ICJ3aWtpL2d1aWRlcy9wdW1wLWJlYXJpbmctbGVnYWN5Lm1kIiwgInZpYSI6ICJ3aWtpbGluayJ9LCB7ImNvdW50IjogMSwgInBhdGgiOiAid2lraS9JTkRFWC5tZCIsICJ2aWEiOiAid2lraWxpbmsifSwgeyJjb3VudCI6IDEsICJwYXRoIjogIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifV0sICJuZXh0IjogWyJvY3RvcHVzLWtiIGltcGFjdGVkLXBhZ2VzIFwid2lraS9ndWlkZXMvcHVtcC1zZWFsLWxlZ2FjeS5tZFwiIC0tdmF1bHQgXCJfX0NPTlRST0xMRURfUk9PVF9fL3ZhdWx0X3BsYWluXCIgLS1qc29uIl0sICJvdXRib3VuZCI6IFt7InBhdGgiOiAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsICJ2aWEiOiAicmVsYXRlZF9lbnRpdGllcyJ9LCB7InBhdGgiOiAid2lraS9ndWlkZXMvcHVtcC1iZWFyaW5nLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifSwgeyJwYXRoIjogIndpa2kvc3BlY3MvcHVtcC1zcGVjLWxlZ2FjeS5tZCIsICJ2aWEiOiAid2lraWxpbmsifV0sICJwYWdlIjogIndpa2kvZ3VpZGVzL3B1bXAtc2VhbC1sZWdhY3kubWQiLCAicHJvdmVuYW5jZSI6IHsiYWNjZXNzX2xhYmVsIjogbnVsbCwgImxlZGdlcl9zdGF0dXMiOiAidW5sZWRnZXJlZCIsICJsb2dpY2FsX2RvY3VtZW50X2lkIjogbnVsbCwgInJldmlzaW9uX2lkIjogbnVsbH19",
+    "result": {
+      "aliases": [
+        "Seal Guide Legacy"
+      ],
+      "canonical_identity": "pump seal legacy",
+      "inbound": [
+        {
+          "count": 2,
+          "path": "raw/pump-notes.md",
+          "via": "wikilink"
+        },
+        {
+          "count": 2,
+          "path": "wiki/guides/pump-bearing-legacy.md",
+          "via": "wikilink"
+        },
+        {
+          "count": 1,
+          "path": "wiki/INDEX.md",
+          "via": "wikilink"
+        },
+        {
+          "count": 1,
+          "path": "wiki/specs/pump-spec-legacy.md",
+          "via": "wikilink"
+        }
+      ],
+      "next": [
+        "octopus-kb impacted-pages \"wiki/guides/pump-seal-legacy.md\" --vault \"__CONTROLLED_ROOT__/vault_plain\" --json"
+      ],
+      "outbound": [
+        {
+          "path": "wiki/guides/pump-bearing-legacy.md",
+          "via": "related_entities"
+        },
+        {
+          "path": "wiki/guides/pump-bearing-legacy.md",
+          "via": "wikilink"
+        },
+        {
+          "path": "wiki/specs/pump-spec-legacy.md",
+          "via": "wikilink"
+        }
+      ],
+      "page": "wiki/guides/pump-seal-legacy.md",
+      "provenance": {
+        "access_label": null,
+        "ledger_status": "unledgered",
+        "logical_document_id": null,
+        "revision_id": null
+      }
+    }
+  }
+}
