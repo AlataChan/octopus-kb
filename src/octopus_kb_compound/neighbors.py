@@ -5,6 +5,11 @@ from pathlib import Path
 
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.canonical import _canonical_key
+from octopus_kb_compound.domain_index import (
+    build_domain_index,
+    domain_neighbor_entries,
+    load_domain_schema,
+)
 from octopus_kb_compound.links import (
     PageLinkIndex,
     build_page_link_index,
@@ -42,6 +47,7 @@ def compute_neighbors(page_rel_path: str | Path, vault: Path | str) -> Neighbors
     root = resolve_vault(vault)
     resolved_page = require_inside(root, page_rel_path)
     normalized_path = resolved_page.relative_to(root).as_posix()
+    domain_schema = load_domain_schema(root)
 
     store = ObsidianStore(root)
     pages = store.list_page_records()
@@ -53,6 +59,11 @@ def compute_neighbors(page_rel_path: str | Path, vault: Path | str) -> Neighbors
 
     inbound = _inbound_neighbors(pages, target, page_index)
     outbound = _outbound_neighbors(target, page_index)
+    if domain_schema is not None:
+        domain_index = build_domain_index(pages, domain_schema)
+        rel_inbound, rel_outbound = domain_neighbor_entries(target.path, domain_index)
+        inbound = inbound + rel_inbound
+        outbound = outbound + rel_outbound
     return NeighborsResult(
         page=target.path,
         inbound=inbound,

@@ -1,0 +1,623 @@
+"""Step 1.3 tests: export-graph typed edges & node projection, neighbors relation rows,
+CLI/MCP parity, conditional neighbors schema, rollback at all 4 positions, and §3.1.3 error handling."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import importlib.resources as resources
+import json
+import sys
+import types
+from pathlib import Path
+
+import jsonschema
+import pytest
+
+import octopus_kb_compound.export as export_mod
+from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
+from octopus_kb_compound.cli import main as cli_main
+from octopus_kb_compound.domain_index import DomainSchemaError
+from octopus_kb_compound.export import export_graph_artifacts
+from octopus_kb_compound.neighbors import compute_neighbors
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MCP_ROOT = REPO_ROOT / "mcp"
+if str(MCP_ROOT) not in sys.path:
+    sys.path.insert(0, str(MCP_ROOT))
+
+from octopus_kb_mcp import cli as mcp_cli  # noqa: E402
+from octopus_kb_mcp import tools as mcp_tools  # noqa: E402
+
+SCHEMA_YAML = """\
+version: 1
+domain: pump_service
+
+entity_types:
+  fault_code:
+    required_fields: [applies_to]
+  repair_guide:
+    required_fields: [component, fault_mode]
+    field_types: { fault_mode: str, has_diagram: bool, torque_nm: float }
+  spec_sheet: {}
+
+relation_types:
+  maps_to:         { from: [fault_code],   to: [repair_guide], dangling: error }
+  sub_guide:       { from: [repair_guide], to: [repair_guide], dangling: error }
+  references_spec: { from: [repair_guide], to: [spec_sheet],   dangling: warning }
+
+governance_checks:
+  distinct_variant: { entity_types: [repair_guide], key_field: fault_mode }
+  min_title_chars: 4
+"""
+
+
+def _seed_dirty_vault(vault: Path) -> None:
+    """Vault containing valid relations, same-key different notes, exact duplicates,
+    all invalid relation outcomes, malformed optional fields, identity-invalid pages,
+    and an internal symlink alias carrying an entity_id."""
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(SCHEMA_YAML, encoding="utf-8")
+
+    (vault / "wiki" / "INDEX.md").write_text(
+        '---\ntitle: "INDEX"\ntype: meta\nlang: en\nrole: index\nlayer: wiki\nsummary: "Index."\ntags: []\n---\n'
+        "- [[Fault Code 101]]\n- [[Seal Guide]]\n- [[Bearing Guide]]\n- [[Torque Spec]]\n- [[Untyped Note]]\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "fc101.md").write_text(
+        "---\n"
+        'title: "Fault Code 101"\n'
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        'summary: "Fault 101."\n'
+        "tags: []\n"
+        "aliases:\n"
+        '  - "FC101"\n'
+        "entity_type: fault_code\n"
+        "entity_id: FC-101\n"
+        "applies_to: '  PX-100  '\n"
+        "negative_constraints:\n"
+        '  - "Do not run pump dry"\n'
+        "relations:\n"
+        "  - type: maps_to\n"
+        "    target: RG-SEAL\n"
+        '    condition: "leak rate > 5 ml/min"\n'
+        '    via_cause: worn_face\n'
+        '    note: "primary check"\n'
+        "  - type: maps_to\n"
+        "    target: RG-SEAL\n"
+        '    condition: "leak rate > 5 ml/min"\n'
+        '    via_cause: worn_face\n'
+        '    note: "primary check"\n'
+        "  - type: maps_to\n"
+        "    target: RG-SEAL\n"
+        '    note: "secondary note"\n'
+        "  - type: maps_to\n"
+        "    target: page:wiki/untyped.md\n"
+        "  - type: maps_to\n"
+        "    target: SP-SYM\n"
+        "  - type: maps_to\n"
+        "    target: SP-TORQUE\n"
+        "  - type: maps_to\n"
+        "    target: RG-MISSING\n"
+        "  - type: bogus_rel\n"
+        "    target: RG-MISSING\n"
+        "---\n"
+        "See [[Seal Guide]].\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "rg_seal.md").write_text(
+        "---\n"
+        'title: "Seal Guide"\n'
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        'summary: "Seal repair."\n'
+        "tags: []\n"
+        "related_entities:\n"
+        '  - "Bearing Guide"\n'
+        "entity_type: repair_guide\n"
+        "entity_id: RG-SEAL\n"
+        "component: mechanical_seal\n"
+        "variant: standard\n"
+        "applies_to:\n"
+        "  - PX-100\n"
+        "  - PX-200\n"
+        "fault_mode: seal_leak\n"
+        "negative_constraints: 'bad_scalar_not_projected'\n"
+        "relations:\n"
+        "  - type: sub_guide\n"
+        "    target: RG-BEARING\n"
+        '    note: "check shaft"\n'
+        "  - type: references_spec\n"
+        "    target: page:wiki/sp_torque.md\n"
+        "---\n"
+        "Check [[Bearing Guide]].\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "rg_bearing.md").write_text(
+        "---\n"
+        'title: "Bearing Guide"\n'
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        'summary: "Bearing repair."\n'
+        "tags: []\n"
+        "entity_type: repair_guide\n"
+        "entity_id: RG-BEARING\n"
+        "component: bearing\n"
+        "fault_mode: bearing_noise\n"
+        "applies_to: ''\n"  # invalid applies_to -> must NOT be projected!
+        "---\n"
+        "Bearing body.\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "sp_torque.md").write_text(
+        "---\n"
+        'title: "Torque Spec"\n'
+        "type: entity\n"
+        "lang: en\n"
+        "role: entity\n"
+        "layer: wiki\n"
+        'summary: "Torque spec."\n'
+        "tags: []\n"
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-TORQUE\n"
+        "---\n"
+        "Torque table.\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "untyped.md").write_text(
+        '---\ntitle: "Untyped Note"\ntype: note\nlang: en\nrole: note\nlayer: wiki\nsummary: "Untyped."\ntags: []\n---\n',
+        encoding="utf-8",
+    )
+    # Identity-invalid page (unknown entity_type) -> must NOT project fields or emit relations
+    (vault / "wiki" / "invalid_src.md").write_text(
+        "---\n"
+        'title: "Invalid Src"\n'
+        "type: entity\n"
+        "lang: en\n"
+        "role: entity\n"
+        "layer: wiki\n"
+        'summary: "Invalid src."\n'
+        "tags: []\n"
+        "entity_type: unknown_kind\n"
+        "entity_id: INV-SRC\n"
+        "component: seal\n"
+        "relations:\n"
+        "  - type: maps_to\n"
+        "    target: RG-SEAL\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    # Vault-internal symlink alias carrying entity_id -> duplicate ID across both literal paths
+    sym_orig = vault / "wiki" / "sp_sym_orig.md"
+    sym_orig.write_text(
+        "---\n"
+        'title: "Sym Spec"\n'
+        "type: entity\n"
+        "lang: en\n"
+        "role: entity\n"
+        "layer: wiki\n"
+        'summary: "Sym spec."\n'
+        "tags: []\n"
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-SYM\n"
+        "relations:\n"
+        "  - type: references_spec\n"
+        "    target: SP-TORQUE\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "sp_sym_alias.md").symlink_to(sym_orig)
+
+
+def _validate_neighbors_json(payload: dict) -> None:
+    repo_bytes = (REPO_ROOT / "schemas" / "cli" / "neighbors.json").read_bytes()
+    pkg_bytes = resources.files("octopus_kb_compound").joinpath("_schemas", "cli", "neighbors.json").read_bytes()
+    assert repo_bytes == pkg_bytes
+    schema = json.loads(repo_bytes.decode("utf-8"))
+    errors = list(jsonschema.Draft202012Validator(schema).iter_errors(payload))
+    assert not errors, [e.message for e in errors]
+
+
+def test_neighbors_schema_conditional_counterexamples_rejected():
+    repo_bytes = (REPO_ROOT / "schemas" / "cli" / "neighbors.json").read_bytes()
+    pkg_bytes = resources.files("octopus_kb_compound").joinpath("_schemas", "cli", "neighbors.json").read_bytes()
+    assert repo_bytes == pkg_bytes
+    schema = json.loads(repo_bytes.decode("utf-8"))
+    validator = jsonschema.Draft202012Validator(schema)
+
+    base = {
+        "page": "wiki/a.md",
+        "inbound": [],
+        "outbound": [],
+        "aliases": [],
+        "canonical_identity": "a",
+        "next": [],
+    }
+    assert not list(validator.iter_errors(base))
+
+    # Valid relation + legacy items
+    valid_both = dict(
+        base,
+        inbound=[
+            {"path": "wiki/b.md", "via": "wikilink", "count": 1},
+            {"path": "wiki/c.md", "via": "relation", "relation_type": "maps_to", "count": 2},
+        ],
+        outbound=[
+            {"path": "wiki/d.md", "via": "related_entities"},
+            {"path": "wiki/e.md", "via": "relation", "relation_type": "sub_guide"},
+        ],
+    )
+    assert not list(validator.iter_errors(valid_both))
+
+    # Counterexamples MUST be rejected:
+    counterexamples = [
+        # inbound relation missing relation_type
+        dict(base, inbound=[{"path": "wiki/c.md", "via": "relation", "count": 1}]),
+        # outbound relation missing relation_type
+        dict(base, outbound=[{"path": "wiki/e.md", "via": "relation"}]),
+        # legacy inbound wikilink carrying relation_type
+        dict(base, inbound=[{"path": "wiki/b.md", "via": "wikilink", "count": 1, "relation_type": "maps_to"}]),
+        # legacy outbound related_entities carrying relation_type
+        dict(base, outbound=[{"path": "wiki/d.md", "via": "related_entities", "relation_type": "sub_guide"}]),
+        # inbound relation missing count
+        dict(base, inbound=[{"path": "wiki/c.md", "via": "relation", "relation_type": "maps_to"}]),
+    ]
+    for bad in counterexamples:
+        assert list(validator.iter_errors(bad)), f"schema must reject counterexample: {bad}"
+
+
+def test_export_graph_neighbors_lint_and_mcp_parity_with_schema(tmp_path: Path, capsys):
+    vault = tmp_path / "vault"
+    _seed_dirty_vault(vault)
+
+    # 1. CLI export-graph
+    out_dir = tmp_path / "graph_out"
+    rc_eg = cli_main(["export-graph", str(vault), "--out", str(out_dir)])
+    assert rc_eg == 0, capsys.readouterr()
+    capsys.readouterr()
+
+    cli_nodes = json.loads((out_dir / "nodes.json").read_text(encoding="utf-8"))
+    cli_edges = json.loads((out_dir / "edges.json").read_text(encoding="utf-8"))
+    cli_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    # Manifest domain_schema metadata matches exact file SHA-256
+    expected_sha = hashlib.sha256(
+        (vault / ".octopus-kb" / "domain-schema.yaml").read_bytes()
+    ).hexdigest()
+    assert cli_manifest["domain_schema"] == {
+        "version": 1,
+        "domain": "pump_service",
+        "sha256": expected_sha,
+    }
+
+    # Node projection checks
+    nodes_by_id = {n["id"]: n for n in cli_nodes}
+    fc_node = nodes_by_id["page:wiki/fc101.md"]
+    assert fc_node["entity_id"] == "FC-101"
+    assert fc_node["entity_type"] == "fault_code"
+    assert fc_node["applies_to"] == ["PX-100"]  # normalized from '  PX-100  '
+    assert fc_node["negative_constraints"] == ["Do not run pump dry"]
+
+    seal_node = nodes_by_id["page:wiki/rg_seal.md"]
+    assert seal_node["entity_id"] == "RG-SEAL"
+    assert seal_node["component"] == "mechanical_seal"
+    assert seal_node["variant"] == "standard"
+    assert seal_node["applies_to"] == ["PX-100", "PX-200"]
+    assert "negative_constraints" not in seal_node  # malformed -> NOT projected
+
+    bearing_node = nodes_by_id["page:wiki/rg_bearing.md"]
+    assert bearing_node["entity_id"] == "RG-BEARING"
+    assert "applies_to" not in bearing_node  # invalid '' -> NOT projected
+
+    # Identity-invalid pages (unknown type and symlink duplicate pair) NOT projected
+    for invalid_id in (
+        "page:wiki/invalid_src.md",
+        "page:wiki/sp_sym_orig.md",
+        "page:wiki/sp_sym_alias.md",
+        "page:wiki/untyped.md",
+        "alias:fc101",
+    ):
+        assert "entity_id" not in nodes_by_id[invalid_id], invalid_id
+        assert "entity_type" not in nodes_by_id[invalid_id], invalid_id
+
+    # Typed edges appended AFTER legacy wikilink/alias edges
+    typed_edges = [e for e in cli_edges if e["relation_type"] not in ("wikilink", "alias")]
+    assert cli_edges[-len(typed_edges) :] == typed_edges
+    assert typed_edges == [
+        {
+            "source": "page:wiki/fc101.md",
+            "target": "page:wiki/rg_seal.md",
+            "relation_type": "maps_to",
+            "note": "secondary note",
+        },
+        {
+            "source": "page:wiki/fc101.md",
+            "target": "page:wiki/rg_seal.md",
+            "relation_type": "maps_to",
+            "condition": "leak rate > 5 ml/min",
+            "via_cause": "worn_face",
+            "note": "primary check",
+        },
+        {
+            "source": "page:wiki/rg_seal.md",
+            "target": "page:wiki/rg_bearing.md",
+            "relation_type": "sub_guide",
+            "note": "check shaft",
+        },
+        {
+            "source": "page:wiki/rg_seal.md",
+            "target": "page:wiki/sp_torque.md",
+            "relation_type": "references_spec",
+        },
+    ]
+
+    # 2. MCP kb_export_graph parity with CLI export-graph
+    mcp_graph = mcp_tools.export_graph(vault)
+    assert mcp_graph["nodes"] == cli_nodes
+    assert mcp_graph["edges"] == cli_edges
+    assert mcp_graph["provenance"] == cli_manifest["provenance"]
+
+    # 3. CLI neighbors (--json & text) and MCP kb_neighbors parity
+    for target_page in ("wiki/fc101.md", "wiki/rg_seal.md", "wiki/sp_sym_orig.md"):
+        rc_nb = cli_main(["neighbors", target_page, "--vault", str(vault), "--json"])
+        assert rc_nb == 0
+        cli_nb = json.loads(capsys.readouterr().out)
+        _validate_neighbors_json(cli_nb)
+        mcp_nb = mcp_tools.neighbors(vault, target_page)
+        assert cli_nb == mcp_nb
+
+        # Text mode does not error
+        rc_txt = cli_main(["neighbors", target_page, "--vault", str(vault)])
+        assert rc_txt == 0
+        txt_out = capsys.readouterr().out
+        if target_page == "wiki/rg_seal.md":
+            # Inbound count == 2 (two distinct deduplicated maps_to edges from fc101)
+            assert "inbound\twiki/fc101.md\trelation:maps_to\t2" in txt_out.splitlines()
+            assert "outbound\twiki/rg_bearing.md\trelation:sub_guide" in txt_out.splitlines()
+            assert "outbound\twiki/sp_torque.md\trelation:references_spec" in txt_out.splitlines()
+        if target_page == "wiki/fc101.md":
+            # Outbound has ONE row for (rg_seal, maps_to) despite 2 distinct notes!
+            rel_out = [o for o in cli_nb["outbound"] if o["via"] == "relation"]
+            assert rel_out == [
+                {"path": "wiki/rg_seal.md", "via": "relation", "relation_type": "maps_to"}
+            ]
+        if target_page == "wiki/sp_sym_orig.md":
+            # Symlink duplicate page is identity-invalid -> no relation rows
+            assert [r for r in cli_nb["inbound"] if r["via"] == "relation"] == []
+            assert [r for r in cli_nb["outbound"] if r["via"] == "relation"] == []
+
+    # 4. Lint agrees on symlink duplicates and invalid relations
+    rc_lint = cli_main(["lint", str(vault), "--domain-only", "--json"])
+    assert rc_lint == 1
+    lint_data = json.loads(capsys.readouterr().out)
+    lint_pairs = {(f["path"], f["code"]) for f in lint_data["findings"]}
+    assert ("wiki/sp_sym_orig.md", "DOMAIN_DUPLICATE_ENTITY_ID") in lint_pairs
+    assert ("wiki/sp_sym_alias.md", "DOMAIN_DUPLICATE_ENTITY_ID") in lint_pairs
+    assert ("wiki/fc101.md", "DOMAIN_INELIGIBLE_RELATION_TARGET") in lint_pairs
+    assert ("wiki/fc101.md", "DOMAIN_AMBIGUOUS_RELATION") in lint_pairs
+    assert ("wiki/fc101.md", "DOMAIN_RELATION_ENDPOINT_MISMATCH") in lint_pairs
+    assert ("wiki/fc101.md", "DOMAIN_DANGLING_RELATION") in lint_pairs
+    assert ("wiki/fc101.md", "DOMAIN_INVALID_RELATION") in lint_pairs
+
+
+def test_neighbors_reuses_single_page_fetch_and_escapes_relation_text_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    vault = tmp_path / "vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(SCHEMA_YAML, encoding="utf-8")
+
+    tab_path = "wiki/tab\tguide.md"
+    (vault / tab_path).write_text(
+        "---\n"
+        'title: "Tab Guide"\n'
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        'summary: "Tab."\n'
+        "tags: []\n"
+        "entity_type: repair_guide\n"
+        "entity_id: RG-TAB\n"
+        "component: seal\n"
+        "fault_mode: tab_leak\n"
+        "relations:\n"
+        "  - type: references_spec\n"
+        "    target: SP-TAB\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "sp_tab.md").write_text(
+        "---\n"
+        'title: "Tab Spec"\n'
+        "type: entity\n"
+        "lang: en\n"
+        "role: entity\n"
+        "layer: wiki\n"
+        'summary: "Spec."\n'
+        "tags: []\n"
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-TAB\n"
+        "---\n",
+        encoding="utf-8",
+    )
+
+    # Verify list_page_records is called exactly once inside compute_neighbors
+    orig_list = ObsidianStore.list_page_records
+    calls = 0
+
+    def spy_list(self):
+        nonlocal calls
+        calls += 1
+        return orig_list(self)
+
+    monkeypatch.setattr(ObsidianStore, "list_page_records", spy_list)
+    res = compute_neighbors("wiki/sp_tab.md", vault)
+    assert calls == 1
+    assert res.inbound == [
+        {"path": tab_path, "via": "relation", "relation_type": "references_spec", "count": 1}
+    ]
+
+    # Text output escapes tab in relation path; JSON preserves raw path
+    rc = cli_main(["neighbors", "wiki/sp_tab.md", "--vault", str(vault)])
+    assert rc == 0
+    lines = capsys.readouterr().out.splitlines()
+    rel_lines = [line for line in lines if "relation:references_spec" in line]
+    assert len(rel_lines) == 1
+    cols = rel_lines[0].split("\t")
+    assert cols == ["inbound", "wiki/tab\\u0009guide.md", "relation:references_spec", "1"]
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3, 4])
+def test_export_graph_rollback_at_every_replace_position_with_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int
+):
+    vault = tmp_path / "vault"
+    _seed_dirty_vault(vault)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "nodes.json").write_text('"old_nodes"\n', encoding="utf-8")
+    (out / "edges.json").write_text('"old_edges"\n', encoding="utf-8")
+    (out / "manifest.json").write_text('"old_manifest"\n', encoding="utf-8")
+    (out / "aliases.json").write_text('"old_aliases"\n', encoding="utf-8")
+
+    real_commit = export_mod._commit_artifact
+    calls = {"n": 0}
+
+    def flaky_commit(src, dst):
+        calls["n"] += 1
+        if calls["n"] == fail_at:
+            raise OSError(f"simulated failure at step {fail_at}")
+        real_commit(src, dst)
+
+    monkeypatch.setattr(export_mod, "_commit_artifact", flaky_commit)
+    with pytest.raises(OSError, match=f"step {fail_at}"):
+        export_graph_artifacts(vault, out)
+
+    assert (out / "nodes.json").read_text(encoding="utf-8") == '"old_nodes"\n'
+    assert (out / "edges.json").read_text(encoding="utf-8") == '"old_edges"\n'
+    assert (out / "manifest.json").read_text(encoding="utf-8") == '"old_manifest"\n'
+    assert (out / "aliases.json").read_text(encoding="utf-8") == '"old_aliases"\n'
+
+
+def test_per_interface_error_behavior_cli_mcp_cli_and_mcp_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """§3.1.3 & §4.5 item 2a: Core CLI exits 2; MCP CLI exits 1 with JSON stderr;
+    MCP service returns bounded tool error without SystemExit and handles subsequent valid request."""
+    bad_vault = tmp_path / "bad_vault"
+    (bad_vault / "wiki").mkdir(parents=True)
+    (bad_vault / ".octopus-kb").mkdir(parents=True)
+    (bad_vault / ".octopus-kb" / "domain-schema.yaml").write_text(
+        "version: 2\ndomain: SECRET_BAD_SCHEMA_VAL\nentity_types: {}\n",
+        encoding="utf-8",
+    )
+    (bad_vault / "wiki" / "p.md").write_text(
+        '---\ntitle: "Page"\ntype: note\nlang: en\nrole: note\nlayer: wiki\nsummary: "P."\ntags: []\n---\n',
+        encoding="utf-8",
+    )
+
+    good_vault = tmp_path / "good_vault"
+    _seed_dirty_vault(good_vault)
+
+    # 1. Core CLI export-graph & neighbors -> exit 2, bounded 1-line stderr, empty stdout, no out_dir created
+    never_created = tmp_path / "should_not_exist"
+    rc_eg = cli_main(["export-graph", str(bad_vault), "--out", str(never_created)])
+    io_eg = capsys.readouterr()
+    assert rc_eg == 2
+    assert io_eg.out == ""
+    assert io_eg.err.strip() and "\n" not in io_eg.err.strip()
+    assert "SECRET_BAD_SCHEMA_VAL" not in io_eg.err
+    assert not never_created.exists()
+
+    rc_nb = cli_main(["neighbors", "wiki/p.md", "--vault", str(bad_vault), "--json"])
+    io_nb = capsys.readouterr()
+    assert rc_nb == 2
+    assert io_nb.out == ""
+    assert io_nb.err.strip() and "\n" not in io_nb.err.strip()
+    assert "SECRET_BAD_SCHEMA_VAL" not in io_nb.err
+
+    # 2. MCP CLI wrapper -> exit 1, JSON error on stderr
+    for argv in (
+        ["export-graph", "--vault", str(bad_vault)],
+        ["neighbors", "--vault", str(bad_vault), "--page", "wiki/p.md"],
+    ):
+        rc_m = mcp_cli.main(argv)
+        io_m = capsys.readouterr()
+        assert rc_m == 1
+        assert io_m.out == ""
+        err_obj = json.loads(io_m.err)
+        assert err_obj["ok"] is False
+        assert isinstance(err_obj["error"], str) and err_obj["error"]
+        assert "\n" not in err_obj["error"]
+        assert "SECRET_BAD_SCHEMA_VAL" not in err_obj["error"]
+
+    # 3. MCP service (stubbed FastMCP dispatcher to test server.py even when mcp pkg is absent)
+    class _FakeFastMCP:
+        def __init__(self, name: str):
+            self.name = name
+            self.registered: dict[str, object] = {}
+
+        def tool(self):
+            def _dec(fn):
+                self.registered[fn.__name__] = fn
+                return fn
+
+            return _dec
+
+        def call_tool_safe(self, tool_name: str, **kwargs) -> dict:
+            fn = self.registered[tool_name]
+            try:
+                return {"isError": False, "result": fn(**kwargs)}
+            except Exception as exc:  # Must NOT be SystemExit
+                return {"isError": True, "error": str(exc)}
+
+    fake_fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
+    fake_fastmcp_mod.FastMCP = _FakeFastMCP
+    fake_server_pkg = types.ModuleType("mcp.server")
+    fake_server_pkg.fastmcp = fake_fastmcp_mod
+    fake_mcp_pkg = types.ModuleType("mcp")
+    fake_mcp_pkg.server = fake_server_pkg
+
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", fake_server_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fake_fastmcp_mod)
+    sys.modules.pop("octopus_kb_mcp.server", None)
+
+    server_mod = importlib.import_module("octopus_kb_mcp.server")
+    try:
+        # Bad schema -> bounded tool error (DomainSchemaError, NOT SystemExit)
+        with pytest.raises(DomainSchemaError) as exc_g:
+            server_mod.kb_export_graph(str(bad_vault))
+        assert "SECRET_BAD_SCHEMA_VAL" not in str(exc_g.value)
+
+        r1 = server_mod.mcp.call_tool_safe("kb_export_graph", vault=str(bad_vault))
+        assert r1["isError"] is True
+        assert "SECRET_BAD_SCHEMA_VAL" not in r1["error"]
+        assert "\n" not in r1["error"]
+
+        # Subsequent valid request succeeds on the same server instance!
+        r2 = server_mod.mcp.call_tool_safe("kb_export_graph", vault=str(good_vault))
+        assert r2["isError"] is False
+        assert any(e["relation_type"] == "maps_to" for e in r2["result"]["edges"])
+
+        r3 = server_mod.mcp.call_tool_safe("kb_neighbors", vault=str(bad_vault), page="wiki/p.md")
+        assert r3["isError"] is True
+        assert "SECRET_BAD_SCHEMA_VAL" not in r3["error"]
+
+        r4 = server_mod.mcp.call_tool_safe(
+            "kb_neighbors", vault=str(good_vault), page="wiki/rg_seal.md"
+        )
+        assert r4["isError"] is False
+        assert any(i["via"] == "relation" for i in r4["result"]["inbound"])
+    finally:
+        sys.modules.pop("octopus_kb_mcp.server", None)

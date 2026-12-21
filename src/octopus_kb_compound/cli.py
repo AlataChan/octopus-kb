@@ -491,6 +491,9 @@ def _main(argv: list[str] | None = None) -> int:
             return 2
         try:
             export_graph_artifacts(args.vault, args.out)
+        except DomainSchemaError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         except OSError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -586,6 +589,9 @@ def _main(argv: list[str] | None = None) -> int:
 
         try:
             result = compute_neighbors(page_rel_path, args.vault)
+        except DomainSchemaError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -838,9 +844,21 @@ def _print_neighbors_result(result: dict) -> None:
     for alias in result["aliases"]:
         print(f"alias\t{alias}")
     for inbound in result["inbound"]:
-        print(f"inbound\t{inbound['path']}\t{inbound['via']}\t{inbound['count']}")
+        if inbound["via"] == "relation":
+            print(
+                f"inbound\t{escape_domain_text(inbound['path'])}\t"
+                f"relation:{inbound['relation_type']}\t{inbound['count']}"
+            )
+        else:
+            print(f"inbound\t{inbound['path']}\t{inbound['via']}\t{inbound['count']}")
     for outbound in result["outbound"]:
-        print(f"outbound\t{outbound['path']}\t{outbound['via']}")
+        if outbound["via"] == "relation":
+            print(
+                f"outbound\t{escape_domain_text(outbound['path'])}\t"
+                f"relation:{outbound['relation_type']}"
+            )
+        else:
+            print(f"outbound\t{outbound['path']}\t{outbound['via']}")
     for command in result["next"]:
         print(f"next\t{command}")
 

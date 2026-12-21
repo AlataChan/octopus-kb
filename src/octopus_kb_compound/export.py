@@ -13,6 +13,13 @@ from urllib.parse import quote, unquote, urlsplit
 
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.config import validate_asset_base_url
+from octopus_kb_compound.domain_index import (
+    build_domain_index,
+    domain_manifest_entry,
+    load_domain_schema,
+    project_domain_nodes,
+    typed_edges_for_export,
+)
 from octopus_kb_compound.links import (
     build_alias_index,
     build_page_link_index,
@@ -73,6 +80,7 @@ class ExportWikiResult:
 def export_graph_artifacts(vault: str | Path, out_dir: str | Path) -> None:
     root = Path(vault)
     output = Path(out_dir)
+    domain_schema = load_domain_schema(root)
     output.mkdir(parents=True, exist_ok=True)
 
     store = ObsidianStore(root)
@@ -81,10 +89,15 @@ def export_graph_artifacts(vault: str | Path, out_dir: str | Path) -> None:
     nodes = _nodes(pages)
     node_ids = {node["id"] for node in nodes}
     edges = _edges(pages, alias_index, node_ids)
-    manifest = {
+    manifest: dict[str, Any] = {
         "pages": [page.path for page in pages],
         "provenance": {page.path: store.provenance_for(page.path) for page in pages},
     }
+    if domain_schema is not None:
+        domain_index = build_domain_index(pages, domain_schema)
+        nodes = project_domain_nodes(nodes, domain_index)
+        edges = edges + typed_edges_for_export(domain_index)
+        manifest["domain_schema"] = domain_manifest_entry(domain_schema)
 
     with tempfile.TemporaryDirectory(prefix="octopus-export-", dir=str(output.parent)) as workspace:
         staging = Path(workspace) / "staging"

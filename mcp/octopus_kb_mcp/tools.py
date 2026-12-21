@@ -6,6 +6,12 @@ from typing import Any
 from octopus_kb_compound.apply import validate_proposal_file
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound.config import load_config
+from octopus_kb_compound.domain_index import (
+    build_domain_index,
+    load_domain_schema,
+    project_domain_nodes,
+    typed_edges_for_export,
+)
 from octopus_kb_compound.envelope import ingest_envelope as _ingest_envelope
 from octopus_kb_compound.export import _edges, _nodes, export_wiki_pages
 from octopus_kb_compound.ingest import generate_raw_page
@@ -22,14 +28,20 @@ DEFAULT_MAX_TEXT_CHARS = 4000
 
 def export_graph(vault: str | Path) -> dict[str, Any]:
     root = resolve_vault(vault)
+    domain_schema = load_domain_schema(root)
     store = ObsidianStore(root, load_vault_profile(root))
     pages = store.list_page_records()
     aliases = build_alias_index(pages)
     nodes = _nodes(pages)
     node_ids = {node["id"] for node in nodes}
+    edges = _edges(pages, aliases, node_ids)
+    if domain_schema is not None:
+        domain_index = build_domain_index(pages, domain_schema)
+        nodes = project_domain_nodes(nodes, domain_index)
+        edges = edges + typed_edges_for_export(domain_index)
     return {
         "nodes": nodes,
-        "edges": _edges(pages, aliases, node_ids),
+        "edges": edges,
         "provenance": {page.path: store.provenance_for(page.path) for page in pages},
     }
 
