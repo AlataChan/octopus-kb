@@ -15,6 +15,13 @@ from octopus_kb_compound.active import UNLEDGERED
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
 from octopus_kb_compound import __version__, ingest
 from octopus_kb_compound.config import ConfigError, load_config
+from octopus_kb_compound.domain_index import (
+    DomainSchemaError,
+    build_domain_index,
+    escape_domain_text,
+    lint_domain_pages,
+    load_domain_schema,
+)
 from octopus_kb_compound.envelope import ingest_envelope
 from octopus_kb_compound.export import export_graph_artifacts, export_wiki_pages
 from octopus_kb_compound.frontmatter import (
@@ -74,6 +81,17 @@ def build_parser() -> argparse.ArgumentParser:
     lint_parser = subparsers.add_parser("lint", help="Lint a vault for broken links and metadata gaps.")
     lint_parser.add_argument("vault", type=Path)
     lint_parser.add_argument("--json", action="store_true")
+    lint_parser.add_argument(
+        "--domain-only",
+        action="store_true",
+        help="Emit only domain-schema findings (requires .octopus-kb/domain-schema.yaml).",
+    )
+    lint_parser.add_argument(
+        "--fail-on",
+        choices=("any", "error"),
+        default="any",
+        help="Exit non-zero on any finding (default) or only errors (core findings count as errors).",
+    )
 
     suggest_parser = subparsers.add_parser("suggest-links", help="Suggest wikilinks for a page using a vault index.")
     suggest_parser.add_argument("page", type=Path)
@@ -242,14 +260,35 @@ def _main(argv: list[str] | None = None) -> int:
         rc = _validate_vault_dir(args.vault)
         if rc is not None:
             return rc
+        try:
+            domain_schema = load_domain_schema(args.vault)
+        except DomainSchemaError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.domain_only and domain_schema is None:
+            print(
+                "domain_schema_missing: --domain-only requires .octopus-kb/domain-schema.yaml",
+                file=sys.stderr,
+            )
+            return 2
         profile = load_vault_profile(args.vault)
         store = ObsidianStore(args.vault, profile)
         view = store.view()
-        findings = lint_pages(
-            view.pages,
-            vault_root=args.vault,
-            provenance_by_path=view.provenance,
+        core_findings = (
+            []
+            if args.domain_only
+            else lint_pages(
+                view.pages,
+                vault_root=args.vault,
+                provenance_by_path=view.provenance,
+            )
         )
+        domain_findings = (
+            lint_domain_pages(view.pages, build_domain_index(view.pages, domain_schema))
+            if domain_schema is not None
+            else []
+        )
+        findings = core_findings + domain_findings
         if args.json:
             rows = []
             for finding in findings:
@@ -258,8 +297,15 @@ def _main(argv: list[str] | None = None) -> int:
                 rows.append(row)
             print(json.dumps({"findings": rows}, ensure_ascii=False))
         else:
-            for finding in findings:
+            for finding in core_findings:
                 print(f"{finding.code}\t{finding.path}\t{finding.message}")
+            for finding in domain_findings:
+                print(
+                    f"{finding.code}\t{escape_domain_text(finding.path)}\t"
+                    f"{escape_domain_text(finding.message)}"
+                )
+        if args.fail_on == "error":
+            return 1 if any(f.severity != "warning" for f in findings) else 0
         return 1 if findings else 0
 
     if args.command == "suggest-links":
@@ -704,11 +750,14 @@ def _validate_page_file(page: Path) -> int | None:
 
 
 def _lint_finding_to_dict(finding) -> dict[str, object]:
-    return {
+    row: dict[str, object] = {
         "code": finding.code,
         "path": finding.path,
         "message": finding.message,
     }
+    if finding.severity is not None:
+        row["severity"] = finding.severity
+    return row
 
 
 def _attach_lint_provenance(row: dict[str, object], finding, store: ObsidianStore) -> None:

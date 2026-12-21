@@ -16,6 +16,7 @@
           "code": {"type": "string"},
           "path": {"type": "string"},
           "message": {"type": "string"},
+          "severity": {"type": "string", "enum": ["error", "warning"]},
           "provenance": {"$ref": "#/$defs/provenance"},
           "provenance_by_path": {
             "type": "object",
