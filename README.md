@@ -327,6 +327,23 @@ See `docs/validators.md`.
 
 ---
 
+## Domain Schema and Typed Graph
+
+Add an optional `.octopus-kb/domain-schema.yaml` to opt a vault into lightweight domain-level governance checks and typed relation edges without changing behavior when the file is absent:
+
+- **Schema & example:** Conforms to `schemas/domain-schema/v1.json` (packaged at `src/octopus_kb_compound/_schemas/domain-schema/v1.json`). See `examples/domain-schemas/pump-service.yaml` and the synthetic reference corpus in `eval/corpora/domain-vault/`.
+- **Lint (`octopus-kb lint <vault>`):** Composes domain findings after core findings at the CLI boundary (`lint_pages`, `validate`, `apply`, `vault-summary`, and `propose` do not read the domain schema). Use `--domain-only` to run only domain checks (exits `2` if no schema exists) and `--fail-on {any,error}` (`error` treats domain warnings as non-fatal while core findings remain errors).
+- **Graph & neighbors:** When a domain schema is present, `export-graph` and MCP `kb_export_graph` project validated domain fields onto identity-valid page nodes, append deduplicated typed relation edges after existing wikilink/alias edges, and record `domain_schema` (`version`, `domain`, `sha256`) in `manifest.json`. `neighbors` and MCP `kb_neighbors` append `via: "relation"` entries (`relation_type`, plus deduplicated edge `count` on inbound rows).
+- **Error handling:** A malformed or unsafe `.octopus-kb/domain-schema.yaml` (symlink, hard link, non-regular file, YAML anchors/aliases, limit violations, invalid keys, or Phase 2 keys) fails with a bounded one-line error without echoing file content: core CLI commands (`lint`, `export-graph`, `neighbors`) exit `2`, the MCP CLI wrapper exits `1` with JSON stderr, and the MCP server returns a tool error while continuing to serve subsequent requests.
+
+**Known boundaries (v0.8 Phase 1):**
+
+- **Unparseable frontmatter pages:** Pages whose YAML frontmatter fails to parse have empty metadata (`entity_type` is absent) and do not participate in domain checks.
+- **Orphan page detection:** Core `ORPHAN_PAGE` checks only inspect Markdown body wikilinks; pages connected solely through frontmatter `relations` may still report `ORPHAN_PAGE`.
+- **Internal symlink aliases:** Page identity is keyed by literal vault-relative path. If a vault-internal symlink exposes the same file carrying an `entity_id` at two paths, both paths are treated as a duplicate `entity_id` (`DOMAIN_DUPLICATE_ENTITY_ID`) and neither page is identity-valid.
+
+---
+
 ## Agent Skill Integration
 
 ### Claude Code
