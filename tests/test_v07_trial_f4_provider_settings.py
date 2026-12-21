@@ -143,8 +143,8 @@ def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
     linking = (
         "In each create_page body, link related pages in prose with [[Page Title]] wikilinks.\n"
         "Link only to pages created in this same response or listed in the catalog. Never invent a target.\n"
-        "Use the exact title. Never link by title if it is ambiguous, has a slash or a .md suffix, "
-        "or contains `#`, `|`, `[` or `]`. You may still create pages with those titles.\n"
+        "Use the exact title. Never link by title if it is ambiguous, has a .md suffix in any letter case, "
+        "or contains `/`, `\\`, `#`, `|`, `[` or `]`. You may still create pages with those titles.\n"
         "Where the source supports it, link to each new page with an eligible title from at least one other new page. "
         "Do not force unrelated links.\n"
     )
@@ -171,18 +171,18 @@ def test_f4_legacy_wire_bytes_and_retry_identity(tmp_path, monkeypatch):
     # The same source needs a fresh call. Both requests change only by the instruction.
     current = propose_from_raw(raw, vault)
     assert not current.replayed
-    assert current.proposal_id == "972c4866f897df4785ad235e9dc99aede7bdc86b0598f38659389759b94d159a"
+    assert current.proposal_id == "5cb69aca74a3435856e158547b5b254da6c2b19d133ac0f29175164129158109"
     assert propose_from_raw(raw, vault).replayed
     added = json.dumps(linking)[1:-1].encode()
     assert [body.replace(added, b"", 1) for body in wire[3:]] == wire[1:3]
     assert [hashlib.sha256(body).hexdigest() for body in wire[3:]] == [
-        "9dcfaa5de73d47dd4558a7ecbcad042890875a0c92ae1868065b70953f70e50e",
-        "c23a3354133f59d9f35789cf2ad90afd6243e87834e10b9a03ebac8037ee472f",
+        "fdfd192539ea361a868dd2cd814e3a457aa583259d77028fe576afeb5c40980f",
+        "0b6e881ae1e4912830e61847695541eb82a938dc77fffd1479fef5661e5bd174",
     ]
     new_records = set(records.glob("*.json")) - old_records
     assert {json.loads(path.read_text())["request_digest"] for path in new_records} == {
-        "88cf9d42987f7adfc1f6a6afbdfcfc45db7bef49e181dfea0ea028d6e7f2858d",
-        "38bbf71ec301464360580d6753d4d90446c5d5ad0bc9ebd409f3616899a4f2f8",
+        "e05c4ed3f681a3d8063045a4b0f91fd64f2a9b159c0b655553e12b241f5442d7",
+        "604d84e9b0197465a4fdfed401453a11811867faa67dbbf4d3d8033ba9213f9f",
     }
 
 

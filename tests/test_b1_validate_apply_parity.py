@@ -345,8 +345,12 @@ def test_r12_6_overlay_lint_parity_broken_link_and_duplicate_canonical(tmp_path)
     assert app_c.status == "rejected_post_lint"
 
 
-@pytest.mark.parametrize("extra_link", ["", " See [[C# Basics]]."], ids=["linked", "broken-title"])
-def test_proposed_wikilinks_preflight(tmp_path, monkeypatch, extra_link):
+@pytest.mark.parametrize(
+    ("extra_link", "broken"),
+    [("", None), (" See [[C# Basics]].", "[[C]]"), (r" See [[Foo\Bar]].", r"[[Foo\Bar]]")],
+    ids=["linked", "broken-title", "backslash-title"],
+)
+def test_proposed_wikilinks_preflight(tmp_path, monkeypatch, extra_link, broken):
     monkeypatch.delenv("OCTOPUS_KB_MODEL_POLICY", raising=False)
     monkeypatch.delenv("OCTOPUS_KB_CONFIG", raising=False)
     vault = _seed(tmp_path)
@@ -356,7 +360,16 @@ def test_proposed_wikilinks_preflight(tmp_path, monkeypatch, extra_link):
         _create_op("wiki/concepts/classes.md", "Classes", "Classes define [[Objects]]."),
         _create_op("wiki/concepts/objects.md", "Objects", "See [[Data Types]]."),
         _create_op("wiki/concepts/csharp.md", "C# Basics", "C# supports [[Classes]]."),
+        _create_op("wiki/concepts/foo.md", r"Foo\Bar", "See [[Classes]]."),
     ]
+    broken_links = []
+
+    def capture_lint(*args, **kwargs):
+        findings = lint_pages(*args, **kwargs)
+        broken_links.extend(f.message for f in findings if f.code == "BROKEN_LINK")
+        return findings
+
+    monkeypatch.setattr("octopus_kb_compound.apply.lint_pages", capture_lint)
     calls = _install_transport(monkeypatch, [json.dumps({"operations": ops}).encode()])
     result = propose_from_raw(vault / "raw/x.md", vault)
     prompt = calls[0]["messages"][0]["content"]
@@ -368,6 +381,7 @@ def test_proposed_wikilinks_preflight(tmp_path, monkeypatch, extra_link):
     applied = validate_proposal_file(path, vault, apply=True)
 
     if extra_link:
+        assert f"Broken wikilink: {broken}" in broken_links
         assert dry.status == applied.status == "rejected_post_lint"
         # A refused apply records the decision without changing any vault content.
         after = _snapshot_tree(vault)
@@ -384,8 +398,8 @@ def test_proposed_wikilinks_preflight(tmp_path, monkeypatch, extra_link):
         assert titles[op["path"]] == op["frontmatter"]["title"]
     findings = lint_pages(pages, vault_root=vault)
     assert not any(f.code == "BROKEN_LINK" for f in findings)
-    assert {f.path for f in findings if f.code == "ORPHAN_PAGE"} == {"wiki/concepts/csharp.md"}
-    assert "contains `#`, `|`, `[` or `]`" in prompt
+    assert {f.path for f in findings if f.code == "ORPHAN_PAGE"} == {"wiki/concepts/csharp.md", "wiki/concepts/foo.md"}
+    assert r".md suffix in any letter case, or contains `/`, `\`, `#`, `|`, `[` or `]`" in prompt
 
 
 # --- D7 / R12.8: Dry validate performs ZERO writes (whole-vault tree snapshot) ---

@@ -20,6 +20,8 @@ from typing import Any, Iterator, Sequence
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
+import zipfile
 
 from octopus_kb_compound import __version__
 from octopus_kb_compound.config import (
@@ -335,8 +337,9 @@ def convert_file_to_markdown(
                 conversion_warnings.append(
                     "warning: PDF converter output may have joined words"
                 )
-    title = _extract_title(body) or source_path.stem
+    docx_title = None
     if original_format == "docx":
+        docx_title = _docx_title(data)
         images_dropped: int | str = 0
     else:
         images_dropped = "unknown"
@@ -347,11 +350,68 @@ def convert_file_to_markdown(
         "converted_at": _now_iso(),
         "ingest_method": ingest_method,
         "images_dropped": images_dropped,
-        "title": title,
+        "title": docx_title or _extract_title(body) or source_path.stem,
     }
     if conversion_warnings:
         meta_out["warnings"] = conversion_warnings
     return body, meta_out
+
+
+class _DocxTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("DOCTYPE in DOCX part")
+
+
+def _docx_title(data: bytes) -> str | None:
+    """Best-effort Title paragraph lookup in the same snapshot used for conversion."""
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    remaining = 4 * 1024 * 1024
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            def read_part(name: str) -> ET.Element:
+                nonlocal remaining
+                info = archive.getinfo(name)
+                if info.file_size > remaining or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ValueError("Oversized or unsupported DOCX part")
+                with archive.open(info) as part:
+                    xml = part.read(remaining + 1)
+                if len(xml) != info.file_size:
+                    raise ValueError("Invalid DOCX part size")
+                remaining -= len(xml)
+                return ET.fromstring(xml, parser=ET.XMLParser(target=_DocxTreeBuilder()))
+
+            title_ids = {"Title"}
+            if "word/styles.xml" in archive.namelist():
+                styles = read_part("word/styles.xml")
+                if styles.tag != w + "styles":
+                    return None
+                for style in styles.findall(w + "style"):
+                    style_id = style.get(w + "styleId")
+                    name = style.find(w + "name")
+                    if not style_id:
+                        continue
+                    if (
+                        style.get(w + "type") == "paragraph"
+                        and name is not None
+                        and name.get(w + "val", "").casefold() == "title"
+                    ):
+                        title_ids.add(style_id)
+                    else:
+                        title_ids.discard(style_id)
+
+            document = read_part("word/document.xml")
+            if document.tag != w + "document":
+                return None
+            for paragraph in document.iterfind(f"{w}body/{w}p"):
+                style = paragraph.find(f"{w}pPr/{w}pStyle")
+                if style is not None and style.get(w + "val") in title_ids:
+                    text = "".join(t.text or "" for t in paragraph.iter(w + "t"))
+                    title = " ".join(text.split())
+                    if title:
+                        return title if len(title) <= 200 else None
+    except Exception:
+        return None
+    return None
 
 
 def _joined_latin_stats(text: str) -> tuple[int, int]:
@@ -564,8 +624,12 @@ def _has_wrapped_destination_boundary(masked: str, pos: int) -> bool:
     return cur > ws_start and masked[cur] in ('"', "'", "(")
 
 
-def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]]:
-    """Find ``(dest_start, dest_end)`` spans for line-wrapped base64 image destinations outside code.
+# A pipe after an even number of backslashes still separates table cells.
+_ALT_PIPE = re.compile(r"(?<!\\)((?:\\\\)*)\|")
+
+
+def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int, int, int]]:
+    """Return destination start/end and alt start/end for wrapped images outside code.
 
     Strictly O(N) over ``masked``: one linear stack pass locates unescaped ``![...]``
     closing brackets, and each ``](`` starting a ``data:image/...;base64,`` destination
@@ -574,8 +638,8 @@ def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]
     or ``(``. Complete payloads followed by a newline and ``)`` or a title are not matched here.
     """
     n = len(masked)
-    image_close_brackets: list[int] = []
-    stack: list[bool] = []
+    image_alts: list[tuple[int, int]] = []
+    stack: list[int | None] = []
     pos = 0
     while pos < n:
         ch = masked[pos]
@@ -583,23 +647,24 @@ def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]
             pos += 2
             continue
         if ch == "!" and pos + 1 < n and masked[pos + 1] == "[":
-            stack.append(True)
+            stack.append(pos + 2)
             pos += 2
             continue
         if ch == "[":
-            stack.append(False)
+            stack.append(None)
             pos += 1
             continue
         if ch == "]":
-            if stack and stack.pop():
-                image_close_brackets.append(pos)
+            alt_start = stack.pop() if stack else None
+            if alt_start is not None:
+                image_alts.append((alt_start, pos))
             pos += 1
             continue
         pos += 1
 
-    spans: list[tuple[int, int]] = []
+    spans: list[tuple[int, int, int, int]] = []
     scan_floor = 0
-    for close_idx in image_close_brackets:
+    for alt_start, close_idx in image_alts:
         if close_idx < scan_floor:
             continue
         open_paren = close_idx + 1
@@ -653,7 +718,7 @@ def _find_wrapped_base64_image_destinations(masked: str) -> list[tuple[int, int]
         if not _has_wrapped_destination_boundary(masked, cur):
             continue
 
-        spans.append((dest_start, dest_end))
+        spans.append((dest_start, dest_end, alt_start, close_idx))
         scan_floor = dest_end
 
     return spans
@@ -712,8 +777,16 @@ def _extract_docx_images(
         if wrap_idx < n_wrap and wrapped_spans[wrap_idx][0] < end:
             continue
         hits.append((start, end, "uri", body[start:end]))
-    for start, end in wrapped_spans:
+    wrapped_alts = []
+    for start, end, alt_start, alt_end in wrapped_spans:
         hits.append((start, end, "wrapped", None))
+        # Keep only outermost alt spans so nested brackets are scanned once.
+        while wrapped_alts and wrapped_alts[-1][0] > alt_start:
+            wrapped_alts.pop()
+        wrapped_alts.append((alt_start, alt_end))
+    for start, end in wrapped_alts:
+        for pipe in _ALT_PIPE.finditer(body, start, end):
+            hits.append((pipe.end() - 1, pipe.end(), "pipe", None))
     for img in wf_images:
         hits.append((img.span[0], img.span[1], "image", img))
     hits.sort(key=lambda item: item[0])
@@ -861,9 +934,12 @@ def _extract_docx_images(
                 "warning: line-wrapped base64 image destination is not supported; replaced with placeholder"
             )
             replacements.append((start, end, "#image-unavailable"))
+        elif kind == "pipe":
+            if not replacements or replacements[-1][1] <= start:
+                replacements.append((start, end, r"\|"))
         elif kind == "image":
             img = obj
-            cleaned_alt = _rewrite_fragment_uris(img.alt)
+            cleaned_alt = _ALT_PIPE.sub(r"\1\\|", _rewrite_fragment_uris(img.alt))
             resolved_ref = _process_data_uri(img.target.strip())
             if resolved_ref is None:
                 replacements.append((start, end, f"![{cleaned_alt}](#image-unavailable)"))
