@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.0] - 2026-12-21
+
+### Added
+
+- **Domain Schema v2 & canonical scope mapping:**
+  - Added version-dispatched `domain-schema` v2 loading and validation with packaged JSON Schema `src/octopus_kb_compound/_schemas/domain-schema/v2.json` (and byte-identical mirror `schemas/domain-schema/v2.json`), dispatching to v2 only after recognizing version `2` so `v1.json`, v1 error-location vocabulary, v1/malformed-version precedence, and v0.7.0 / v0.8.0 outputs remain byte-identical when unused.
+  - Added per-relation `expand` (exact strings `true`/`false`, default `false`), top-level `scope_aliases` (rejecting blank entries, normalized collisions, self-aliases, chains, and cycles), and `mutually_exclusive_scopes` (requiring at least two distinct canonical members per group with no cross-group overlap), plus the shared `canonical_scope()` normalizer (NFKC, casefold, whitespace collapse, alias mapping; display values preserved) used across `applies_to`, `--scope`, exclusive groups, and v2 variant-conflict overlap.
+  - Added v2 example schema `examples/domain-schemas/pump-service-v2.yaml` and frozen v0.8.0 v1-schema compatibility matrix (`tests/test_domain_p2_step20_v080_baseline.py`). `manifest.json` records `domain_schema.version = 2` for v2 vaults.
+- **Deterministic graph queries (`graph_query.py`, CLI `octopus-kb graph ...`):**
+  - Added live vault-backed `octopus-kb graph resolve <query> --vault <v> [--scope S] [--variant V] [--json]` (schema: `schemas/cli/graph-resolve.json` + mirror) with identity-valid entity/title/alias matching, `duplicate_entity_id` ambiguity reporting, pre-ambiguity scope/variant filtering (`scope_invalid` > `scope_mismatch` > `variant_mismatch`), and 1-hop `expand: true` expansion with deduplicated exclusion accounting.
+  - Added `octopus-kb graph traverse <start> --vault <v> [--max-hops N] [--relation-type T ...] [--direction out|in|both] [--json]` (schema: `schemas/cli/graph-traverse.json` + mirror) running bounded BFS (`max_hops` `1..5`, union of declared relation types) with original deduplicated edge orientation/annotations and deterministic iterative DFS back-edge `cycles_detected` counting.
+  - Enforced index limits (≤ 20,000 participating pages, ≤ 200,000 raw relation entries before validation/dedup), per-query execution limits (≤ 5,000 candidate/visited pages, ≤ 20,000 examined candidate edges), a shared presentation budget (≤ 200 detail items and ≤ 256 KiB compact UTF-8 JSON across nested `{items, total, truncated}` collections; mandatory aggregates computed completely before presentation), and safe UTF-8 fallback (non-UTF-8-encodable page titles fall back to the page path instead of failing serialization).
+- **MCP read-only graph tools (`mcp/octopus_kb_mcp/`):**
+  - Appended `kb_graph_resolve` and `kb_graph_traverse` to `mcp/octopus_kb_mcp/server.py` (updating `tests/fixtures/mcp_tool_signatures.json` and `tests/test_mcp_contract_snapshot.py`) with per-request `resolve_vault`, CLI `--json` result parity, FastMCP SDK startup compatibility verification (`verify_fastmcp_adapter_compat`; declared dependency `mcp>=1,<2`, protocol verified on `mcp==1.30.0`), and a narrowly scoped pre-FastMCP argument validator enforcing exact JSON types (preserving literal `"null"`/`"[]"` strings, rejecting boolean/float/string coercion on `max_hops` and encoded lists) and payload bounds (`query`/`start`/`scope`/`variant` strings ≤ 500 chars, list arguments ≤ 50 items of ≤ 500 chars, whole argument mapping ≤ 64 KiB) with bounded one-line tool errors and no input or vault/profile-content echo.
+  - Updated `mcp/pyproject.toml` to require minimum core package version `octopus-kb>=0.9.0`.
+
 ## [0.8.0] - 2026-12-21
 
 ### Added

@@ -20,17 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = REPO_ROOT / "src" / "octopus_kb_compound"
 
 
-def test_pyproject_version_is_0_8_0():
+def test_pyproject_version_is_0_9_0():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.8.0"
+    assert data["project"]["version"] == "0.9.0"
     mcp_data = tomllib.loads((REPO_ROOT / "mcp" / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "octopus-kb>=0.8.0" in mcp_data["project"]["dependencies"]
+    assert "octopus-kb>=0.9.0" in mcp_data["project"]["dependencies"]
 
 
 def test_package_exposes_version_from_metadata():
     assert hasattr(octopus_kb_compound, "__version__")
     assert "__version__" in octopus_kb_compound.__all__
-    assert octopus_kb_compound.__version__ == "0.8.0"
+    assert octopus_kb_compound.__version__ == "0.9.0"
 
 
 def test_cli_version_flag_outputs_version_and_exits_0(capsys):
@@ -78,8 +78,32 @@ def test_llm_and_ingest_user_agent_derived_from_version_and_no_hardcoded_0_6(mon
     assert hardcoded == [], f"hardcoded 0.6 version strings found in: {hardcoded}"
 
 
+_HEADER_090 = re.compile(r"^## \[0\.9\.0\] - 2026-12-21$", re.M)
+_HEADER_080 = re.compile(r"^## \[0\.8\.0\] - 2026-12-21$", re.M)
 _HEADER_070 = re.compile(r"^## \[0\.7\.0\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
 _HEADER_062 = re.compile(r"^## \[0\.6\.2\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
+
+
+def test_changelog_has_0_9_0_release_header_and_mcp_floor():
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    match_090 = _HEADER_090.search(changelog)
+    match_080 = _HEADER_080.search(changelog)
+    assert match_090, "CHANGELOG.md lacks ## [0.9.0] - 2026-12-21"
+    assert match_080 and match_090.start() < match_080.start(), "0.9.0 must appear above 0.8.0"
+    sec_090 = changelog[match_090.end():match_080.start()]
+    for needle in (
+        "domain-schema",
+        "scope_aliases",
+        "mutually_exclusive_scopes",
+        "graph resolve",
+        "graph traverse",
+        "kb_graph_resolve",
+        "kb_graph_traverse",
+        "octopus-kb>=0.9.0",
+    ):
+        assert needle in sec_090, f"CHANGELOG [0.9.0] missing {needle!r}"
+    for forbidden in ("step-tree", "kb_graph_step_tree", "materialize"):
+        assert forbidden not in sec_090, f"CHANGELOG [0.9.0] must not mention held item {forbidden!r}"
 
 
 def _section_070(changelog: str) -> str:
