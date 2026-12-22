@@ -518,7 +518,7 @@ def test_per_interface_error_behavior_cli_mcp_cli_and_mcp_service(
     (bad_vault / "wiki").mkdir(parents=True)
     (bad_vault / ".octopus-kb").mkdir(parents=True)
     (bad_vault / ".octopus-kb" / "domain-schema.yaml").write_text(
-        "version: 2\ndomain: SECRET_BAD_SCHEMA_VAL\nentity_types: {}\n",
+        "version: 3\ndomain: SECRET_BAD_SCHEMA_VAL\nentity_types: {}\n",
         encoding="utf-8",
     )
     (bad_vault / "wiki" / "p.md").write_text(

@@ -1,0 +1,28 @@
+version: 2
+domain: pump_service
+
+entity_types:
+  fault_code:
+    required_fields: [applies_to]
+  repair_guide:
+    required_fields: [component, fault_mode]
+    field_types: { fault_mode: str, has_diagram: bool, torque_nm: float }
+  spec_sheet: {}
+
+relation_types:
+  maps_to:         { from: [fault_code],   to: [repair_guide], dangling: error, expand: true }
+  sub_guide:       { from: [repair_guide], to: [repair_guide], dangling: error, expand: false }
+  references_spec: { from: [repair_guide], to: [spec_sheet],   dangling: warning, expand: true }
+
+governance_checks:
+  distinct_variant: { entity_types: [repair_guide], key_field: fault_mode }
+  min_title_chars: 4
+
+scope_aliases:
+  "PX 100": PX-100
+  PX100: PX-100
+  "PX 200": PX-200
+  PX200: PX-200
+
+mutually_exclusive_scopes:
+  - [PX-100, PX-200]

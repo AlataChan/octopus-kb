@@ -117,7 +117,7 @@ def test_lint_domain_only_without_schema_exits_2(tmp_path: Path, capsys):
 
 def test_lint_invalid_schema_exits_2_no_partial_stdout_no_secret_echo(tmp_path: Path, capsys):
     vault = tmp_path / "vault"
-    _seed_base_vault(vault, schema_text="version: 2\ndomain: SECRET_LEAK_TOKEN\nentity_types: {}\n")
+    _seed_base_vault(vault, schema_text="version: 3\ndomain: SECRET_LEAK_TOKEN\nentity_types: {}\n")
 
     rc = cli_main(["lint", str(vault), "--json"])
     captured = capsys.readouterr()

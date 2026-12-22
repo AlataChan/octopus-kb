@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import importlib.resources as resources
 import json
@@ -78,6 +78,7 @@ RelationOutcome = Literal[
 ]
 
 _V1_SCHEMA_CACHE: dict[str, Any] | None = None
+_V2_SCHEMA_CACHE: dict[str, Any] | None = None
 
 
 class DomainSchemaError(ValueError):
@@ -97,6 +98,7 @@ class RelationTypeSpec:
     from_types: tuple[str, ...]
     to_types: tuple[str, ...]
     dangling: str = "error"
+    expand: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +121,9 @@ class DomainSchema:
     entity_types: dict[str, EntityTypeSpec]
     relation_types: dict[str, RelationTypeSpec]
     governance_checks: GovernanceChecks
+    scope_aliases: dict[str, str] = field(default_factory=dict)
+    mutually_exclusive_scopes: tuple[frozenset[str], ...] = ()
+    scope_exclusive_group: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,20 +217,27 @@ def _schema_error(code: str, detail: str) -> DomainSchemaError:
     return DomainSchemaError(collapsed)
 
 
-def _schema_path():
+def _schema_path(filename: str = "v1.json"):
     return (
         resources.files("octopus_kb_compound")
         .joinpath("_schemas")
         .joinpath("domain-schema")
-        .joinpath("v1.json")
+        .joinpath(filename)
     )
 
 
 def _load_v1_json_schema() -> dict[str, Any]:
     global _V1_SCHEMA_CACHE
     if _V1_SCHEMA_CACHE is None:
-        _V1_SCHEMA_CACHE = json.loads(_schema_path().read_text(encoding="utf-8"))
+        _V1_SCHEMA_CACHE = json.loads(_schema_path("v1.json").read_text(encoding="utf-8"))
     return _V1_SCHEMA_CACHE
+
+
+def _load_v2_json_schema() -> dict[str, Any]:
+    global _V2_SCHEMA_CACHE
+    if _V2_SCHEMA_CACHE is None:
+        _V2_SCHEMA_CACHE = json.loads(_schema_path("v2.json").read_text(encoding="utf-8"))
+    return _V2_SCHEMA_CACHE
 
 
 _BUILTIN_OS_OPEN = os.open
@@ -271,6 +283,14 @@ def escape_domain_text(text: str) -> str:
 
 def _norm_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def canonical_scope(value: str, schema: DomainSchema) -> str:
+    """Canonicalize a scope value: NFKC, casefold, whitespace collapse, then ``scope_aliases``."""
+    norm = _norm_text(value)
+    if not norm:
+        return ""
+    return schema.scope_aliases.get(norm, norm)
 
 
 def load_domain_schema(vault: str | Path) -> DomainSchema | None:
@@ -565,6 +585,25 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
     if not isinstance(raw_data, dict):
         raise _schema_error("invalid_root", "domain schema root must be a YAML mapping")
 
+    # Dispatch validation by parsed version; preserve exact v1 error precedence when version is 1 or missing.
+    ver_int: int | None = None
+    if "version" in raw_data:
+        ver_raw = raw_data["version"]
+        if not isinstance(ver_raw, str) or not CONFIG_INT_PATTERN.fullmatch(ver_raw):
+            raise _schema_error("invalid_version", "version must be integer 1 or 2")
+        ver_int = int(ver_raw)
+        if ver_int not in (1, 2):
+            raise _schema_error(
+                "unsupported_version",
+                "unsupported schema version (expected 1 or 2)",
+            )
+
+    if ver_int == 2:
+        return _validate_schema_v2(raw_data, sha256)
+    return _validate_schema_v1(raw_data, sha256)
+
+
+def _validate_schema_v1(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
     # Detect Phase 2 exclusive keys explicitly before JSON Schema validation.
     for key in PHASE2_TOP_KEYS:
         if key in raw_data:
@@ -586,16 +625,7 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
     # §3.1.1 Positional scalar conversion before JSON Schema validation.
     converted: dict[str, Any] = dict(raw_data)
     if "version" in converted:
-        ver_raw = converted["version"]
-        if not isinstance(ver_raw, str) or not CONFIG_INT_PATTERN.fullmatch(ver_raw):
-            raise _schema_error("invalid_version", "version must be integer 1")
-        ver_int = int(ver_raw)
-        if ver_int != 1:
-            raise _schema_error(
-                "unsupported_version",
-                "unsupported schema version (expected 1)",
-            )
-        converted["version"] = ver_int
+        converted["version"] = 1
 
     raw_gov = converted.get("governance_checks")
     if isinstance(raw_gov, dict):
@@ -620,6 +650,139 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
             f"schema validation failed at {location} ({first.validator})",
         )
 
+    return _build_validated_domain_schema(converted, sha256, version=1)
+
+
+def _validate_schema_v2(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
+    converted: dict[str, Any] = dict(raw_data)
+    converted["version"] = 2
+
+    raw_gov = converted.get("governance_checks")
+    if isinstance(raw_gov, dict):
+        gov_copy = dict(raw_gov)
+        if "min_title_chars" in gov_copy:
+            gov_copy["min_title_chars"] = _parse_config_int(
+                gov_copy["min_title_chars"],
+                "governance_checks.min_title_chars",
+                min_value=1,
+                max_value=100,
+            )
+        converted["governance_checks"] = gov_copy
+
+    raw_rels = converted.get("relation_types")
+    if isinstance(raw_rels, dict):
+        rels_copy: dict[str, Any] = {}
+        for rel_name, rel_spec in raw_rels.items():
+            if isinstance(rel_spec, dict):
+                spec_copy = dict(rel_spec)
+                if "expand" in spec_copy:
+                    raw_exp = spec_copy["expand"]
+                    if raw_exp == "true":
+                        spec_copy["expand"] = True
+                    elif raw_exp == "false":
+                        spec_copy["expand"] = False
+                    else:
+                        raise _schema_error(
+                            "invalid_expand",
+                            "relation_types.expand must be exact 'true' or 'false'",
+                        )
+                rels_copy[rel_name] = spec_copy
+            else:
+                rels_copy[rel_name] = rel_spec
+        converted["relation_types"] = rels_copy
+
+    validator = Draft202012Validator(_load_v2_json_schema())
+    errors = sorted(validator.iter_errors(converted), key=lambda e: [str(p) for p in e.absolute_path])
+    if errors:
+        first = errors[0]
+        location = _safe_error_location(first)
+        raise _schema_error(
+            "validation_failed",
+            f"schema validation failed at {location} ({first.validator})",
+        )
+
+    # Validate v2 scope_aliases (blank, control chars, normalized key collisions, self-alias, chains/cycles).
+    scope_aliases_map: dict[str, str] = {}
+    for raw_alias, raw_canon in converted.get("scope_aliases", {}).items():
+        if _has_control_chars(raw_alias) or _has_control_chars(raw_canon):
+            raise _schema_error("invalid_scope_alias", "scope_aliases entries must not contain control characters")
+        if not _is_utf8_encodable(raw_alias) or not _is_utf8_encodable(raw_canon):
+            raise _schema_error("invalid_scope_alias", "scope_aliases entries must be valid UTF-8")
+        norm_alias = _norm_text(raw_alias)
+        norm_canon = _norm_text(raw_canon)
+        if not norm_alias or not norm_canon:
+            raise _schema_error("blank_scope_alias", "scope_aliases keys and targets must be non-blank")
+        if norm_alias in scope_aliases_map:
+            raise _schema_error(
+                "duplicate_scope_alias",
+                "scope_aliases contains keys that collide after normalization",
+            )
+        if norm_alias == norm_canon:
+            raise _schema_error(
+                "self_scope_alias",
+                "scope_aliases entry cannot map an alias to itself",
+            )
+        scope_aliases_map[norm_alias] = norm_canon
+
+    for norm_canon in scope_aliases_map.values():
+        if norm_canon in scope_aliases_map:
+            raise _schema_error(
+                "scope_alias_chain",
+                "scope_aliases canonical target cannot itself be an alias",
+            )
+
+    # Validate v2 mutually_exclusive_scopes (>= 2 distinct canonical members per group; no cross-group overlap).
+    exclusive_groups: list[frozenset[str]] = []
+    scope_to_group: dict[str, int] = {}
+    for group in converted.get("mutually_exclusive_scopes", ()):
+        canon_members: set[str] = set()
+        for raw_member in group:
+            if _has_control_chars(raw_member) or not _is_utf8_encodable(raw_member):
+                raise _schema_error(
+                    "invalid_exclusive_scope",
+                    "mutually_exclusive_scopes member contains invalid characters",
+                )
+            norm_member = _norm_text(raw_member)
+            if not norm_member:
+                raise _schema_error(
+                    "blank_exclusive_scope",
+                    "mutually_exclusive_scopes member must be non-blank",
+                )
+            canon_members.add(scope_aliases_map.get(norm_member, norm_member))
+        if len(canon_members) < 2:
+            raise _schema_error(
+                "invalid_exclusive_group",
+                "mutually_exclusive_scopes group must contain at least two distinct canonical scopes",
+            )
+        group_idx = len(exclusive_groups)
+        for member in sorted(canon_members):
+            if member in scope_to_group:
+                raise _schema_error(
+                    "overlapping_exclusive_group",
+                    "a canonical scope cannot appear in more than one mutually_exclusive_scopes group",
+                )
+            scope_to_group[member] = group_idx
+        exclusive_groups.append(frozenset(canon_members))
+
+    return _build_validated_domain_schema(
+        converted,
+        sha256,
+        version=2,
+        scope_aliases=scope_aliases_map,
+        mutually_exclusive_scopes=tuple(exclusive_groups),
+        scope_exclusive_group=scope_to_group,
+    )
+
+
+def _build_validated_domain_schema(
+    converted: dict[str, Any],
+    sha256: str,
+    *,
+    version: int,
+    scope_aliases: dict[str, str] | None = None,
+    mutually_exclusive_scopes: tuple[frozenset[str], ...] = (),
+    scope_exclusive_group: dict[str, int] | None = None,
+) -> DomainSchema:
     # Additional cross-reference and character checks (never echoing untrusted values).
     domain_name: str = converted["domain"]
     if domain_name != domain_name.strip() or _has_control_chars(domain_name):
@@ -670,6 +833,7 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
             from_types=from_types,
             to_types=to_types,
             dangling=rel_body.get("dangling", "error"),
+            expand=bool(rel_body.get("expand", False)) if version >= 2 else False,
         )
 
     gov_data = converted.get("governance_checks") or {}
@@ -705,12 +869,15 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
     )
 
     return DomainSchema(
-        version=1,
+        version=version,
         domain=domain_name,
         sha256=sha256,
         entity_types=entity_types,
         relation_types=relation_types,
         governance_checks=governance,
+        scope_aliases=dict(scope_aliases) if scope_aliases else {},
+        mutually_exclusive_scopes=mutually_exclusive_scopes,
+        scope_exclusive_group=dict(scope_exclusive_group) if scope_exclusive_group else {},
     )
 
 
@@ -727,9 +894,12 @@ def _safe_error_location(error) -> str:
         "from",
         "to",
         "dangling",
+        "expand",
         "distinct_variant",
         "key_field",
         "min_title_chars",
+        "scope_aliases",
+        "mutually_exclusive_scopes",
     }
     parts: list[str] = []
     for seg in error.absolute_path:
@@ -1568,7 +1738,10 @@ def _resolve_relation_item(
     return _result("valid", target_path=candidate_path, **common)
 
 
-def _find_variant_conflicts(group_entries: list[DomainPageEntry]) -> list[DomainPageEntry]:
+def _find_variant_conflicts(
+    group_entries: list[DomainPageEntry],
+    schema: DomainSchema,
+) -> list[DomainPageEntry]:
     """Return conflicting entries in one ``(key, variant)`` group using linear bucket indexing."""
     if len(group_entries) < 2:
         return []
@@ -1576,7 +1749,7 @@ def _find_variant_conflicts(group_entries: list[DomainPageEntry]) -> list[Domain
         return list(group_entries)
     scope_buckets: dict[str, list[DomainPageEntry]] = defaultdict(list)
     for entry in group_entries:
-        seen_scopes = {_norm_text(sc) for sc in entry.applies_to}
+        seen_scopes = {canonical_scope(sc, schema) for sc in entry.applies_to}
         for sc in seen_scopes:
             scope_buckets[sc].append(entry)
     conflicting_paths: set[str] = set()
@@ -1642,7 +1815,7 @@ def lint_domain_pages(pages: list[PageRecord], index: DomainIndex) -> list[LintF
             groups[(norm_key, norm_var)].append(entry)
 
         for (norm_key, norm_var), group_entries in sorted(groups.items()):
-            conflicting = _find_variant_conflicts(group_entries)
+            conflicting = _find_variant_conflicts(group_entries, index.schema)
             if not conflicting:
                 continue
             conflicting.sort(key=lambda e: e.path)

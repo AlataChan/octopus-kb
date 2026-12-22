@@ -75,7 +75,7 @@ def _make_broken_vault(root: Path, secret: str) -> Path:
     (root / "wiki").mkdir(parents=True)
     (root / ".octopus-kb").mkdir(parents=True)
     (root / ".octopus-kb" / "domain-schema.yaml").write_text(
-        f"version: 2\ndomain: {secret}\nentity_types: {{}}\n",
+        f"version: 3\ndomain: {secret}\nentity_types: {{}}\n",
         encoding="utf-8",
     )
     (root / "wiki" / "page.md").write_text(

@@ -390,9 +390,9 @@ def test_loader_rejects_too_many_yaml_events(tmp_path: Path):
             "SECRET_DUP",
         ),
         (
-            "version_2",
-            "version: 2\ndomain: SECRET_V2\nentity_types: {}\n",
-            "SECRET_V2",
+            "version_3",
+            "version: 3\ndomain: SECRET_V3\nentity_types: {}\n",
+            "SECRET_V3",
         ),
         (
             "unknown_nested_key",
