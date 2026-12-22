@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AlataChan/octopus-kb/schemas/cli/graph-resolve.json",
+  "title": "Graph Resolve CLI output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "query",
+    "scope",
+    "canonical_scope",
+    "variant",
+    "status",
+    "ambiguous_reason",
+    "matched",
+    "ambiguous",
+    "excluded_by_scope",
+    "excluded_counts"
+  ],
+  "properties": {
+    "query": {"type": "string"},
+    "scope": {"type": ["string", "null"]},
+    "canonical_scope": {"type": ["string", "null"]},
+    "variant": {"type": ["string", "null"]},
+    "status": {"type": "string", "enum": ["matched", "ambiguous", "not_found"]},
+    "ambiguous_reason": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "enum": ["duplicate_entity_id", "multiple_matches"]}
+      ]
+    },
+    "matched": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "entity_id", "entity_type", "title", "expanded"],
+          "properties": {
+            "path": {"type": "string"},
+            "entity_id": {"type": "string"},
+            "entity_type": {"type": "string"},
+            "title": {"type": "string"},
+            "expanded": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["items", "total", "truncated"],
+              "properties": {
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["relation_type", "path", "entity_id"],
+                    "properties": {
+                      "relation_type": {"type": "string"},
+                      "path": {"type": "string"},
+                      "entity_id": {"type": "string"},
+                      "condition": {"type": "string"},
+                      "via_cause": {"type": "string"},
+                      "note": {"type": "string"}
+                    }
+                  }
+                },
+                "total": {"type": "integer", "minimum": 0},
+                "truncated": {"type": "boolean"}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ambiguous": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "entity_id", "entity_type", "title"],
+            "properties": {
+              "path": {"type": "string"},
+              "entity_id": {"type": "string"},
+              "entity_type": {"type": ["string", "null"]},
+              "title": {"type": "string"}
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "excluded_by_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "reason"],
+            "properties": {
+              "path": {"type": "string"},
+              "reason": {
+                "type": "string",
+                "enum": ["scope_invalid", "scope_mismatch", "variant_mismatch"]
+              }
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "excluded_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope_invalid", "scope_mismatch", "variant_mismatch"],
+      "properties": {
+        "scope_invalid": {"type": "integer", "minimum": 0},
+        "scope_mismatch": {"type": "integer", "minimum": 0},
+        "variant_mismatch": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

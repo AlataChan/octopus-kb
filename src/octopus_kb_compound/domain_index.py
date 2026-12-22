@@ -85,6 +85,10 @@ class DomainSchemaError(ValueError):
     """Raised when ``.octopus-kb/domain-schema.yaml`` exists but cannot be safely loaded or validated."""
 
 
+class DomainIndexLimitError(ValueError):
+    """Raised when building a domain index exceeds configured participating-page or relation limits."""
+
+
 @dataclass(frozen=True, slots=True)
 class EntityTypeSpec:
     name: str
@@ -950,10 +954,17 @@ def _validate_typed_value(raw: Any, expected_type: str) -> bool:
     return False
 
 
-def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainIndex:
+def build_domain_index(
+    pages: list[PageRecord],
+    schema: DomainSchema,
+    *,
+    max_participating_pages: int | None = None,
+    max_raw_relations: int | None = None,
+) -> DomainIndex:
     """Build the three shared lookup tables and resolve relations from ``pages``."""
     visible_pages: dict[str, PageRecord] = {}
     participating_pages: list[PageRecord] = []
+    raw_relation_total = 0
 
     for page in pages:
         if not _is_visible_wiki_page(page.path):
@@ -961,6 +972,21 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
         visible_pages[page.path] = page
         if "entity_type" in page.frontmatter and page.frontmatter["entity_type"] is not None:
             participating_pages.append(page)
+            if (
+                max_participating_pages is not None
+                and len(participating_pages) > max_participating_pages
+            ):
+                raise DomainIndexLimitError(
+                    f"domain_index_limit_exceeded: participating pages exceed limit of {max_participating_pages}"
+                )
+            if max_raw_relations is not None:
+                rels_raw = page.frontmatter.get("relations")
+                if isinstance(rels_raw, list):
+                    raw_relation_total += len(rels_raw)
+                    if raw_relation_total > max_raw_relations:
+                        raise DomainIndexLimitError(
+                            f"domain_index_limit_exceeded: raw relation entries exceed limit of {max_raw_relations}"
+                        )
 
     # Pass 1: validate entity_type & entity_id to populate id_table and identity_valid.
     prelim_et: dict[str, str | None] = {}

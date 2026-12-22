@@ -29,6 +29,10 @@ from octopus_kb_compound.frontmatter import (
     has_frontmatter_delimiter,
     parse_document,
 )
+from octopus_kb_compound.graph_query import (
+    GraphQueryError,
+    resolve_entity,
+)
 from octopus_kb_compound.impact import find_impacted_pages
 from octopus_kb_compound.ingest import OptionalDependencyMissing
 from octopus_kb_compound.inbox import (
@@ -183,6 +187,18 @@ def build_parser() -> argparse.ArgumentParser:
     neighbors_parser.add_argument("page", type=Path)
     neighbors_parser.add_argument("--vault", required=True, type=Path)
     neighbors_parser.add_argument("--json", action="store_true")
+
+    graph_parser = subparsers.add_parser("graph", help="Run deterministic queries over the typed domain graph.")
+    graph_subparsers = graph_parser.add_subparsers(dest="graph_command", required=True)
+    graph_resolve_parser = graph_subparsers.add_parser(
+        "resolve",
+        help="Resolve an entity by ID, title, or alias with optional scope/variant filtering and 1-hop expansion.",
+    )
+    graph_resolve_parser.add_argument("query")
+    graph_resolve_parser.add_argument("--vault", required=True, type=Path)
+    graph_resolve_parser.add_argument("--scope", default=None)
+    graph_resolve_parser.add_argument("--variant", default=None)
+    graph_resolve_parser.add_argument("--json", action="store_true")
 
     propose_parser = subparsers.add_parser("propose", help="Ask an LLM to propose safe KB changes from a raw source.")
     propose_parser.add_argument("raw_file", type=Path)
@@ -602,6 +618,34 @@ def _main(argv: list[str] | None = None) -> int:
             _print_neighbors_result(data)
         return 0
 
+    if args.command == "graph":
+        rc = _validate_vault_dir(args.vault)
+        if rc is not None:
+            return rc
+        if args.graph_command == "resolve":
+            try:
+                qres = resolve_entity(
+                    args.vault,
+                    args.query,
+                    scope=args.scope,
+                    variant=args.variant,
+                )
+            except (DomainSchemaError, GraphQueryError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            if args.json:
+                print(
+                    json.dumps(
+                        qres.payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+            else:
+                _print_graph_resolve_result(qres.payload)
+            return qres.exit_code
+
     if args.command == "propose":
         try:
             result = propose_from_raw(
@@ -861,6 +905,65 @@ def _print_neighbors_result(result: dict) -> None:
             print(f"outbound\t{outbound['path']}\t{outbound['via']}")
     for command in result["next"]:
         print(f"next\t{command}")
+
+
+def _print_graph_resolve_result(result: dict) -> None:
+    status = result["status"]
+    matched = result["matched"]
+    if status == "matched" and matched is not None:
+        print(
+            f"matched\t{escape_domain_text(matched['path'])}\t"
+            f"{escape_domain_text(matched['entity_id'])}\t"
+            f"{escape_domain_text(matched['entity_type'])}\t"
+            f"{escape_domain_text(matched['title'])}"
+        )
+        expanded = matched["expanded"]
+        for item in expanded["items"]:
+            parts = [
+                "expanded",
+                escape_domain_text(item["relation_type"]),
+                escape_domain_text(item["path"]),
+                escape_domain_text(item["entity_id"]),
+            ]
+            for opt in ("condition", "via_cause", "note"):
+                if opt in item:
+                    parts.append(f"{opt}={escape_domain_text(item[opt])}")
+            print("\t".join(parts))
+        if expanded["truncated"]:
+            print(f"expanded_truncated\t{len(expanded['items'])}\t{expanded['total']}")
+    elif status == "ambiguous":
+        amb = result["ambiguous"]
+        reason = result.get("ambiguous_reason") or "multiple_matches"
+        print(f"ambiguous\t{escape_domain_text(reason)}\t{amb['total']}")
+        for item in amb["items"]:
+            et = item["entity_type"] or ""
+            print(
+                f"candidate\t{escape_domain_text(item['path'])}\t"
+                f"{escape_domain_text(item['entity_id'])}\t"
+                f"{escape_domain_text(et)}\t"
+                f"{escape_domain_text(item['title'])}"
+            )
+        if amb["truncated"]:
+            print(f"ambiguous_truncated\t{len(amb['items'])}\t{amb['total']}")
+    else:
+        print(f"not_found\t{escape_domain_text(result['query'])}")
+
+    excl = result["excluded_by_scope"]
+    counts = result["excluded_counts"]
+    if excl["total"] > 0:
+        print(
+            "excluded_counts\t"
+            f"scope_invalid={counts['scope_invalid']}\t"
+            f"scope_mismatch={counts['scope_mismatch']}\t"
+            f"variant_mismatch={counts['variant_mismatch']}"
+        )
+        for item in excl["items"]:
+            print(
+                f"excluded\t{escape_domain_text(item['path'])}\t"
+                f"{escape_domain_text(item['reason'])}"
+            )
+        if excl["truncated"]:
+            print(f"excluded_truncated\t{len(excl['items'])}\t{excl['total']}")
 
 
 def _load_approval(path: Path | None) -> dict | None:
