@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AlataChan/octopus-kb/schemas/cli/graph-traverse.json",
+  "title": "Graph Traverse CLI output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "start",
+    "max_hops",
+    "direction",
+    "relation_types",
+    "status",
+    "ambiguous_reason",
+    "start_node",
+    "cycles_detected",
+    "ambiguous",
+    "nodes",
+    "edges"
+  ],
+  "properties": {
+    "start": {"type": "string"},
+    "max_hops": {"type": "integer", "minimum": 1, "maximum": 5},
+    "direction": {"type": "string", "enum": ["out", "in", "both"]},
+    "relation_types": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "status": {"type": "string", "enum": ["ok", "ambiguous", "not_found"]},
+    "ambiguous_reason": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "enum": ["duplicate_entity_id", "multiple_matches"]}
+      ]
+    },
+    "start_node": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "entity_id", "entity_type", "title"],
+          "properties": {
+            "path": {"type": "string"},
+            "entity_id": {"type": "string"},
+            "entity_type": {"type": "string"},
+            "title": {"type": "string"}
+          }
+        }
+      ]
+    },
+    "cycles_detected": {"type": "integer", "minimum": 0},
+    "ambiguous": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "entity_id", "entity_type", "title"],
+            "properties": {
+              "path": {"type": "string"},
+              "entity_id": {"type": "string"},
+              "entity_type": {"type": ["string", "null"]},
+              "title": {"type": "string"}
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "nodes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "entity_id", "entity_type", "title", "hop"],
+            "properties": {
+              "path": {"type": "string"},
+              "entity_id": {"type": "string"},
+              "entity_type": {"type": "string"},
+              "title": {"type": "string"},
+              "hop": {"type": "integer", "minimum": 0, "maximum": 5}
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "edges": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "target", "relation_type", "hop"],
+            "properties": {
+              "source": {"type": "string"},
+              "target": {"type": "string"},
+              "relation_type": {"type": "string"},
+              "hop": {"type": "integer", "minimum": 1, "maximum": 5},
+              "condition": {"type": "string"},
+              "via_cause": {"type": "string"},
+              "note": {"type": "string"}
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    }
+  }
+}

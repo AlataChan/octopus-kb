@@ -32,6 +32,7 @@ from octopus_kb_compound.frontmatter import (
 from octopus_kb_compound.graph_query import (
     GraphQueryError,
     resolve_entity,
+    traverse_graph,
 )
 from octopus_kb_compound.impact import find_impacted_pages
 from octopus_kb_compound.ingest import OptionalDependencyMissing
@@ -199,6 +200,26 @@ def build_parser() -> argparse.ArgumentParser:
     graph_resolve_parser.add_argument("--scope", default=None)
     graph_resolve_parser.add_argument("--variant", default=None)
     graph_resolve_parser.add_argument("--json", action="store_true")
+    graph_traverse_parser = graph_subparsers.add_parser(
+        "traverse",
+        help="Traverse deduplicated typed relations via bounded BFS with deterministic cycle counting.",
+    )
+    graph_traverse_parser.add_argument("start")
+    graph_traverse_parser.add_argument("--vault", required=True, type=Path)
+    graph_traverse_parser.add_argument("--max-hops", type=int, default=2)
+    graph_traverse_parser.add_argument(
+        "--relation-type",
+        dest="relation_types",
+        action="append",
+        default=None,
+        help="Repeatable filter for declared relation types (union).",
+    )
+    graph_traverse_parser.add_argument(
+        "--direction",
+        choices=("out", "in", "both"),
+        default="out",
+    )
+    graph_traverse_parser.add_argument("--json", action="store_true")
 
     propose_parser = subparsers.add_parser("propose", help="Ask an LLM to propose safe KB changes from a raw source.")
     propose_parser.add_argument("raw_file", type=Path)
@@ -645,6 +666,30 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 _print_graph_resolve_result(qres.payload)
             return qres.exit_code
+        if args.graph_command == "traverse":
+            try:
+                qres = traverse_graph(
+                    args.vault,
+                    args.start,
+                    max_hops=args.max_hops,
+                    relation_types=args.relation_types,
+                    direction=args.direction,
+                )
+            except (DomainSchemaError, GraphQueryError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            if args.json:
+                print(
+                    json.dumps(
+                        qres.payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+            else:
+                _print_graph_traverse_result(qres.payload)
+            return qres.exit_code
 
     if args.command == "propose":
         try:
@@ -964,6 +1009,60 @@ def _print_graph_resolve_result(result: dict) -> None:
             )
         if excl["truncated"]:
             print(f"excluded_truncated\t{len(excl['items'])}\t{excl['total']}")
+
+
+def _print_graph_traverse_result(result: dict) -> None:
+    status = result["status"]
+    if status == "ok":
+        start_node = result["start_node"]
+        print(
+            f"start\t{escape_domain_text(start_node['path'])}\t"
+            f"{escape_domain_text(start_node['entity_id'])}\t"
+            f"{escape_domain_text(start_node['entity_type'])}\t"
+            f"{escape_domain_text(start_node['title'])}"
+        )
+        print(f"cycles_detected\t{result['cycles_detected']}")
+        nodes = result["nodes"]
+        for node in nodes["items"]:
+            print(
+                f"node\t{node['hop']}\t{escape_domain_text(node['path'])}\t"
+                f"{escape_domain_text(node['entity_id'])}\t"
+                f"{escape_domain_text(node['entity_type'])}\t"
+                f"{escape_domain_text(node['title'])}"
+            )
+        if nodes["truncated"]:
+            print(f"nodes_truncated\t{len(nodes['items'])}\t{nodes['total']}")
+        edges = result["edges"]
+        for edge in edges["items"]:
+            parts = [
+                "edge",
+                str(edge["hop"]),
+                escape_domain_text(edge["source"]),
+                escape_domain_text(edge["target"]),
+                escape_domain_text(edge["relation_type"]),
+            ]
+            for opt in ("condition", "via_cause", "note"):
+                if opt in edge:
+                    parts.append(f"{opt}={escape_domain_text(edge[opt])}")
+            print("\t".join(parts))
+        if edges["truncated"]:
+            print(f"edges_truncated\t{len(edges['items'])}\t{edges['total']}")
+    elif status == "ambiguous":
+        amb = result["ambiguous"]
+        reason = result.get("ambiguous_reason") or "multiple_matches"
+        print(f"ambiguous\t{escape_domain_text(reason)}\t{amb['total']}")
+        for item in amb["items"]:
+            et = item["entity_type"] or ""
+            print(
+                f"candidate\t{escape_domain_text(item['path'])}\t"
+                f"{escape_domain_text(item['entity_id'])}\t"
+                f"{escape_domain_text(et)}\t"
+                f"{escape_domain_text(item['title'])}"
+            )
+        if amb["truncated"]:
+            print(f"ambiguous_truncated\t{len(amb['items'])}\t{amb['total']}")
+    else:
+        print(f"not_found\t{escape_domain_text(result['start'])}")
 
 
 def _load_approval(path: Path | None) -> dict | None:

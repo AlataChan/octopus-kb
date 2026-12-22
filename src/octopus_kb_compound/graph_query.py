@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -32,6 +33,9 @@ MAX_TREE_ROWS_EXAMINED = 2_000
 MAX_DETAIL_ITEMS = 200
 MAX_JSON_BYTES = 256 * 1024
 MAX_QUERY_ERROR_CHARS = 240
+MIN_TRAVERSE_HOPS = 1
+MAX_TRAVERSE_HOPS = 5
+VALID_TRAVERSE_DIRECTIONS = frozenset({"out", "in", "both"})
 
 _EXCLUSION_REASONS = ("scope_invalid", "scope_mismatch", "variant_mismatch")
 
@@ -414,6 +418,233 @@ def resolve_entity(
     _apply_shared_budget(
         payload,
         budget_order,
+        max_items=max_detail_items,
+        max_bytes=max_json_bytes,
+    )
+    return GraphQueryResult(exit_code=exit_code, payload=payload)
+
+
+def _count_dfs_back_edges(
+    ordered_nodes: list[str],
+    discovered_edges: list[TypedEdge],
+) -> int:
+    """Count DFS back edges in the discovered directed subgraph (iterative, deterministic)."""
+    sub_adj: dict[str, list[TypedEdge]] = defaultdict(list)
+    for edge in discovered_edges:
+        sub_adj[edge.source_path].append(edge)
+    for adj in sub_adj.values():
+        adj.sort(key=lambda e: e.dedupe_key())
+
+    color: dict[str, int] = {node: 0 for node in ordered_nodes}
+    back_edges = 0
+    for root in ordered_nodes:
+        if color[root] != 0:
+            continue
+        color[root] = 1
+        stack: list[tuple[str, list[TypedEdge], int]] = [(root, sub_adj.get(root, []), 0)]
+        while stack:
+            u, adj, idx = stack[-1]
+            if idx >= len(adj):
+                color[u] = 2
+                stack.pop()
+                continue
+            stack[-1] = (u, adj, idx + 1)
+            v = adj[idx].target_path
+            v_color = color.get(v, 0)
+            if v_color == 1:
+                back_edges += 1
+            elif v_color == 0:
+                color[v] = 1
+                stack.append((v, sub_adj.get(v, []), 0))
+    return back_edges
+
+
+def traverse_graph(
+    vault: str | Path,
+    start: str,
+    *,
+    max_hops: int = 2,
+    relation_types: list[str] | None = None,
+    direction: str = "out",
+    index: DomainIndex | None = None,
+    max_visited_pages: int = MAX_QUERY_CANDIDATE_PAGES,
+    max_examined_edges: int = MAX_QUERY_EXAMINED_EDGES,
+    max_detail_items: int = MAX_DETAIL_ITEMS,
+    max_json_bytes: int = MAX_JSON_BYTES,
+) -> GraphQueryResult:
+    """C2 ``graph traverse``: bounded BFS over deduplicated typed edges with DFS cycle count."""
+    _validate_non_blank_input(start, "start")
+    if isinstance(max_hops, bool) or not isinstance(max_hops, int):
+        raise _query_error("invalid_max_hops", "max_hops must be an integer between 1 and 5")
+    if max_hops < MIN_TRAVERSE_HOPS or max_hops > MAX_TRAVERSE_HOPS:
+        raise _query_error(
+            "invalid_max_hops",
+            f"max_hops must be between {MIN_TRAVERSE_HOPS} and {MAX_TRAVERSE_HOPS}",
+        )
+    if not isinstance(direction, str) or direction not in VALID_TRAVERSE_DIRECTIONS:
+        raise _query_error("invalid_direction", "direction must be 'out', 'in', or 'both'")
+
+    idx = index if index is not None else load_query_index(vault)
+    schema = idx.schema
+
+    allowed_types: set[str] | None = None
+    normalized_rel_types: list[str] = []
+    if relation_types:
+        seen_rel: set[str] = set()
+        for rel_t in relation_types:
+            if not isinstance(rel_t, str) or rel_t not in schema.relation_types:
+                raise _query_error(
+                    "undeclared_relation_type",
+                    "relation_type must be declared in the domain schema",
+                )
+            seen_rel.add(rel_t)
+        allowed_types = seen_rel
+        normalized_rel_types = sorted(seen_rel)
+
+    match_kind, candidates = _match_candidates(
+        start, idx, max_candidates=max_visited_pages
+    )
+
+    start_node: dict[str, Any] | None = None
+    ambiguous_reason: str | None = None
+    ambiguous_full: list[dict[str, Any]] = []
+    nodes_full: list[dict[str, Any]] = []
+    edges_full: list[dict[str, Any]] = []
+    cycles_detected = 0
+
+    if match_kind == "duplicate_entity_id":
+        status = "ambiguous"
+        ambiguous_reason = "duplicate_entity_id"
+        exit_code = 1
+        ambiguous_full = [
+            _candidate_summary(entry, fallback_entity_id=start) for entry in candidates
+        ]
+    elif len(candidates) == 0:
+        status = "not_found"
+        exit_code = 1
+    elif len(candidates) > 1:
+        status = "ambiguous"
+        ambiguous_reason = "multiple_matches"
+        exit_code = 1
+        ambiguous_full = [_candidate_summary(entry) for entry in candidates]
+    else:
+        root_entry = candidates[0]
+        assert root_entry.entity_id is not None and root_entry.entity_type is not None
+        status = "ok"
+        exit_code = 0
+        start_node = _candidate_summary(root_entry)
+
+        # Build adjacency lists (linear pass over index.typed_edges; already sorted by dedupe_key).
+        outgoing: dict[str, list[TypedEdge]] = defaultdict(list)
+        incoming: dict[str, list[TypedEdge]] = defaultdict(list)
+        for edge in idx.typed_edges:
+            outgoing[edge.source_path].append(edge)
+            incoming[edge.target_path].append(edge)
+
+        visited_hop: dict[str, int] = {root_entry.path: 0}
+        discovered_edges: dict[tuple[str, str, str, str, str, str], tuple[int, TypedEdge]] = {}
+        frontier: set[str] = {root_entry.path}
+        examined_edges = 0
+
+        for hop in range(max_hops):
+            if not frontier:
+                break
+            next_frontier: set[str] = set()
+            for u in sorted(frontier):
+                if direction == "out":
+                    cand_edges = outgoing.get(u, ())
+                elif direction == "in":
+                    cand_edges = incoming.get(u, ())
+                else:
+                    cand_edges = list(outgoing.get(u, ())) + [
+                        e for e in incoming.get(u, ()) if e.source_path != u
+                    ]
+                for edge in cand_edges:
+                    examined_edges += 1
+                    if examined_edges > max_examined_edges:
+                        raise _query_error(
+                            "edge_limit_exceeded",
+                            f"examined candidate edges exceed limit of {max_examined_edges}",
+                        )
+                    if allowed_types is not None and edge.relation_type not in allowed_types:
+                        continue
+                    key = edge.dedupe_key()
+                    if key not in discovered_edges:
+                        discovered_edges[key] = (hop + 1, edge)
+                    neighbor = edge.target_path if edge.source_path == u else edge.source_path
+                    if neighbor not in visited_hop:
+                        visited_hop[neighbor] = hop + 1
+                        if len(visited_hop) > max_visited_pages:
+                            raise _query_error(
+                                "visited_limit_exceeded",
+                                f"distinct visited pages exceed limit of {max_visited_pages}",
+                            )
+                        next_frontier.add(neighbor)
+            frontier = next_frontier
+
+        ordered_node_paths = sorted(visited_hop, key=lambda p: (visited_hop[p], p))
+        ordered_edge_pairs = sorted(
+            discovered_edges.values(),
+            key=lambda pair: (pair[0], pair[1].dedupe_key()),
+        )
+
+        cycles_detected = _count_dfs_back_edges(
+            ordered_node_paths, [edge for _, edge in ordered_edge_pairs]
+        )
+
+        for path in ordered_node_paths:
+            entry = idx.entries[path]
+            assert entry.entity_id is not None and entry.entity_type is not None
+            nodes_full.append(
+                {
+                    "path": entry.path,
+                    "entity_id": entry.entity_id,
+                    "entity_type": entry.entity_type,
+                    "title": entry.page.title,
+                    "hop": visited_hop[path],
+                }
+            )
+
+        for discovery_hop, edge in ordered_edge_pairs:
+            edge_obj: dict[str, Any] = {
+                "source": edge.source_path,
+                "target": edge.target_path,
+                "relation_type": edge.relation_type,
+                "hop": discovery_hop,
+            }
+            if edge.condition:
+                edge_obj["condition"] = edge.condition
+            if edge.via_cause:
+                edge_obj["via_cause"] = edge.via_cause
+            if edge.note:
+                edge_obj["note"] = edge.note
+            edges_full.append(edge_obj)
+
+    ambiguous_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
+    nodes_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
+    edges_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
+
+    payload: dict[str, Any] = {
+        "start": start,
+        "max_hops": max_hops,
+        "direction": direction,
+        "relation_types": normalized_rel_types,
+        "status": status,
+        "ambiguous_reason": ambiguous_reason,
+        "start_node": start_node,
+        "cycles_detected": cycles_detected,
+        "ambiguous": ambiguous_coll,
+        "nodes": nodes_coll,
+        "edges": edges_coll,
+    }
+
+    _apply_shared_budget(
+        payload,
+        [
+            (ambiguous_coll, ambiguous_full),
+            (nodes_coll, nodes_full),
+            (edges_coll, edges_full),
+        ],
         max_items=max_detail_items,
         max_bytes=max_json_bytes,
     )
