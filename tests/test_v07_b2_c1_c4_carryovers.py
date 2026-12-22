@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from pathlib import Path
 from time import perf_counter
@@ -30,19 +31,65 @@ def _pg(path: str, title: str, aliases: list[str] | None = None) -> PageRecord:
     )
 
 
-# --- C1: O(n log n) or better suggest_links overlap suppression ---
+# --- C1: O(n log n) or better suggest_links overlap suppression (scaling check, not fixed wall-clock) ---
 
 
-def test_c1_suggest_links_8000_repeated_mentions_under_0_1s_and_no_spurious_submatch():
+def _subquadratic_ratio(
+    t_small: float,
+    t_large: float,
+    *,
+    min_denominator: float = 1e-4,
+) -> float:
+    return t_large / max(t_small, min_denominator)
+
+
+def test_c1_suggest_links_repeated_mentions_scale_subquadratic_and_no_spurious_submatch():
     pages = [_pg(f"wiki/{name}.md", name) for name in ("C", "C#", "C++")]
-    body = "C++ " * 8000
 
-    t0 = perf_counter()
-    hits = suggest_links(body, pages)
-    elapsed = perf_counter() - t0
-
+    # Exact submatch suppression check on 8000 repeated mentions (also warms regex caches).
+    hits = suggest_links("C++ " * 8000, pages)
     assert [h.target_title for h in hits] == ["C++"]
-    assert elapsed < 0.1, f"suggest_links took {elapsed:.4f}s (expected < 0.1s)"
+
+    # Machine-speed-independent scaling check across a 4x input jump (4000 -> 16000 mentions):
+    # - Linear O(n):        4.00x
+    # - O(n log n):         4 * log2(16000) / log2(4000) ~= 4.67x (~4.62x on 2n candidates)
+    # - Quadratic O(n^2):  16.00x
+    # A cap of 8.0x leaves wide headroom above O(n log n) for noisy CI runners while cleanly
+    # rejecting any regression back to O(n^2) overlap suppression.
+    n_small, n_large = 4000, 16000
+    max_ratio = 8.0
+    nlogn_ratio = (n_large * math.log2(n_large)) / (n_small * math.log2(n_small))
+    quadratic_ratio = (n_large / n_small) ** 2
+    assert nlogn_ratio < max_ratio < quadratic_ratio
+    assert _subquadratic_ratio(0.01, 0.01 * nlogn_ratio) < max_ratio
+    assert _subquadratic_ratio(0.01, 0.01 * quadratic_ratio) > max_ratio
+
+    body_small = "C++ " * n_small
+    body_large = "C++ " * n_large
+    small_times: list[float] = []
+    large_times: list[float] = []
+    for _ in range(5):
+        t0 = perf_counter()
+        hits_small = suggest_links(body_small, pages)
+        small_times.append(perf_counter() - t0)
+        assert [h.target_title for h in hits_small] == ["C++"]
+
+        t0 = perf_counter()
+        hits_large = suggest_links(body_large, pages)
+        large_times.append(perf_counter() - t0)
+        assert [h.target_title for h in hits_large] == ["C++"]
+
+    t_small = min(small_times)
+    t_large = min(large_times)
+    ratio = _subquadratic_ratio(t_small, t_large)
+
+    assert ratio < max_ratio, (
+        f"suggest_links scaling regressed: t({n_small})={t_small:.4f}s, "
+        f"t({n_large})={t_large:.4f}s, ratio={ratio:.2f}x (expected < {max_ratio:.1f}x)"
+    )
+    assert t_large < 2.0, (
+        f"suggest_links({n_large}) took {t_large:.4f}s (sanity ceiling < 2.0s)"
+    )
 
 
 def test_c1_overlap_suppression_matches_naive_longest_first_on_random_overlapping_tokens():
