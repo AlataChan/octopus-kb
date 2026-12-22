@@ -31,6 +31,14 @@
           }
         }
       }
+    },
+    "export": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "asset_base_url": {"type": "string", "minLength": 1},
+        "materialize": {"enum": ["none", "header"]}
+      }
     }
   }
 }

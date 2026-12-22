@@ -446,3 +446,34 @@ def test_fastmcp_adapter_compat_self_check_passes_and_fails_clearly_when_hooks_m
     )
     with pytest.raises(RuntimeError, match="fn_metadata.convert_result"):
         verify_fastmcp_adapter_compat(SimpleNamespace(_tool_manager=fake_tm))  # type: ignore[arg-type]
+
+
+def test_fastmcp_export_wiki_honors_materialize_config_and_reports_errors(tmp_path: Path):
+    vault = _make_v2_vault(tmp_path / "v2_mat")
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n[export]\nmaterialize = "header"\n',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "mcp_mat_out"
+    res = _dispatch_call_tool(
+        "kb_export_wiki", {"vault": str(vault), "out_dir": str(out_dir)}
+    )
+    assert res.isError is False
+    fc_text = (out_dir / "wiki" / "fault-codes" / "fc-101-seal-leakage.md").read_text(encoding="utf-8")
+    assert "> entity_type: fault\\_code\n> entity_id: FC-101\n" in fc_text
+
+    # Missing schema with materialize="header" -> FastMCP tool error, no out_dir created
+    no_schema_vault = tmp_path / "no_schema_mat"
+    (no_schema_vault / "wiki").mkdir(parents=True)
+    (no_schema_vault / ".octopus-kb").mkdir(parents=True)
+    (no_schema_vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n[export]\nmaterialize = "header"\n',
+        encoding="utf-8",
+    )
+    (no_schema_vault / "wiki" / "p.md").write_text("---\ntitle: P\n---\nBody\n", encoding="utf-8")
+    bad_out = tmp_path / "should_not_create"
+    err = _dispatch_call_tool(
+        "kb_export_wiki", {"vault": str(no_schema_vault), "out_dir": str(bad_out)}
+    )
+    assert err.isError is True
+    assert not bad_out.exists()

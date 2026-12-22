@@ -54,6 +54,7 @@ def export_wiki(vault: str | Path, out_dir: str | Path) -> dict[str, Any]:
         root,
         out_dir,
         asset_base_url=config.export.asset_base_url,
+        materialize=config.export.materialize,
     ).to_dict()
 
 

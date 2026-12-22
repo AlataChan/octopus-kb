@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 import errno
 import json
@@ -9,17 +10,23 @@ import stat
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 
 from octopus_kb_compound.adapters.obsidian.store import ObsidianStore
-from octopus_kb_compound.config import validate_asset_base_url
+from octopus_kb_compound.config import validate_asset_base_url, validate_export_materialize
 from octopus_kb_compound.domain_index import (
+    DomainIndex,
+    DomainPageEntry,
+    DomainSchemaError,
+    TypedEdge,
     build_domain_index,
     domain_manifest_entry,
     load_domain_schema,
     project_domain_nodes,
     typed_edges_for_export,
 )
+from octopus_kb_compound.frontmatter import parse_document
 from octopus_kb_compound.links import (
     build_alias_index,
     build_page_link_index,
@@ -37,6 +44,7 @@ from octopus_kb_compound.resolver import VaultRootError, contained_leaf
 ARTIFACT_NAMES = ("nodes.json", "edges.json", "manifest.json", "aliases.json")
 _IGNORED_ASSET_DIRS = frozenset({".octopus-kb", ".git", ".venv", "__pycache__"})
 _MD_ESCAPABLE_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+_MATERIALIZE_ESCAPE_CHARS = frozenset(r"\[]()!<>`*_#")
 _IMAGE_EMBED_EXTS = frozenset(
     {
         ".png",
@@ -227,6 +235,7 @@ def export_wiki_pages(
     out_dir: str | Path,
     *,
     asset_base_url: str | None = None,
+    materialize: str = "none",
 ) -> ExportWikiResult:
     """Export a copy of ``wiki/**.md`` into a brand-new ``out_dir`` without modifying the vault.
 
@@ -236,6 +245,8 @@ def export_wiki_pages(
     vault_real = Path(vault).resolve()
     if not vault_real.is_dir():
         raise ValidateInputError(f"Vault does not exist or is not a directory: {vault}")
+
+    effective_materialize = validate_export_materialize(materialize)
 
     normalized_base: str | None = None
     if asset_base_url is not None:
@@ -252,46 +263,139 @@ def export_wiki_pages(
     warnings: list[str] = list(source_warnings)
     links_rewritten = 0
 
-    try:
-        os.mkdir(out_path)
-    except FileExistsError as exc:
-        raise ValidateInputError(
-            f"export_out_exists:{out_path} (choose a new directory or remove the old export)"
-        ) from exc
+    if effective_materialize == "header":
+        # Load domain schema and build domain index BEFORE creating out_dir.
+        domain_schema = load_domain_schema(vault_real)
+        if domain_schema is None:
+            raise DomainSchemaError(
+                "domain_schema_missing: export-wiki --materialize header requires .octopus-kb/domain-schema.yaml"
+            )
+        store = ObsidianStore(vault_real)
+        pages = store.list_page_records()
+        domain_index = build_domain_index(pages, domain_schema)
+        export_set = {rel_posix for rel_posix, _ in wiki_files}
+        outgoing_by_source: dict[str, list[TypedEdge]] = defaultdict(list)
+        for edge in domain_index.typed_edges:
+            outgoing_by_source[edge.source_path].append(edge)
 
-    known_dirs: set[Path] = {out_path}
-    try:
+        # Read each exported page's raw bytes once, verify consistency with the indexed view,
+        # rewrite images in original body first, then insert materialized header.
+        rendered_files: list[tuple[str, bytes]] = []
         for rel_posix, src_file in wiki_files:
-            parts = PurePosixPath(rel_posix).parts
-            cur = out_path
-            for part in parts[:-1]:
-                cur = cur / part
-                if cur not in known_dirs:
-                    os.mkdir(cur)
-                    known_dirs.add(cur)
-            dest_file = cur / parts[-1]
-            raw_bytes = src_file.read_bytes()
-            if normalized_base is None:
+            try:
+                raw_bytes = src_file.read_bytes()
+            except OSError as exc:
+                raise ValidateInputError(
+                    f"export_input_changed: {rel_posix} unreadable after indexing"
+                ) from exc
+            _verify_export_bytes_match_index(
+                rel_posix=rel_posix,
+                src_file=src_file,
+                raw_bytes=raw_bytes,
+                domain_index=domain_index,
+            )
+            entry = domain_index.entries.get(rel_posix)
+            is_materialized = entry is not None and entry.identity_valid
+            if normalized_base is None and not is_materialized:
                 out_bytes = raw_bytes
             else:
                 raw_text = raw_bytes.decode("utf-8")
-                rewritten, count, page_warnings = _rewrite_wiki_page_images(
-                    raw_text,
-                    page_rel=rel_posix,
-                    vault_real=vault_real,
-                    base_url=normalized_base,
-                    asset_rel_paths=asset_rel_paths,
-                    asset_by_basename=asset_by_basename,
-                )
-                links_rewritten += count
-                warnings.extend(page_warnings)
-                out_bytes = rewritten.encode("utf-8")
-            _write_exclusive_nofollow(dest_file, out_bytes)
-    except Exception as exc:
-        raise ValidateRuntimeError(
-            f"export_incomplete:{out_path} "
-            f"(partial export left in {out_path}; delete it and run again): {exc}"
-        ) from exc
+                working_text = raw_text
+                if normalized_base is not None:
+                    working_text, count, page_warnings = _rewrite_wiki_page_images(
+                        working_text,
+                        page_rel=rel_posix,
+                        vault_real=vault_real,
+                        base_url=normalized_base,
+                        asset_rel_paths=asset_rel_paths,
+                        asset_by_basename=asset_by_basename,
+                    )
+                    links_rewritten += count
+                    warnings.extend(page_warnings)
+                if is_materialized:
+                    assert entry is not None
+                    newline = _detect_newline_convention(raw_text)
+                    header_block = _render_materialized_header(
+                        entry,
+                        domain_index=domain_index,
+                        outgoing_edges=outgoing_by_source.get(rel_posix, ()),
+                        export_set=export_set,
+                        newline=newline,
+                    )
+                    working_text = _insert_materialized_header(
+                        working_text,
+                        header_block,
+                        newline=newline,
+                    )
+                out_bytes = working_text.encode("utf-8")
+            rendered_files.append((rel_posix, out_bytes))
+
+        try:
+            os.mkdir(out_path)
+        except FileExistsError as exc:
+            raise ValidateInputError(
+                f"export_out_exists:{out_path} (choose a new directory or remove the old export)"
+            ) from exc
+
+        known_dirs: set[Path] = {out_path}
+        try:
+            for rel_posix, out_bytes in rendered_files:
+                parts = PurePosixPath(rel_posix).parts
+                cur = out_path
+                for part in parts[:-1]:
+                    cur = cur / part
+                    if cur not in known_dirs:
+                        os.mkdir(cur)
+                        known_dirs.add(cur)
+                dest_file = cur / parts[-1]
+                _write_exclusive_nofollow(dest_file, out_bytes)
+        except Exception as exc:
+            raise ValidateRuntimeError(
+                f"export_incomplete:{out_path} "
+                f"(partial export left in {out_path}; delete it and run again): {exc}"
+            ) from exc
+    else:
+        # Existing materialize == "none" path unchanged (never reads domain schema).
+        try:
+            os.mkdir(out_path)
+        except FileExistsError as exc:
+            raise ValidateInputError(
+                f"export_out_exists:{out_path} (choose a new directory or remove the old export)"
+            ) from exc
+
+        known_dirs = {out_path}
+        try:
+            for rel_posix, src_file in wiki_files:
+                parts = PurePosixPath(rel_posix).parts
+                cur = out_path
+                for part in parts[:-1]:
+                    cur = cur / part
+                    if cur not in known_dirs:
+                        os.mkdir(cur)
+                        known_dirs.add(cur)
+                dest_file = cur / parts[-1]
+                raw_bytes = src_file.read_bytes()
+                if normalized_base is None:
+                    out_bytes = raw_bytes
+                else:
+                    raw_text = raw_bytes.decode("utf-8")
+                    rewritten, count, page_warnings = _rewrite_wiki_page_images(
+                        raw_text,
+                        page_rel=rel_posix,
+                        vault_real=vault_real,
+                        base_url=normalized_base,
+                        asset_rel_paths=asset_rel_paths,
+                        asset_by_basename=asset_by_basename,
+                    )
+                    links_rewritten += count
+                    warnings.extend(page_warnings)
+                    out_bytes = rewritten.encode("utf-8")
+                _write_exclusive_nofollow(dest_file, out_bytes)
+        except Exception as exc:
+            raise ValidateRuntimeError(
+                f"export_incomplete:{out_path} "
+                f"(partial export left in {out_path}; delete it and run again): {exc}"
+            ) from exc
 
     note: str | None = None
     if normalized_base is None:
@@ -308,6 +412,141 @@ def export_wiki_pages(
         warnings=warnings,
         note=note,
     )
+
+
+def _verify_export_bytes_match_index(
+    *,
+    rel_posix: str,
+    src_file: Path,
+    raw_bytes: bytes,
+    domain_index: DomainIndex,
+) -> None:
+    """Fail with ``ValidateInputError`` if exported page bytes diverged from the indexed view."""
+    indexed_page = domain_index.visible_pages.get(rel_posix)
+    if indexed_page is None:
+        return
+    raw_for_parse = (
+        raw_bytes.decode("utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
+    parsed_fm, parsed_body = parse_document(raw_for_parse)
+    parsed_title = str(parsed_fm.get("title") or src_file.stem)
+    if (
+        parsed_fm != indexed_page.frontmatter
+        or parsed_body != indexed_page.body
+        or parsed_title != indexed_page.title
+    ):
+        raise ValidateInputError(
+            f"export_input_changed: {rel_posix} changed between indexing and export"
+        )
+
+
+def _detect_newline_convention(raw_text: str) -> str:
+    prefix, _ = _split_frontmatter_prefix(raw_text)
+    if "\r\n" in prefix:
+        return "\r\n"
+    if "\n" in prefix:
+        return "\n"
+    return "\r\n" if "\r\n" in raw_text else "\n"
+
+
+def _escape_materialize_value(value: str) -> str:
+    """Single-pass value escaping for materialized blockquote lines.
+
+    Order: replace line breaks/control chars with space and collapse spaces;
+    escape literal backslashes first (``\\`` -> ``\\\\``), then backslash-escape
+    ``[ ] ( ) ! < > ` * _ #`` and a leading ``>`` or ``-``.
+    """
+    cleaned = "".join(
+        " "
+        if (ch in ("\n", "\r", "\t") or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"))
+        else ch
+        for ch in value
+    )
+    collapsed = " ".join(cleaned.split())
+    if not collapsed:
+        return ""
+    out: list[str] = []
+    for idx, ch in enumerate(collapsed):
+        if ch in _MATERIALIZE_ESCAPE_CHARS or (idx == 0 and ch == "-"):
+            out.append("\\")
+        out.append(ch)
+    return "".join(out)
+
+
+def _render_materialized_header(
+    entry: DomainPageEntry,
+    *,
+    domain_index: DomainIndex,
+    outgoing_edges: list[TypedEdge] | tuple[TypedEdge, ...],
+    export_set: set[str],
+    newline: str,
+) -> str:
+    """Render deterministic header blockquote lines for an identity-valid page."""
+    assert entry.entity_type is not None and entry.entity_id is not None
+    lines: list[str] = [
+        f"> entity_type: {_escape_materialize_value(entry.entity_type)}",
+        f"> entity_id: {_escape_materialize_value(entry.entity_id)}",
+    ]
+    if entry.component is not None:
+        esc = _escape_materialize_value(entry.component)
+        if esc:
+            lines.append(f"> component: {esc}")
+    if entry.variant is not None:
+        esc = _escape_materialize_value(entry.variant)
+        if esc:
+            lines.append(f"> variant: {esc}")
+    if entry.scope_state == "valid" and entry.applies_to:
+        scopes = [s for s in (_escape_materialize_value(v) for v in entry.applies_to) if s]
+        if scopes:
+            lines.append(f"> applies_to: {', '.join(scopes)}")
+    raw_aliases = entry.page.frontmatter.get("aliases")
+    if isinstance(raw_aliases, list):
+        aliases = [
+            a
+            for a in (
+                _escape_materialize_value(item)
+                for item in raw_aliases
+                if isinstance(item, str)
+            )
+            if a
+        ]
+        if aliases:
+            lines.append(f"> aliases: {', '.join(aliases)}")
+    if entry.negative_constraints:
+        neg = [
+            c
+            for c in (_escape_materialize_value(v) for v in entry.negative_constraints)
+            if c
+        ]
+        if neg:
+            lines.append(f"> negative_constraints: {', '.join(neg)}")
+    for edge in outgoing_edges:
+        if edge.target_path not in export_set:
+            continue
+        target_page = domain_index.visible_pages.get(edge.target_path)
+        if target_page is None:
+            continue
+        esc_title = _escape_materialize_value(target_page.title)
+        lines.append(f"> {edge.relation_type}: {esc_title}")
+    return newline.join(lines) + newline + newline
+
+
+def _insert_materialized_header(
+    raw_text: str,
+    header_block: str,
+    *,
+    newline: str,
+) -> str:
+    """Insert ``header_block`` after closing frontmatter delimiter (or after BOM if no frontmatter)."""
+    prefix, body = _split_frontmatter_prefix(raw_text)
+    if prefix:
+        sep = "" if prefix.endswith("\n") else newline
+        return prefix + sep + header_block + body
+    if raw_text.startswith("\ufeff"):
+        return "\ufeff" + header_block + raw_text[1:]
+    return header_block + raw_text
 
 
 def _ancestors_dev_ino(path: Path) -> set[tuple[int, int]]:

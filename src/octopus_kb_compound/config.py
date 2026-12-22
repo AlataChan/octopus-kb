@@ -25,6 +25,8 @@ DEFAULT_SEND_TEMPERATURE = True
 DEFAULT_JSON_MODE = "json_object"
 DEFAULT_MAX_OUTPUT_TOKENS = 4000
 _VALID_JSON_MODES = frozenset({"json_object", "none"})
+DEFAULT_EXPORT_MATERIALIZE = "none"
+VALID_EXPORT_MATERIALIZE_MODES = frozenset({"none", "header"})
 
 
 class ConfigError(Exception):
@@ -39,10 +41,18 @@ class IngestConfig(BaseModel):
 
 class ExportConfig(BaseModel):
     asset_base_url: str | None = None
+    materialize: str = DEFAULT_EXPORT_MATERIALIZE
 
 
 class ProposeConfig(BaseModel):
     max_catalog_bytes: int = DEFAULT_MAX_CATALOG_BYTES
+
+
+def validate_export_materialize(value: object) -> str:
+    """Validate ``export.materialize``: only ``'none'`` or ``'header'``."""
+    if not isinstance(value, str) or value not in VALID_EXPORT_MATERIALIZE_MODES:
+        raise ConfigError("Invalid export.materialize: must be 'none' or 'header'")
+    return value
 
 
 def validate_asset_base_url(value: object) -> str:
@@ -245,10 +255,13 @@ def _parse_export_config(raw: object) -> ExportConfig:
         return ExportConfig()
     if not isinstance(raw, dict):
         raise ConfigError("Invalid [export] section in config.toml: must be a table")
-    if "asset_base_url" not in raw:
-        return ExportConfig()
-    normalized = validate_asset_base_url(raw["asset_base_url"])
-    return ExportConfig(asset_base_url=normalized)
+    asset_base_url: str | None = None
+    if "asset_base_url" in raw:
+        asset_base_url = validate_asset_base_url(raw["asset_base_url"])
+    materialize = DEFAULT_EXPORT_MATERIALIZE
+    if "materialize" in raw:
+        materialize = validate_export_materialize(raw["materialize"])
+    return ExportConfig(asset_base_url=asset_base_url, materialize=materialize)
 
 
 def _parse_ingest_config(raw: object) -> IngestConfig:

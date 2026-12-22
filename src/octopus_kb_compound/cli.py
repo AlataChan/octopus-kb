@@ -157,10 +157,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     export_wiki_parser = subparsers.add_parser(
         "export-wiki",
-        help="Export a copy of wiki/**.md, optionally rewriting image links to export.asset_base_url.",
+        help="Export a copy of wiki/**.md, optionally rewriting image links and materializing domain context.",
     )
     export_wiki_parser.add_argument("--vault", required=True, type=Path)
     export_wiki_parser.add_argument("--out", required=True, type=Path)
+    export_wiki_parser.add_argument(
+        "--materialize",
+        choices=("none", "header"),
+        default=None,
+        help="Materialize validated domain context in exported copies (CLI overrides [export] materialize).",
+    )
 
     validate_frontmatter_parser = subparsers.add_parser(
         "validate-frontmatter",
@@ -566,12 +572,18 @@ def _main(argv: list[str] | None = None) -> int:
             return rc
         try:
             config = load_config(args.vault)
+            effective_materialize = (
+                args.materialize
+                if args.materialize is not None
+                else config.export.materialize
+            )
             result = export_wiki_pages(
                 args.vault,
                 args.out,
                 asset_base_url=config.export.asset_base_url,
+                materialize=effective_materialize,
             )
-        except (ConfigError, ValidateInputError, ValueError) as exc:
+        except (ConfigError, DomainSchemaError, ValidateInputError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
         except (ValidateRuntimeError, OSError) as exc:
