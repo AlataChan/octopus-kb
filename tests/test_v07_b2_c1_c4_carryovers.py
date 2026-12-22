@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import random
 from pathlib import Path
 from time import perf_counter
@@ -31,16 +30,7 @@ def _pg(path: str, title: str, aliases: list[str] | None = None) -> PageRecord:
     )
 
 
-# --- C1: O(n log n) or better suggest_links overlap suppression (scaling check, not fixed wall-clock) ---
-
-
-def _subquadratic_ratio(
-    t_small: float,
-    t_large: float,
-    *,
-    min_denominator: float = 1e-4,
-) -> float:
-    return t_large / max(t_small, min_denominator)
+# --- C1: suggest_links overlap suppression (detects dominant quadratic regressions at these input sizes) ---
 
 
 def test_c1_suggest_links_repeated_mentions_scale_subquadratic_and_no_spurious_submatch():
@@ -50,20 +40,16 @@ def test_c1_suggest_links_repeated_mentions_scale_subquadratic_and_no_spurious_s
     hits = suggest_links("C++ " * 8000, pages)
     assert [h.target_title for h in hits] == ["C++"]
 
-    # Machine-speed-independent scaling check across a 4x input jump (4000 -> 16000 mentions):
+    # Machine-speed-independent scaling check across a 4x input jump (4000 -> 16000 mentions).
+    # Comparing two sizes does not prove asymptotic complexity, but detects dominant quadratic
+    # regressions at these input sizes:
     # - Linear O(n):        4.00x
     # - O(n log n):         4 * log2(16000) / log2(4000) ~= 4.67x (~4.62x on 2n candidates)
     # - Quadratic O(n^2):  16.00x
-    # A cap of 8.0x leaves wide headroom above O(n log n) for noisy CI runners while cleanly
-    # rejecting any regression back to O(n^2) overlap suppression.
+    # A cap of 8.0x leaves wide headroom above ~4.67x for noisy CI runners while flagging
+    # dominant quadratic growth (~16x).
     n_small, n_large = 4000, 16000
     max_ratio = 8.0
-    nlogn_ratio = (n_large * math.log2(n_large)) / (n_small * math.log2(n_small))
-    quadratic_ratio = (n_large / n_small) ** 2
-    assert nlogn_ratio < max_ratio < quadratic_ratio
-    assert _subquadratic_ratio(0.01, 0.01 * nlogn_ratio) < max_ratio
-    assert _subquadratic_ratio(0.01, 0.01 * quadratic_ratio) > max_ratio
-
     body_small = "C++ " * n_small
     body_large = "C++ " * n_large
     small_times: list[float] = []
@@ -81,7 +67,7 @@ def test_c1_suggest_links_repeated_mentions_scale_subquadratic_and_no_spurious_s
 
     t_small = min(small_times)
     t_large = min(large_times)
-    ratio = _subquadratic_ratio(t_small, t_large)
+    ratio = t_large / max(t_small, 1e-4)
 
     assert ratio < max_ratio, (
         f"suggest_links scaling regressed: t({n_small})={t_small:.4f}s, "
