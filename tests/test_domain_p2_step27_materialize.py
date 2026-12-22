@@ -503,3 +503,110 @@ def test_wheel_packages_all_phase2_schemas_and_config_mirror(tmp_path: Path):
         for target, repo_path in expected_mirrors.items():
             assert target in names
             assert zf.read(target) == repo_path.read_bytes(), f"wheel diverged for {target}"
+
+
+def test_materialize_header_cr_only_line_endings_bom_eof_and_image_rewriting(
+    tmp_path: Path, capsys
+):
+    """Review B6 regression: CR-only pages preserve frontmatter, CR header endings, BOM, EOF, and image rewriting."""
+    from octopus_kb_compound.frontmatter import parse_document
+
+    vault = tmp_path / "cr_vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "raw" / "assets").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(_SCHEMA_V2, encoding="utf-8")
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n\n[export]\nasset_base_url = "https://cdn.example.com/kb"\nmaterialize = "header"\n',
+        encoding="utf-8",
+    )
+    (vault / "raw" / "assets" / "seal.png").write_bytes(_MINIMAL_PNG)
+
+    # 1. CR-only without BOM, with image rewriting in body (and image-like summary in frontmatter untouched!)
+    cr_plain = (
+        "---\r"
+        'title: "CR Plain"\r'
+        'summary: "![DoNotTouch](../raw/assets/seal.png)"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-CR1\r"
+        "---\r"
+        "CR body ![Diagram](../raw/assets/seal.png)\r"
+    ).encode("utf-8")
+    (vault / "wiki" / "cr-plain.md").write_bytes(cr_plain)
+
+    # 2. CR-only with UTF-8 BOM + frontmatter
+    cr_bom = (
+        "\ufeff---\r"
+        'title: "CR BOM"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-CR2\r"
+        "---\r"
+        "BOM CR body.\r"
+    ).encode("utf-8")
+    (vault / "wiki" / "cr-bom.md").write_bytes(cr_bom)
+
+    # 3. CR-only with closing delimiter at EOF (no trailing CR)
+    cr_eof = (
+        "---\r"
+        'title: "CR EOF"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-CR3\r"
+        "---"
+    ).encode("utf-8")
+    (vault / "wiki" / "cr-eof.md").write_bytes(cr_eof)
+
+    out_dir = tmp_path / "cr_out"
+    rc = cli_main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)])
+    io = capsys.readouterr()
+    assert rc == 0
+    # Only the body image is rewritten, NOT the frontmatter summary!
+    assert "links_rewritten: 1" in io.out
+
+    expected_plain = (
+        "---\r"
+        'title: "CR Plain"\r'
+        'summary: "![DoNotTouch](../raw/assets/seal.png)"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-CR1\r"
+        "---\r"
+        "> entity_type: spec\\_sheet\r"
+        "> entity_id: SP-CR1\r"
+        "\r"
+        "CR body ![Diagram](https://cdn.example.com/kb/raw/assets/seal.png)\r"
+    ).encode("utf-8")
+    actual_plain = (out_dir / "wiki" / "cr-plain.md").read_bytes()
+    assert actual_plain == expected_plain
+    fm1, body1 = parse_document(actual_plain.decode("utf-8"), strict=True)
+    assert fm1["entity_id"] == "SP-CR1"
+    assert "https://cdn.example.com/kb/raw/assets/seal.png" in body1
+
+    expected_bom = (
+        "\ufeff---\r"
+        'title: "CR BOM"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-CR2\r"
+        "---\r"
+        "> entity_type: spec\\_sheet\r"
+        "> entity_id: SP-CR2\r"
+        "\r"
+        "BOM CR body.\r"
+    ).encode("utf-8")
+    actual_bom = (out_dir / "wiki" / "cr-bom.md").read_bytes()
+    assert actual_bom == expected_bom
+    fm2, _ = parse_document(actual_bom.decode("utf-8"), strict=True)
+    assert fm2["entity_id"] == "SP-CR2"
+
+    expected_eof = (
+        "---\r"
+        'title: "CR EOF"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-CR3\r"
+        "---\r"
+        "> entity_type: spec\\_sheet\r"
+        "> entity_id: SP-CR3\r"
+        "\r"
+    ).encode("utf-8")
+    actual_eof = (out_dir / "wiki" / "cr-eof.md").read_bytes()
+    assert actual_eof == expected_eof
+    fm3, _ = parse_document(actual_eof.decode("utf-8"), strict=True)
+    assert fm3["entity_id"] == "SP-CR3"

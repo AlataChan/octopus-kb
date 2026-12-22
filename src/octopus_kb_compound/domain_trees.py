@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from decimal import Decimal
 import re
 
 from octopus_kb_compound.domain_index import (
@@ -110,6 +109,47 @@ def _is_separator_row(cells: list[str]) -> bool:
     return bool(cells) and all(bool(_SEP_CELL_RE.fullmatch(cell)) for cell in cells)
 
 
+def _indent_width(line: str) -> int:
+    """Compute CommonMark leading indentation width (tabs expand to 4-column stops)."""
+    width = 0
+    for ch in line:
+        if ch == " ":
+            width += 1
+        elif ch == "\t":
+            width += 4 - (width % 4)
+        else:
+            break
+    return width
+
+
+def _indented_code_lines(raw_lines: list[str], masked_lines: list[str]) -> set[int]:
+    """Identify line indices belonging to CommonMark 4-space/tab indented code blocks."""
+    code_lines: set[int] = set()
+    in_indented_code = False
+    in_paragraph = False
+    for idx, (raw_ln, m_ln) in enumerate(zip(raw_lines, masked_lines)):
+        raw_stripped = raw_ln.strip()
+        if not raw_stripped:
+            in_paragraph = False
+            continue
+        if not m_ln.strip():
+            in_indented_code = False
+            in_paragraph = False
+            continue
+        width = _indent_width(raw_ln)
+        if width >= 4:
+            if in_indented_code or not in_paragraph:
+                in_indented_code = True
+                code_lines.add(idx)
+            continue
+        in_indented_code = False
+        if raw_stripped.startswith(("#", ">", "<!--", "---", "***", "___")):
+            in_paragraph = False
+        else:
+            in_paragraph = True
+    return code_lines
+
+
 def parse_domain_tree(
     page: PageRecord,
     schema: DomainSchema,
@@ -124,19 +164,30 @@ def parse_domain_tree(
     masked = mask_markdown_code(body)
     raw_lines = [ln.rstrip("\r") for ln in body.split("\n")]
     masked_lines = [ln.rstrip("\r") for ln in masked.split("\n")]
+    indented_code = _indented_code_lines(raw_lines, masked_lines)
 
     marker_idx: int | None = None
     for idx, (raw_ln, m_ln) in enumerate(zip(raw_lines, masked_lines)):
+        if idx in indented_code or _indent_width(raw_ln) >= 4:
+            continue
         if m_ln.strip() == TREE_MARKER and raw_ln.strip() == TREE_MARKER:
             marker_idx = idx
             break
     if marker_idx is None:
         return TreeParseResult(has_marker=False, tree=None, error=None)
 
-    # Locate the first header + separator pipe table outside code after the marker.
+    # Locate the first header + separator pipe table outside fenced/indented/inline code after the marker.
     header_idx: int | None = None
     header_cells: list[str] = []
+    sep_cells: list[str] = []
     for idx in range(marker_idx + 1, len(raw_lines) - 1):
+        if (
+            idx in indented_code
+            or (idx + 1) in indented_code
+            or _indent_width(raw_lines[idx]) >= 4
+            or _indent_width(raw_lines[idx + 1]) >= 4
+        ):
+            continue
         if not masked_lines[idx].strip() or not masked_lines[idx + 1].strip():
             continue
         cand_header = _split_table_row(raw_lines[idx], masked_lines[idx])
@@ -146,6 +197,7 @@ def parse_domain_tree(
         if cand_sep and _is_separator_row(cand_sep) and len(cand_sep) == len(cand_header):
             header_idx = idx
             header_cells = cand_header
+            sep_cells = cand_sep
             break
 
     if header_idx is None:
@@ -168,6 +220,13 @@ def parse_domain_tree(
                 has_marker=True,
                 tree=None,
                 error=f"tree header cell exceeds {MAX_TREE_CELL_CHARS} characters",
+            )
+    for cell in sep_cells:
+        if len(cell) > MAX_TREE_CELL_CHARS:
+            return TreeParseResult(
+                has_marker=True,
+                tree=None,
+                error=f"tree separator cell exceeds {MAX_TREE_CELL_CHARS} characters",
             )
 
     norm_headers = [_norm_text(h) for h in header_cells]
@@ -211,10 +270,12 @@ def parse_domain_tree(
     assert scope_idx is not None
 
     rows: list[TreeRow] = []
-    seen_ids: set[str] = set()
+    seen_ids: dict[str, int] = {}
     for row_line_idx in range(header_idx + 2, len(raw_lines)):
         raw_ln = raw_lines[row_line_idx]
         m_ln = masked_lines[row_line_idx]
+        if row_line_idx in indented_code or _indent_width(raw_ln) >= 4:
+            break
         if not raw_ln.strip() or not m_ln.strip():
             break
         cells = _split_table_row(raw_ln, m_ln)
@@ -226,18 +287,19 @@ def parse_domain_tree(
                 tree=None,
                 error=f"tree table exceeds maximum of {MAX_TREE_ROWS} data rows",
             )
+        row_num = len(rows) + 1
         if len(cells) != num_cols:
             return TreeParseResult(
                 has_marker=True,
                 tree=None,
-                error=f"tree row {len(rows) + 1} has {len(cells)} columns (expected {num_cols})",
+                error=f"tree row {row_num} has {len(cells)} columns (expected {num_cols})",
             )
         for cell in cells:
             if len(cell) > MAX_TREE_CELL_CHARS:
                 return TreeParseResult(
                     has_marker=True,
                     tree=None,
-                    error=f"tree row {len(rows) + 1} cell exceeds {MAX_TREE_CELL_CHARS} characters",
+                    error=f"tree row {row_num} cell exceeds {MAX_TREE_CELL_CHARS} characters",
                 )
 
         row_id = cells[id_idx]
@@ -245,15 +307,15 @@ def parse_domain_tree(
             return TreeParseResult(
                 has_marker=True,
                 tree=None,
-                error=f"tree row {len(rows) + 1} has blank or invalid row id",
+                error=f"tree row {row_num} has blank or invalid row id",
             )
         if row_id in seen_ids:
             return TreeParseResult(
                 has_marker=True,
                 tree=None,
-                error=f"tree row {len(rows) + 1} duplicates row id '{row_id}'",
+                error=f"tree row {row_num} duplicates row id from row {seen_ids[row_id]}",
             )
-        seen_ids.add(row_id)
+        seen_ids[row_id] = row_num
 
         level_vals = [cells[i] for i in level_indices]
         if not level_vals[0] or not _norm_text(level_vals[0]):
@@ -372,10 +434,11 @@ def lint_domain_trees(index: DomainIndex) -> list[LintFinding]:
         tree = parsed.tree
         tree_cfg = index.schema.trees[entry.entity_type]
 
-        # 1. DOMAIN_TREE_EMPTY_STANDARD (warning, once per tree when ratio strictly exceeded).
+        # 1. DOMAIN_TREE_EMPTY_STANDARD (warning, once per tree when ratio strictly exceeded; exact integer ratio).
         empty_count = sum(1 for row in tree.rows if not row.standard)
         total_rows = len(tree.rows)
-        if Decimal(empty_count) > tree_cfg.max_empty_standard_ratio * Decimal(total_rows):
+        ratio_num, ratio_den = tree_cfg.max_empty_standard_ratio.as_integer_ratio()
+        if empty_count * ratio_den > ratio_num * total_rows:
             findings.append(
                 LintFinding(
                     code="DOMAIN_TREE_EMPTY_STANDARD",

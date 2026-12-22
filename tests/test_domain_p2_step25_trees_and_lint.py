@@ -473,3 +473,161 @@ def test_trees_do_not_change_export_graph_or_neighbors_and_cli_lint_composes_the
         f["code"] == "DOMAIN_TREE_PARSE_ERROR" and f["path"] == "wiki/ft999.md"
         for f in lint_payload["findings"]
     )
+
+
+def test_duplicate_row_id_error_reports_row_numbers_only_no_cell_echo(tmp_path: Path):
+    """Review B4 regression: duplicate row IDs never appear in parser errors or lint findings."""
+    schema = _load_v2_example_schema(tmp_path)
+    secret_id = "MARKER_SECRET_DUP_ROW_ID"
+    body = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| {secret_id} | Seal | Wear |  | <= 1 mm | hot | PX-100 |\n"
+        f"| {secret_id} | Shaft | Bend |  | <= 2 mm | hot | PX-100 |\n"
+    )
+    page = _tree_page("wiki/dup_no_echo.md", body)
+    parsed = parse_domain_tree(page, schema, "fault_tree")
+    assert parsed.error is not None
+    assert secret_id not in parsed.error
+    assert "row 2" in parsed.error and "row 1" in parsed.error
+
+    findings = [
+        f
+        for f in lint_domain_pages([page], build_domain_index([page], schema))
+        if f.code == "DOMAIN_TREE_PARSE_ERROR"
+    ]
+    assert len(findings) == 1
+    assert secret_id not in findings[0].message
+
+
+def test_indented_markdown_code_blocks_excluded_from_tree_recognition_and_tables(tmp_path: Path):
+    """Review B5 regression: 4-space and tab indented code blocks are never parsed as fault trees."""
+    schema = _load_v2_example_schema(tmp_path)
+
+    # 1. Indented example alone (4 spaces after blank line) -> has_marker is False!
+    indented_alone = (
+        "Documentation example:\n\n"
+        "    <!-- octopus:tree -->\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "    |---|---|---|---|---|---|---|\n"
+        "    | EX1 | Example | Sub |  | 1 mm |  | PX-100 |\n"
+    )
+    p_alone = _tree_page("wiki/indented_alone.md", indented_alone)
+    res_alone = parse_domain_tree(p_alone, schema, "fault_tree")
+    assert res_alone.has_marker is False
+    assert res_alone.tree is None
+    assert res_alone.error is None
+
+    # Tab-indented example alone -> also ignored
+    tab_alone = (
+        "Tab example:\n\n"
+        "\t<!-- octopus:tree -->\n"
+        "\t| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "\t|---|---|---|---|---|---|---|\n"
+        "\t| EX1 | Example | Sub |  | 1 mm |  | PX-100 |\n"
+    )
+    res_tab = parse_domain_tree(_tree_page("wiki/tab_alone.md", tab_alone), schema, "fault_tree")
+    assert res_tab.has_marker is False
+
+    # 2. Indented example BEFORE a real tree -> indented example ignored, real tree parsed!
+    indented_before_real = (
+        "Example syntax:\n\n"
+        "    <!-- octopus:tree -->\n\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "    |---|---|---|---|---|---|---|\n"
+        "    | EX1 | FakeCause |  |  | fake |  | PX-100 |\n\n"
+        "Real diagnostic tree:\n\n"
+        "<!-- octopus:tree -->\n\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "    |---|---|---|---|---|---|---|\n"
+        "    | EX2 | AlsoIndented |  |  | fake2 |  | PX-100 |\n\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| REAL1 | Bearing Wear |  |  | <= 0.05 mm | hot | PX-100 |\n"
+    )
+    res_real = parse_domain_tree(
+        _tree_page("wiki/indented_before_real.md", indented_before_real),
+        schema,
+        "fault_tree",
+    )
+    assert res_real.has_marker is True
+    assert res_real.error is None
+    assert res_real.tree is not None
+    assert [r.row_id for r in res_real.tree.rows] == ["REAL1"]
+
+
+def test_empty_standard_ratio_exact_integer_comparison_and_separator_cell_limit(tmp_path: Path):
+    """Review N1 & N2 regressions: exact rational ratio comparison (0.333...) and 2,000-char separator cap."""
+    # N1: 2 empty standards out of 6 (1/3) vs threshold 0.33333333333333333333333333333 (29 threes < 1/3)
+    vault_n1 = tmp_path / "n1_vault"
+    _write_schema(
+        vault_n1,
+        "version: 2\n"
+        "domain: demo\n"
+        "entity_types:\n"
+        "  fault_tree: {}\n"
+        "trees:\n"
+        "  fault_tree:\n"
+        "    columns: { id: ID, levels: [Level 1], standard: Standard, condition: Condition, scope: Scope }\n"
+        '    max_empty_standard_ratio: "0.33333333333333333333333333333"\n',
+    )
+    schema_lt = load_domain_schema(vault_n1)
+    assert schema_lt is not None
+
+    body_2_of_6 = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|\n"
+        "| R1 | C1 |  |  |  |\n"
+        "| R2 | C2 |  |  |  |\n"
+        "| R3 | C3 | s3 |  |  |\n"
+        "| R4 | C4 | s4 |  |  |\n"
+        "| R5 | C5 | s5 |  |  |\n"
+        "| R6 | C6 | s6 |  |  |\n"
+    )
+    page_n1 = _tree_page("wiki/n1.md", body_2_of_6)
+    findings_lt = [
+        f
+        for f in lint_domain_pages([page_n1], build_domain_index([page_n1], schema_lt))
+        if f.code == "DOMAIN_TREE_EMPTY_STANDARD"
+    ]
+    assert len(findings_lt) == 1
+
+    # Slightly above 1/3 -> must NOT emit warning
+    vault_n1_gt = tmp_path / "n1_gt_vault"
+    _write_schema(
+        vault_n1_gt,
+        "version: 2\n"
+        "domain: demo\n"
+        "entity_types:\n"
+        "  fault_tree: {}\n"
+        "trees:\n"
+        "  fault_tree:\n"
+        "    columns: { id: ID, levels: [Level 1], standard: Standard, condition: Condition, scope: Scope }\n"
+        '    max_empty_standard_ratio: "0.33333333333333333333333333334"\n',
+    )
+    schema_gt = load_domain_schema(vault_n1_gt)
+    assert schema_gt is not None
+    findings_gt = [
+        f
+        for f in lint_domain_pages([page_n1], build_domain_index([page_n1], schema_gt))
+        if f.code == "DOMAIN_TREE_EMPTY_STANDARD"
+    ]
+    assert findings_gt == []
+
+    # N2: separator row cell length 2,000 OK vs 2,001 rejected
+    schema = _load_v2_example_schema(tmp_path)
+    for sep_len, expect_ok in ((MAX_TREE_CELL_CHARS, True), (MAX_TREE_CELL_CHARS + 1, False)):
+        body_sep = (
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            f"|{'-' * sep_len}|---|---|---|---|---|---|\n"
+            "| R1 | Seal |  |  | 1 mm | hot | PX-100 |\n"
+        )
+        res_sep = parse_domain_tree(_tree_page("wiki/sep.md", body_sep), schema, "fault_tree")
+        if expect_ok:
+            assert res_sep.error is None and res_sep.tree is not None
+        else:
+            assert res_sep.error is not None and res_sep.tree is None
+            assert "separator" in res_sep.error

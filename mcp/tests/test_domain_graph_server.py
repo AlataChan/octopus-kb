@@ -477,3 +477,59 @@ def test_fastmcp_export_wiki_honors_materialize_config_and_reports_errors(tmp_pa
     )
     assert err.isError is True
     assert not bad_out.exists()
+
+
+def test_fastmcp_step_tree_redacts_duplicate_row_id_and_ignores_indented_code_tree(tmp_path: Path):
+    """Review B4 & B5 MCP regressions: duplicate row ID never echoed; indented code block not a tree."""
+    vault = _make_v2_vault(tmp_path / "v2_tree_sec")
+
+    # B4: duplicate row id containing MARKER must never appear in FastMCP error
+    secret_id = "MARKER_DUP_TREE_ROW_ID"
+    (vault / "wiki" / "trees" / "dup-id-tree.md").write_text(
+        "---\n"
+        'title: "Dup ID Tree"\n'
+        "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+        'summary: "Malformed duplicate row id."\n'
+        "tags: []\n"
+        "entity_type: fault_tree\n"
+        "entity_id: FT-DUP-ROW\n"
+        "---\n"
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| {secret_id} | Seal | Wear |  | 1 mm | hot | PX-100 |\n"
+        f"| {secret_id} | Shaft | Bend |  | 2 mm | hot | PX-100 |\n",
+        encoding="utf-8",
+    )
+    err_dup = _dispatch_call_tool(
+        "kb_graph_step_tree", {"vault": str(vault), "tree": "FT-DUP-ROW"}
+    )
+    err_text = _assert_bounded_error(err_dup, forbidden=secret_id)
+    assert "row 2" in err_text and "row 1" in err_text
+
+    # B5: 4-space indented example tree must NOT be executable via kb_graph_step_tree
+    (vault / "wiki" / "trees" / "indented-example.md").write_text(
+        "---\n"
+        'title: "Indented Example Tree"\n'
+        "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+        'summary: "Contains only an indented code block."\n'
+        "tags: []\n"
+        "entity_type: fault_tree\n"
+        "entity_id: FT-INDENTED\n"
+        "---\n"
+        "Example:\n\n"
+        "    <!-- octopus:tree -->\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "    |---|---|---|---|---|---|---|\n"
+        "    | EX1 | Seal | Wear |  | 1 mm | hot | PX-100 |\n",
+        encoding="utf-8",
+    )
+    err_ind = _dispatch_call_tool(
+        "kb_graph_step_tree", {"vault": str(vault), "tree": "FT-INDENTED"}
+    )
+    _assert_bounded_error(err_ind)
+
+    # Valid call immediately succeeds on the SAME server afterwards
+    ok = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501"})
+    assert ok.isError is False
+    assert _extract_payload(ok)["remaining_paths"] == 6

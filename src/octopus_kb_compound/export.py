@@ -444,11 +444,15 @@ def _verify_export_bytes_match_index(
 
 def _detect_newline_convention(raw_text: str) -> str:
     prefix, _ = _split_frontmatter_prefix(raw_text)
-    if "\r\n" in prefix:
-        return "\r\n"
-    if "\n" in prefix:
-        return "\n"
-    return "\r\n" if "\r\n" in raw_text else "\n"
+    sample = prefix if prefix else raw_text
+    for idx, ch in enumerate(sample):
+        if ch == "\r":
+            if idx + 1 < len(sample) and sample[idx + 1] == "\n":
+                return "\r\n"
+            return "\r"
+        if ch == "\n":
+            return "\n"
+    return "\n"
 
 
 def _escape_materialize_value(value: str) -> str:
@@ -542,7 +546,7 @@ def _insert_materialized_header(
     """Insert ``header_block`` after closing frontmatter delimiter (or after BOM if no frontmatter)."""
     prefix, body = _split_frontmatter_prefix(raw_text)
     if prefix:
-        sep = "" if prefix.endswith("\n") else newline
+        sep = "" if prefix.endswith(("\n", "\r")) else newline
         return prefix + sep + header_block + body
     if raw_text.startswith("\ufeff"):
         return "\ufeff" + header_block + raw_text[1:]
@@ -784,22 +788,35 @@ def _encode_asset_url(base_url: str, vault_rel_posix: str) -> str:
     return f"{base_url.rstrip('/')}/{encoded}"
 
 
+def _next_line_span(text: str, pos: int) -> tuple[str, int]:
+    """Return ``(line_without_ending, next_pos)`` supporting LF, CRLF, and CR line endings."""
+    length = len(text)
+    idx = pos
+    while idx < length:
+        ch = text[idx]
+        if ch == "\n":
+            return text[pos:idx], idx + 1
+        if ch == "\r":
+            if idx + 1 < length and text[idx + 1] == "\n":
+                return text[pos:idx], idx + 2
+            return text[pos:idx], idx + 1
+        idx += 1
+    return text[pos:length], length
+
+
 def _split_frontmatter_prefix(raw_text: str) -> tuple[str, str]:
-    """Return ``(frontmatter_prefix, body)`` preserving exact bytes/line endings."""
+    """Return ``(frontmatter_prefix, body)`` preserving exact bytes and LF/CRLF/CR line endings."""
     start = 1 if raw_text.startswith("\ufeff") else 0
-    if raw_text[start : start + 4] == "---\n":
-        pos = start + 4
-    elif raw_text[start : start + 5] == "---\r\n":
+    if raw_text[start : start + 5] == "---\r\n":
         pos = start + 5
+    elif raw_text[start : start + 4] in ("---\n", "---\r"):
+        pos = start + 4
     else:
         return "", raw_text
 
     length = len(raw_text)
     while pos < length:
-        nl = raw_text.find("\n", pos)
-        line_end = length if nl == -1 else nl
-        line = raw_text[pos:line_end].rstrip("\r")
-        next_pos = length if nl == -1 else nl + 1
+        line, next_pos = _next_line_span(raw_text, pos)
         if line == "---":
             return raw_text[:next_pos], raw_text[next_pos:]
         pos = next_pos
