@@ -1694,3 +1694,140 @@ def test_n1_201_char_entity_id_stays_in_id_table_and_resolves_to_ineligible(tmp_
         ("wiki/sp_long.md", "DOMAIN_INVALID_FIELD", "error"),
     ]
 
+
+
+# --- Code review round 3 regressions: N8 (Zl/Zp line separators) & N9 (inline-comment fixture) ---
+
+COMMENTED_PUMP_SCHEMA_YAML = """\
+version: 1
+domain: pump_service  # display label recorded in manifest
+
+entity_types:
+  fault_code:
+    required_fields: [applies_to]
+  repair_guide:
+    required_fields: [component, fault_mode]
+    field_types: { fault_mode: str, has_diagram: bool, torque_nm: float }
+  spec_sheet: {}
+
+relation_types:
+  maps_to:         { from: [fault_code],   to: [repair_guide], dangling: error }
+  sub_guide:       { from: [repair_guide], to: [repair_guide], dangling: error }
+  references_spec: { from: [repair_guide], to: [spec_sheet],   dangling: warning }  # advisory spec link
+
+governance_checks:
+  distinct_variant: { entity_types: [repair_guide], key_field: fault_mode }
+  min_title_chars: 4  # minimum title length when component is empty
+"""
+COMMENTED_PUMP_SCHEMA_SHA256 = (
+    "2510d2679108ac3564651fbfcebf672cb902767ff85b91da19d122a0fc180fc9"
+)
+
+
+def test_n9_inline_comment_schema_fixture_loads_with_fixed_sha256(tmp_path: Path):
+    vault = tmp_path / "commented_schema"
+    vault.mkdir()
+    raw = COMMENTED_PUMP_SCHEMA_YAML.encode("utf-8")
+    assert hashlib.sha256(raw).hexdigest() == COMMENTED_PUMP_SCHEMA_SHA256
+    _write_schema(vault, raw)
+
+    schema = load_domain_schema(vault)
+    assert schema is not None
+    assert schema.version == 1
+    assert schema.domain == "pump_service"
+    assert schema.sha256 == COMMENTED_PUMP_SCHEMA_SHA256
+    assert set(schema.entity_types) == {"fault_code", "repair_guide", "spec_sheet"}
+    assert set(schema.relation_types) == {"maps_to", "sub_guide", "references_spec"}
+    assert schema.relation_types["references_spec"].dangling == "warning"
+    assert schema.governance_checks.min_title_chars == 4
+    assert schema.governance_checks.distinct_variant is not None
+    assert schema.governance_checks.distinct_variant.key_field == "fault_mode"
+
+
+@pytest.mark.parametrize(
+    "sep_label,escaped_sep",
+    [
+        ("line_separator_u2028", "\\u2028"),
+        ("paragraph_separator_u2029", "\\u2029"),
+    ],
+)
+def test_n8_unicode_line_and_paragraph_separators_rejected_in_entity_id_and_relations(
+    tmp_path: Path, sep_label: str, escaped_sep: str
+):
+    # 1. Parser-backed entity_id containing U+2028 / U+2029 -> DOMAIN_INVALID_FIELD, identity invalid, 0 typed edges
+    vault_id = tmp_path / f"eid_{sep_label}"
+    (vault_id / "wiki").mkdir(parents=True)
+    _write_schema(vault_id, PLAN_EXAMPLE_YAML)
+    (vault_id / "wiki" / "spec.md").write_text(
+        "---\n"
+        'title: "Spec Sheet"\n'
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-1\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    (vault_id / "wiki" / "guide.md").write_text(
+        "---\n"
+        'title: "Seal Guide"\n'
+        "entity_type: repair_guide\n"
+        f'entity_id: "RG{escaped_sep}201"\n'
+        "component: seal\n"
+        "fault_mode: leak\n"
+        "relations:\n"
+        "  - type: references_spec\n"
+        "    target: SP-1\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    schema = load_domain_schema(vault_id)
+    assert schema is not None
+    pages = ObsidianStore(vault_id).list_page_records()
+    idx = build_domain_index(pages, schema)
+    assert idx.identity_valid["wiki/guide.md"] is False
+    assert idx.typed_edges == ()
+    assert [(f.path, f.code, f.severity) for f in lint_domain_pages(pages, idx)] == [
+        ("wiki/guide.md", "DOMAIN_INVALID_FIELD", "error")
+    ]
+
+    # 2. Parser-backed relation target and note containing U+2028 / U+2029 -> DOMAIN_INVALID_RELATION, 0 typed edges
+    vault_rel = tmp_path / f"rel_{sep_label}"
+    (vault_rel / "wiki").mkdir(parents=True)
+    _write_schema(vault_rel, PLAN_EXAMPLE_YAML)
+    (vault_rel / "wiki" / "spec.md").write_text(
+        "---\n"
+        'title: "Spec Sheet"\n'
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-1\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    (vault_rel / "wiki" / "guide.md").write_text(
+        "---\n"
+        'title: "Seal Guide"\n'
+        "entity_type: repair_guide\n"
+        "entity_id: RG-201\n"
+        "component: seal\n"
+        "fault_mode: leak\n"
+        "relations:\n"
+        "  - type: references_spec\n"
+        f'    target: "SP{escaped_sep}1"\n'
+        "  - type: references_spec\n"
+        "    target: SP-1\n"
+        f'    note: "check{escaped_sep}seal"\n'
+        "---\n",
+        encoding="utf-8",
+    )
+    schema_rel = load_domain_schema(vault_rel)
+    assert schema_rel is not None
+    pages_rel = ObsidianStore(vault_rel).list_page_records()
+    idx_rel = build_domain_index(pages_rel, schema_rel)
+    assert idx_rel.identity_valid["wiki/guide.md"] is True
+    assert idx_rel.typed_edges == ()
+    assert [r.outcome for r in idx_rel.entries["wiki/guide.md"].resolved_relations] == [
+        "invalid",
+        "invalid",
+    ]
+    assert [(f.path, f.code, f.severity) for f in lint_domain_pages(pages_rel, idx_rel)] == [
+        ("wiki/guide.md", "DOMAIN_INVALID_RELATION", "error"),
+        ("wiki/guide.md", "DOMAIN_INVALID_RELATION", "error"),
+    ]

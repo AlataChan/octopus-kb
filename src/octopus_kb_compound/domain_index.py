@@ -203,7 +203,7 @@ class DomainIndex:
 def _schema_error(code: str, detail: str) -> DomainSchemaError:
     """Build a bounded, single-line DomainSchemaError without echoing untrusted file content."""
     cleaned = "".join(
-        ch if not (ch in ("\n", "\r", "\t") or unicodedata.category(ch) in ("Cc", "Cf")) else " "
+        ch if not (ch in ("\n", "\r", "\t") or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")) else " "
         for ch in f"domain_schema_{code}: {detail}"
     )
     collapsed = " ".join(cleaned.split())
@@ -244,7 +244,7 @@ def _has_secure_read_support() -> bool:
 
 def _has_control_chars(value: str) -> bool:
     return any(
-        ch in ("\n", "\r", "\t") or unicodedata.category(ch) in ("Cc", "Cf")
+        ch in ("\n", "\r", "\t") or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
         for ch in value
     )
 
