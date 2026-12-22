@@ -1,0 +1,475 @@
+"""Step 2.5: B1 v2 `trees` config validation, fault-tree parser, and domain tree lint."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from octopus_kb_compound.cli import main as cli_main
+from octopus_kb_compound.domain_index import (
+    DomainSchemaError,
+    build_domain_index,
+    lint_domain_pages,
+    load_domain_schema,
+)
+from octopus_kb_compound.domain_trees import (
+    MAX_TREE_CELL_CHARS,
+    MAX_TREE_COLUMNS,
+    MAX_TREE_CONFLICT_FINDINGS_PER_TREE,
+    MAX_TREE_ROWS,
+    parse_domain_tree,
+)
+from octopus_kb_compound.models import PageRecord
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DOMAIN_VAULT = REPO_ROOT / "eval" / "corpora" / "domain-vault"
+EXAMPLE_V2 = REPO_ROOT / "examples" / "domain-schemas" / "pump-service-v2.yaml"
+TREE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "domain_p2" / "pump_fault_tree.md"
+
+
+def _write_schema(vault: Path, text: str) -> None:
+    (vault / ".octopus-kb").mkdir(parents=True, exist_ok=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(text, encoding="utf-8")
+
+
+def _load_v2_example_schema(tmp_path: Path):
+    vault = tmp_path / "schema_holder"
+    (vault / ".octopus-kb").mkdir(parents=True)
+    shutil.copy2(EXAMPLE_V2, vault / ".octopus-kb" / "domain-schema.yaml")
+    schema = load_domain_schema(vault)
+    assert schema is not None
+    return schema
+
+
+def _tree_page(path: str, body: str, eid: str = "FT-1") -> PageRecord:
+    return PageRecord(
+        path=path,
+        title="Fault Tree Page",
+        body=body,
+        frontmatter={"entity_type": "fault_tree", "entity_id": eid, "title": "Fault Tree Page"},
+    )
+
+
+def test_example_v2_schema_with_trees_and_synthetic_fixture_parse_cleanly(tmp_path: Path):
+    schema = _load_v2_example_schema(tmp_path)
+    assert "fault_tree" in schema.trees
+    cfg = schema.trees["fault_tree"]
+    assert cfg.columns.id == "ID"
+    assert cfg.columns.levels == ("Level 1", "Level 2", "Level 3")
+    assert str(cfg.max_empty_standard_ratio) == "0.25"
+
+    # Parse synthetic committed tree fixture
+    from octopus_kb_compound.vault import load_page
+
+    vault = tmp_path / "tree_vault"
+    shutil.copytree(DOMAIN_VAULT, vault)
+    shutil.copy2(EXAMPLE_V2, vault / ".octopus-kb" / "domain-schema.yaml")
+    tree_dest = vault / "wiki" / "trees" / "pump-vibration.md"
+    tree_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(TREE_FIXTURE, tree_dest)
+
+    page = load_page(tree_dest, root=vault)
+    parsed = parse_domain_tree(page, schema, "fault_tree")
+    assert parsed.has_marker is True
+    assert parsed.error is None
+    assert parsed.tree is not None
+    assert len(parsed.tree.rows) == 6
+    # R1 & R2 have disjoint scopes (px-100 vs px-200) -> no conflict
+    assert parsed.tree.rows[0].causes == ("Bearing Wear", "Inner Race", "Spalling")
+    assert parsed.tree.rows[0].canonical_scope == "px-100"
+    assert parsed.tree.rows[1].canonical_scope == "px-200"
+    # R3 has trailing empty level & empty scope -> universal (None)
+    assert parsed.tree.rows[2].causes == ("Bearing Wear", "Outer Race")
+    assert parsed.tree.rows[2].canonical_scope is None
+    # R4 uses scope alias PX100 -> canonical px-100, and unescapes \| in Extra Notes without breaking split
+    assert parsed.tree.rows[3].canonical_scope == "px-100"
+    assert parsed.tree.rows[3].standard == "leak <= 2 drops/min"
+
+    # Zero tree findings on the clean synthetic fixture
+    idx = build_domain_index([page], schema)
+    assert [f for f in lint_domain_pages([page], idx) if f.code.startswith("DOMAIN_TREE_")] == []
+
+
+@pytest.mark.parametrize(
+    "label,trees_yaml,secret",
+    [
+        (
+            "undeclared_entity_type",
+            "trees:\n  SECRET_UNDECLARED:\n    columns: {id: ID, levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '0.2'\n",
+            "SECRET_UNDECLARED",
+        ),
+        (
+            "duplicate_normalized_columns",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [' id '], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '0.2'\n",
+            "",
+        ),
+        (
+            "empty_levels",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '0.2'\n",
+            "",
+        ),
+        (
+            "ratio_above_one",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '1.01'\n",
+            "",
+        ),
+        (
+            "ratio_negative",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '-0.1'\n",
+            "",
+        ),
+        (
+            "ratio_scientific",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '1e-1'\n",
+            "",
+        ),
+        (
+            "ratio_nan",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: 'NaN'\n",
+            "",
+        ),
+        (
+            "ratio_inf",
+            "trees:\n  ft:\n    columns: {id: ID, levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: 'inf'\n",
+            "",
+        ),
+        (
+            "blank_column_name",
+            "trees:\n  ft:\n    columns: {id: '   ', levels: [L1], standard: S, condition: C, scope: Sc}\n    max_empty_standard_ratio: '0.5'\n",
+            "",
+        ),
+    ],
+)
+def test_v2_trees_config_validation_rejects_invalid_definitions(
+    tmp_path: Path, label: str, trees_yaml: str, secret: str
+):
+    vault = tmp_path / label
+    _write_schema(
+        vault,
+        "version: 2\ndomain: demo\nentity_types:\n  ft: {}\n" + trees_yaml,
+    )
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    msg = str(exc_info.value)
+    assert msg and "\n" not in msg
+    if secret:
+        assert secret not in msg
+
+
+def test_tree_recognition_respects_code_blocks_and_cell_escaping(tmp_path: Path):
+    schema = _load_v2_example_schema(tmp_path)
+
+    # 1. Marker only inside fenced code block -> ignored (not a tree, no parse error)
+    only_fenced = _tree_page(
+        "wiki/fenced.md",
+        "```markdown\n<!-- octopus:tree -->\n| bad |\n|---|\n```\n",
+    )
+    res_fenced = parse_domain_tree(only_fenced, schema, "fault_tree")
+    assert res_fenced.has_marker is False
+    assert res_fenced.error is None
+
+    # 2. Fake table inside fenced code block after marker is skipped; real table afterwards is parsed;
+    #    escaped pipes and pipes inside inline code spans do not split cells.
+    body = (
+        "<!-- octopus:tree -->\n\n"
+        "```markdown\n"
+        "| Fake |\n"
+        "|---|\n"
+        "| bad |\n"
+        "```\n\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R1 | `a|b` cause | sub \\| detail |  | `<= 1|2` mm | cond \\| 1 | PX-100 |\n"
+    )
+    res = parse_domain_tree(_tree_page("wiki/code_skip.md", body), schema, "fault_tree")
+    assert res.has_marker is True
+    assert res.error is None
+    assert res.tree is not None
+    row = res.tree.rows[0]
+    assert row.causes == ("`a|b` cause", "sub | detail")
+    assert row.standard == "`<= 1|2` mm"
+    assert row.condition == "cond | 1"
+
+
+@pytest.mark.parametrize(
+    "label,body",
+    [
+        (
+            "no_table_after_marker",
+            "<!-- octopus:tree -->\nJust prose without any table.\n",
+        ),
+        (
+            "zero_data_rows",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n",
+        ),
+        (
+            "duplicate_scope_column_conflicting_values",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | scope |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| R1 | Seal | Wear |  | <= 1 mm | hot | PX-100 | PX-200 |\n",
+        ),
+        (
+            "missing_declared_column",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition |\n"
+            "|---|---|---|---|---|---|\n"
+            "| R1 | Seal | Wear |  | <= 1 mm | hot |\n",
+        ),
+        (
+            "row_column_count_mismatch",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | Seal | Wear |\n",
+        ),
+        (
+            "duplicate_row_id_case_sensitive",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | Seal | Wear |  | <= 1 mm | hot | PX-100 |\n"
+            "| R1 | Shaft | Bend |  | <= 2 mm | hot | PX-100 |\n",
+        ),
+        (
+            "blank_row_id",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "|  | Seal | Wear |  | <= 1 mm | hot | PX-100 |\n",
+        ),
+        (
+            "blank_first_level_no_inheritance",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | Seal | Wear |  | <= 1 mm | hot | PX-100 |\n"
+            "| R2 |  | Crack |  | <= 2 mm | hot | PX-100 |\n",
+        ),
+        (
+            "interior_level_gap",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | Seal |  | Spall | <= 1 mm | hot | PX-100 |\n",
+        ),
+    ],
+)
+def test_malformed_tree_emits_single_parse_error_and_no_other_tree_findings(
+    tmp_path: Path, label: str, body: str
+):
+    schema = _load_v2_example_schema(tmp_path)
+    page = _tree_page(f"wiki/{label}.md", body)
+    idx = build_domain_index([page], schema)
+    tree_findings = [f for f in lint_domain_pages([page], idx) if f.code.startswith("DOMAIN_TREE_")]
+    assert len(tree_findings) == 1
+    assert tree_findings[0].code == "DOMAIN_TREE_PARSE_ERROR"
+    assert tree_findings[0].severity == "error"
+
+
+def test_tree_case_sensitive_ids_distinct(tmp_path: Path):
+    schema = _load_v2_example_schema(tmp_path)
+    body = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| r1 | Seal | Wear |  | <= 1 mm | hot | PX-100 |\n"
+        "| R1 | Shaft | Bend |  | <= 2 mm | hot | PX-100 |\n"
+    )
+    res = parse_domain_tree(_tree_page("wiki/cs.md", body), schema, "fault_tree")
+    assert res.error is None and res.tree is not None and len(res.tree.rows) == 2
+
+
+def test_tree_limits_at_exact_max_and_max_plus_one(tmp_path: Path):
+    schema = _load_v2_example_schema(tmp_path)
+    base_headers = ["ID", "Level 1", "Level 2", "Level 3", "Standard", "Condition", "Scope"]
+
+    # 1. Columns: 30 (7 declared + 23 extra) OK vs 31 (7 + 24 extra) parse error
+    for num_extra, expect_ok in ((MAX_TREE_COLUMNS - 7, True), (MAX_TREE_COLUMNS - 6, False)):
+        headers = base_headers + [f"Extra{i}" for i in range(num_extra)]
+        row = ["R1", "Seal", "", "", "std", "cond", "PX-100"] + ["x"] * num_extra
+        body = (
+            "<!-- octopus:tree -->\n"
+            + "| " + " | ".join(headers) + " |\n"
+            + "| " + " | ".join(["---"] * len(headers)) + " |\n"
+            + "| " + " | ".join(row) + " |\n"
+        )
+        res = parse_domain_tree(_tree_page("wiki/cols.md", body), schema, "fault_tree")
+        if expect_ok:
+            assert res.error is None and res.tree is not None and len(res.tree.columns) == MAX_TREE_COLUMNS
+        else:
+            assert res.error is not None and res.tree is None
+
+    # 2. Cell length: 2,000 chars OK vs 2,001 chars parse error
+    for length, expect_ok in ((MAX_TREE_CELL_CHARS, True), (MAX_TREE_CELL_CHARS + 1, False)):
+        body = (
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            f"| R1 | Seal |  |  | {'s' * length} | cond | PX-100 |\n"
+        )
+        res = parse_domain_tree(_tree_page("wiki/cell.md", body), schema, "fault_tree")
+        if expect_ok:
+            assert res.error is None and res.tree is not None
+        else:
+            assert res.error is not None and res.tree is None
+
+    # 3. Rows: 2,000 OK vs 2,001 parse error
+    header = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+    )
+    rows_2000 = [f"| R{i} | C{i} |  |  | std | cond | PX-100 |" for i in range(MAX_TREE_ROWS)]
+    res_ok = parse_domain_tree(
+        _tree_page("wiki/rows_ok.md", header + "\n".join(rows_2000) + "\n"),
+        schema,
+        "fault_tree",
+    )
+    assert res_ok.error is None and res_ok.tree is not None and len(res_ok.tree.rows) == MAX_TREE_ROWS
+
+    rows_2001 = rows_2000 + ["| R_OVER | C_OVER |  |  | std | cond | PX-100 |"]
+    res_over = parse_domain_tree(
+        _tree_page("wiki/rows_over.md", header + "\n".join(rows_2001) + "\n"),
+        schema,
+        "fault_tree",
+    )
+    assert res_over.error is not None and res_over.tree is None
+
+
+def test_tree_lint_empty_standard_and_standard_conflict_and_cap_50(tmp_path: Path):
+    schema = _load_v2_example_schema(tmp_path)  # max_empty_standard_ratio = 0.25
+
+    # 1. Exact ratio 1/4 == 0.25 -> NO warning; 2/4 == 0.50 > 0.25 -> ONE DOMAIN_TREE_EMPTY_STANDARD warning
+    body_ok_ratio = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R1 | A |  |  |  |  | PX-100 |\n"
+        "| R2 | B |  |  | s2 |  | PX-100 |\n"
+        "| R3 | C |  |  | s3 |  | PX-100 |\n"
+        "| R4 | D |  |  | s4 |  | PX-100 |\n"
+    )
+    p_ok = _tree_page("wiki/r_ok.md", body_ok_ratio)
+    f_ok = lint_domain_pages([p_ok], build_domain_index([p_ok], schema))
+    assert not any(f.code == "DOMAIN_TREE_EMPTY_STANDARD" for f in f_ok)
+
+    body_bad_ratio = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R1 | A |  |  |  |  | PX-100 |\n"
+        "| R2 | B |  |  |  |  | PX-100 |\n"
+        "| R3 | C |  |  | s3 |  | PX-100 |\n"
+        "| R4 | D |  |  | s4 |  | PX-100 |\n"
+    )
+    p_bad = _tree_page("wiki/r_bad.md", body_bad_ratio)
+    f_bad = [f for f in lint_domain_pages([p_bad], build_domain_index([p_bad], schema)) if f.code == "DOMAIN_TREE_EMPTY_STANDARD"]
+    assert len(f_bad) == 1 and f_bad[0].severity == "warning"
+
+    # 2. Standard conflict fixtures:
+    #    - Disjoint scopes (PX-100 vs PX-200): NO conflict
+    #    - Equal standards (universal vs PX-100 both "10 mm"): NO conflict
+    #    - Universal vs specific differing ("10 mm" vs "12 mm"): CONFLICT
+    #    - Alias overlap (PX100 vs PX-100 differing): CONFLICT
+    body_conf = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R1 | Disjoint |  |  | 10 mm | hot | PX-100 |\n"
+        "| R2 | Disjoint |  |  | 20 mm | hot | PX-200 |\n"
+        "| R3 | EqualStd |  |  | 10 mm | hot |  |\n"
+        "| R4 | EqualStd |  |  | 10 mm | hot | PX-100 |\n"
+        "| R5 | UnivConflict |  |  | 10 mm | hot |  |\n"
+        "| R6 | UnivConflict |  |  | 12 mm | hot | PX-100 |\n"
+        "| R7 | AliasConflict |  |  | 10 mm | hot | PX100 |\n"
+        "| R8 | AliasConflict |  |  | 15 mm | hot | PX-100 |\n"
+    )
+    p_conf = _tree_page("wiki/conf.md", body_conf)
+    conf_findings = [
+        f
+        for f in lint_domain_pages([p_conf], build_domain_index([p_conf], schema))
+        if f.code == "DOMAIN_TREE_STANDARD_CONFLICT"
+    ]
+    assert len(conf_findings) == 2
+    assert all(f.severity == "warning" for f in conf_findings)
+    msgs = "\n".join(f.message for f in conf_findings)
+    assert "UnivConflict" in msgs and "AliasConflict" in msgs
+    assert "Disjoint" not in msgs and "EqualStd" not in msgs
+
+    # 3. Conflict cap at 50 per tree with exact omitted count (53 conflicting groups -> 50 findings + "(3 more omitted)")
+    many_rows = [
+        "<!-- octopus:tree -->",
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for g in range(MAX_TREE_CONFLICT_FINDINGS_PER_TREE + 3):
+        many_rows.append(f"| A{g} | Cause{g:03d} |  |  | 1 mm | cond | PX-100 |")
+        many_rows.append(f"| B{g} | Cause{g:03d} |  |  | 2 mm | cond | PX-100 |")
+    p_many = _tree_page("wiki/many_conf.md", "\n".join(many_rows) + "\n")
+    many_findings = [
+        f
+        for f in lint_domain_pages([p_many], build_domain_index([p_many], schema))
+        if f.code == "DOMAIN_TREE_STANDARD_CONFLICT"
+    ]
+    assert len(many_findings) == MAX_TREE_CONFLICT_FINDINGS_PER_TREE
+    assert "(3 more omitted)" in many_findings[0].message
+
+
+def test_trees_do_not_change_export_graph_or_neighbors_and_cli_lint_composes_them(
+    tmp_path: Path, capsys
+):
+    vault_no_tree = tmp_path / "no_tree"
+    shutil.copytree(DOMAIN_VAULT, vault_no_tree)
+    shutil.copy2(EXAMPLE_V2, vault_no_tree / ".octopus-kb" / "domain-schema.yaml")
+
+    vault_with_tree = tmp_path / "with_tree"
+    shutil.copytree(vault_no_tree, vault_with_tree)
+
+    # Add a fault_tree page WITHOUT tree table vs WITH malformed tree table -> export-graph & neighbors identical!
+    base_fm = (
+        "---\n"
+        'title: "Tree Test Page"\n'
+        "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+        'summary: "Fault tree."\n'
+        "tags: []\n"
+        "entity_type: fault_tree\n"
+        "entity_id: FT-999\n"
+        "---\n"
+    )
+    (vault_no_tree / "wiki" / "ft999.md").write_text(base_fm + "No table.\n", encoding="utf-8")
+    (vault_with_tree / "wiki" / "ft999.md").write_text(
+        base_fm + "<!-- octopus:tree -->\n| Broken |\n|---|\n", encoding="utf-8"
+    )
+
+    out_a = tmp_path / "graph_a"
+    out_b = tmp_path / "graph_b"
+    assert cli_main(["export-graph", str(vault_no_tree), "--out", str(out_a)]) == 0
+    assert cli_main(["export-graph", str(vault_with_tree), "--out", str(out_b)]) == 0
+    capsys.readouterr()
+
+    for fname in ("nodes.json", "edges.json", "manifest.json", "aliases.json"):
+        assert (out_a / fname).read_bytes() == (out_b / fname).read_bytes()
+
+    assert cli_main(["neighbors", "wiki/ft999.md", "--vault", str(vault_no_tree), "--json"]) == 0
+    nb_a = json.loads(capsys.readouterr().out)
+    assert cli_main(["neighbors", "wiki/ft999.md", "--vault", str(vault_with_tree), "--json"]) == 0
+    nb_b = json.loads(capsys.readouterr().out)
+    # Compare all fields except vault path string in `next`
+    nb_a["next"] = []
+    nb_b["next"] = []
+    assert nb_a == nb_b
+
+    # CLI lint --domain-only reports DOMAIN_TREE_PARSE_ERROR on the malformed tree
+    rc = cli_main(["lint", str(vault_with_tree), "--domain-only", "--json"])
+    assert rc == 1
+    lint_payload = json.loads(capsys.readouterr().out)
+    assert any(
+        f["code"] == "DOMAIN_TREE_PARSE_ERROR" and f["path"] == "wiki/ft999.md"
+        for f in lint_payload["findings"]
+    )

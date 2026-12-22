@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 import hashlib
 import importlib.resources as resources
 import json
@@ -69,6 +70,8 @@ RESERVED_FIELD_COMPATIBLE_TYPES: dict[str, frozenset[str]] = {
 
 NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 CONFIG_INT_PATTERN = re.compile(r"^[0-9]{1,18}$")
+CONFIG_RATIO_PATTERN = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
+MAX_TREE_COLUMNS_CFG = 30
 PAGE_INT_PATTERN = re.compile(r"^-?[0-9]{1,18}$")
 PAGE_FLOAT_PATTERN = re.compile(r"^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 
@@ -118,6 +121,22 @@ class GovernanceChecks:
 
 
 @dataclass(frozen=True, slots=True)
+class TreeColumnsConfig:
+    id: str
+    levels: tuple[str, ...]
+    standard: str
+    condition: str
+    scope: str
+
+
+@dataclass(frozen=True, slots=True)
+class TreeConfig:
+    entity_type: str
+    columns: TreeColumnsConfig
+    max_empty_standard_ratio: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class DomainSchema:
     version: int
     domain: str
@@ -128,6 +147,7 @@ class DomainSchema:
     scope_aliases: dict[str, str] = field(default_factory=dict)
     mutually_exclusive_scopes: tuple[frozenset[str], ...] = ()
     scope_exclusive_group: dict[str, int] = field(default_factory=dict)
+    trees: dict[str, TreeConfig] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,6 +788,82 @@ def _validate_schema_v2(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
             scope_to_group[member] = group_idx
         exclusive_groups.append(frozenset(canon_members))
 
+    # Validate v2 trees configuration (declared entity types, unique normalized columns, bounded ratio).
+    trees_map: dict[str, TreeConfig] = {}
+    declared_entity_types = set(converted["entity_types"].keys())
+    for et_name, tree_body in converted.get("trees", {}).items():
+        if et_name not in declared_entity_types:
+            raise _schema_error(
+                "undeclared_entity_type",
+                "trees references an undeclared entity type",
+            )
+        cols = tree_body["columns"]
+        raw_id = cols["id"]
+        raw_levels = tuple(cols["levels"])
+        raw_std = cols["standard"]
+        raw_cond = cols["condition"]
+        raw_scope = cols["scope"]
+        all_cols = (raw_id, *raw_levels, raw_std, raw_cond, raw_scope)
+        if len(all_cols) > MAX_TREE_COLUMNS_CFG:
+            raise _schema_error(
+                "too_many_tree_columns",
+                f"trees columns exceed maximum of {MAX_TREE_COLUMNS_CFG}",
+            )
+        seen_norm_cols: set[str] = set()
+        for col_name in all_cols:
+            if _has_control_chars(col_name) or not _is_utf8_encodable(col_name):
+                raise _schema_error(
+                    "invalid_tree_column",
+                    "trees column name contains invalid characters",
+                )
+            norm_col = _norm_text(col_name)
+            if not norm_col:
+                raise _schema_error(
+                    "blank_tree_column",
+                    "trees column name must be non-blank",
+                )
+            if norm_col in seen_norm_cols:
+                raise _schema_error(
+                    "duplicate_tree_column",
+                    "trees column names must be unique after normalization",
+                )
+            seen_norm_cols.add(norm_col)
+
+        raw_ratio = tree_body["max_empty_standard_ratio"]
+        if (
+            not isinstance(raw_ratio, str)
+            or len(raw_ratio) > 32
+            or not CONFIG_RATIO_PATTERN.fullmatch(raw_ratio)
+        ):
+            raise _schema_error(
+                "invalid_tree_ratio",
+                "trees.max_empty_standard_ratio must be a decimal string in [0, 1]",
+            )
+        try:
+            ratio_dec = Decimal(raw_ratio)
+        except InvalidOperation as exc:
+            raise _schema_error(
+                "invalid_tree_ratio",
+                "trees.max_empty_standard_ratio must be a finite decimal in [0, 1]",
+            ) from exc
+        if not ratio_dec.is_finite() or ratio_dec < Decimal("0") or ratio_dec > Decimal("1"):
+            raise _schema_error(
+                "invalid_tree_ratio",
+                "trees.max_empty_standard_ratio must be between 0 and 1",
+            )
+
+        trees_map[et_name] = TreeConfig(
+            entity_type=et_name,
+            columns=TreeColumnsConfig(
+                id=raw_id,
+                levels=raw_levels,
+                standard=raw_std,
+                condition=raw_cond,
+                scope=raw_scope,
+            ),
+            max_empty_standard_ratio=ratio_dec,
+        )
+
     return _build_validated_domain_schema(
         converted,
         sha256,
@@ -775,6 +871,7 @@ def _validate_schema_v2(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
         scope_aliases=scope_aliases_map,
         mutually_exclusive_scopes=tuple(exclusive_groups),
         scope_exclusive_group=scope_to_group,
+        trees=trees_map,
     )
 
 
@@ -786,6 +883,7 @@ def _build_validated_domain_schema(
     scope_aliases: dict[str, str] | None = None,
     mutually_exclusive_scopes: tuple[frozenset[str], ...] = (),
     scope_exclusive_group: dict[str, int] | None = None,
+    trees: dict[str, TreeConfig] | None = None,
 ) -> DomainSchema:
     # Additional cross-reference and character checks (never echoing untrusted values).
     domain_name: str = converted["domain"]
@@ -882,6 +980,7 @@ def _build_validated_domain_schema(
         scope_aliases=dict(scope_aliases) if scope_aliases else {},
         mutually_exclusive_scopes=mutually_exclusive_scopes,
         scope_exclusive_group=dict(scope_exclusive_group) if scope_exclusive_group else {},
+        trees=dict(trees) if trees else {},
     )
 
 
@@ -907,6 +1006,14 @@ _V2_SAFE_ERROR_SEGMENTS = _V1_SAFE_ERROR_SEGMENTS | frozenset(
         "expand",
         "scope_aliases",
         "mutually_exclusive_scopes",
+        "trees",
+        "columns",
+        "id",
+        "levels",
+        "standard",
+        "condition",
+        "scope",
+        "max_empty_standard_ratio",
     }
 )
 
@@ -1889,6 +1996,12 @@ def lint_domain_pages(pages: list[PageRecord], index: DomainIndex) -> list[LintF
                         severity="warning",
                     )
                 )
+
+    # 5. Fault-tree lint checks (v2 trees config; CLI domain lint only).
+    if index.schema.trees:
+        from octopus_kb_compound.domain_trees import lint_domain_trees
+
+        findings.extend(lint_domain_trees(index))
 
     findings.sort(key=lambda f: (f.path, f.code, f.message))
     return findings

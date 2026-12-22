@@ -8,6 +8,7 @@ entity_types:
     required_fields: [component, fault_mode]
     field_types: { fault_mode: str, has_diagram: bool, torque_nm: float }
   spec_sheet: {}
+  fault_tree: {}
 
 relation_types:
   maps_to:         { from: [fault_code],   to: [repair_guide], dangling: error, expand: true }
@@ -26,3 +27,13 @@ scope_aliases:
 
 mutually_exclusive_scopes:
   - [PX-100, PX-200]
+
+trees:
+  fault_tree:
+    columns:
+      id: ID
+      levels: [Level 1, Level 2, Level 3]
+      standard: Standard
+      condition: Condition
+      scope: Scope
+    max_empty_standard_ratio: "0.25"

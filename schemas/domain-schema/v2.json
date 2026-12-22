@@ -148,6 +148,41 @@
           "maxLength": 128
         }
       }
+    },
+    "trees": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_]{0,63}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["columns", "max_empty_standard_ratio"],
+          "properties": {
+            "columns": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "levels", "standard", "condition", "scope"],
+              "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "levels": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 26,
+                  "items": {"type": "string", "minLength": 1, "maxLength": 128}
+                },
+                "standard": {"type": "string", "minLength": 1, "maxLength": 128},
+                "condition": {"type": "string", "minLength": 1, "maxLength": 128},
+                "scope": {"type": "string", "minLength": 1, "maxLength": 128}
+              }
+            },
+            "max_empty_standard_ratio": {
+              "type": "string",
+              "maxLength": 32,
+              "pattern": "^(?:0(?:\\.[0-9]+)?|1(?:\\.0+)?|\\.[0-9]+)$"
+            }
+          }
+        }
+      }
     }
   }
 }

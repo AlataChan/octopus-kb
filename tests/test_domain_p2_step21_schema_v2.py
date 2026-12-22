@@ -144,11 +144,6 @@ def test_v1_still_rejects_all_phase2_keys_including_mutually_exclusive_scopes(tm
             "",
         ),
         (
-            "trees_rejected_before_step_2_5",
-            "version: 2\ndomain: demo\nentity_types:\n  a: {}\ntrees: {}\n",
-            "",
-        ),
-        (
             "expand_capitalized_True",
             "version: 2\ndomain: demo\nentity_types:\n  a: {}\nrelation_types:\n  r: { from: [a], to: [a], expand: True }\n",
             "",
