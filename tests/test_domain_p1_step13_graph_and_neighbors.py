@@ -729,3 +729,341 @@ def test_b2_fstat_oserror_exits_2_across_lint_export_graph_and_neighbors(
             mcp_tools.export_graph(vault)
     finally:
         monkeypatch.setattr(_os, "fstat", real_fstat)
+
+
+def test_b2_root_close_only_failure_exits_2_on_cli_and_1_on_mcp_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """B2: injecting EIO ONLY on the first os.close (root_fd) must fail lint/export-graph/neighbors/MCP."""
+    import errno as _errno
+    import os as _os
+
+    vault = tmp_path / "root_close_cli"
+    _seed_dirty_vault(vault)
+
+    real_close = _os.close
+
+    def _run_with_root_close_eio(fn):
+        calls = {"n": 0}
+
+        def fail_first_close(fd):
+            calls["n"] += 1
+            real_close(fd)
+            if calls["n"] == 1:
+                raise OSError(_errno.EIO, "root close failed")
+
+        monkeypatch.setattr(_os, "close", fail_first_close)
+        try:
+            return fn()
+        finally:
+            monkeypatch.setattr(_os, "close", real_close)
+
+    rc_lint = _run_with_root_close_eio(lambda: cli_main(["lint", str(vault)]))
+    io_lint = capsys.readouterr()
+    assert rc_lint == 2
+    assert f"errno={_errno.EIO}" in io_lint.err
+
+    out_dir = tmp_path / "root_close_out"
+    rc_eg = _run_with_root_close_eio(
+        lambda: cli_main(["export-graph", str(vault), "--out", str(out_dir)])
+    )
+    io_eg = capsys.readouterr()
+    assert rc_eg == 2
+    assert f"errno={_errno.EIO}" in io_eg.err
+    assert not out_dir.exists()
+
+    rc_nb = _run_with_root_close_eio(
+        lambda: cli_main(["neighbors", "wiki/fc101.md", "--vault", str(vault)])
+    )
+    io_nb = capsys.readouterr()
+    assert rc_nb == 2
+    assert f"errno={_errno.EIO}" in io_nb.err
+
+    rc_mcp = _run_with_root_close_eio(
+        lambda: mcp_cli.main(["export-graph", "--vault", str(vault)])
+    )
+    io_mcp = capsys.readouterr()
+    assert rc_mcp == 1
+    err_obj = json.loads(io_mcp.err)
+    assert err_obj["ok"] is False
+    assert f"errno={_errno.EIO}" in err_obj["error"]
+
+
+@pytest.mark.parametrize(
+    "case_name,override_lines,expected_code,omitted_node_key,expect_edge",
+    [
+        (
+            "entity_id",
+            ['entity_id: "RG-SURR\\uD800"', "component: seal", "fault_mode: leak"],
+            "DOMAIN_INVALID_FIELD",
+            "entity_id",
+            False,
+        ),
+        (
+            "entity_type",
+            ['entity_type: "repair_guide\\uD800"', "entity_id: RG-OK", "component: seal", "fault_mode: leak"],
+            "DOMAIN_INVALID_FIELD",
+            "entity_type",
+            False,
+        ),
+        (
+            "component",
+            ["entity_id: RG-OK", 'component: "seal\\uD800"', "fault_mode: leak"],
+            "DOMAIN_INVALID_FIELD",
+            "component",
+            True,
+        ),
+        (
+            "variant",
+            ["entity_id: RG-OK", "component: seal", 'variant: "std\\uD800"', "fault_mode: leak"],
+            "DOMAIN_INVALID_FIELD",
+            "variant",
+            True,
+        ),
+        (
+            "applies_to_list",
+            ["entity_id: RG-OK", "component: seal", "fault_mode: leak", 'applies_to: ["PX-100\\uD800"]'],
+            "DOMAIN_INVALID_FIELD",
+            "applies_to",
+            True,
+        ),
+        (
+            "applies_to_scalar",
+            ["entity_id: RG-OK", "component: seal", "fault_mode: leak", 'applies_to: "PX-100\\uD800"'],
+            "DOMAIN_INVALID_FIELD",
+            "applies_to",
+            True,
+        ),
+        (
+            "negative_constraints",
+            ["entity_id: RG-OK", "component: seal", "fault_mode: leak", 'negative_constraints: ["No dry\\uD800"]'],
+            "DOMAIN_INVALID_FIELD",
+            "negative_constraints",
+            True,
+        ),
+        (
+            "key_field_fault_mode",
+            ["entity_id: RG-OK", "component: seal", 'fault_mode: "leak\\uD800"'],
+            "DOMAIN_INVALID_FIELD",
+            None,
+            True,
+        ),
+        (
+            "relation_note",
+            [
+                "entity_id: RG-OK",
+                "component: seal",
+                "fault_mode: leak",
+                "relations:",
+                "  - type: references_spec",
+                "    target: SP-OK",
+                '    note: "bad\\uD800note"',
+            ],
+            "DOMAIN_INVALID_RELATION",
+            None,
+            False,
+        ),
+        (
+            "relation_condition",
+            [
+                "entity_id: RG-OK",
+                "component: seal",
+                "fault_mode: leak",
+                "relations:",
+                "  - type: references_spec",
+                "    target: SP-OK",
+                '    condition: "c\\uD800"',
+            ],
+            "DOMAIN_INVALID_RELATION",
+            None,
+            False,
+        ),
+        (
+            "relation_via_cause",
+            [
+                "entity_id: RG-OK",
+                "component: seal",
+                "fault_mode: leak",
+                "relations:",
+                "  - type: references_spec",
+                "    target: SP-OK",
+                '    via_cause: "v\\uD800"',
+            ],
+            "DOMAIN_INVALID_RELATION",
+            None,
+            False,
+        ),
+        (
+            "relation_target",
+            [
+                "entity_id: RG-OK",
+                "component: seal",
+                "fault_mode: leak",
+                "relations:",
+                "  - type: references_spec",
+                '    target: "SP-OK\\uD800"',
+            ],
+            "DOMAIN_INVALID_RELATION",
+            None,
+            False,
+        ),
+        (
+            "relation_type",
+            [
+                "entity_id: RG-OK",
+                "component: seal",
+                "fault_mode: leak",
+                "relations:",
+                '  - type: "references_spec\\uD800"',
+                "    target: SP-OK",
+            ],
+            "DOMAIN_INVALID_RELATION",
+            None,
+            False,
+        ),
+    ],
+)
+def test_b5_unpaired_surrogates_in_page_frontmatter_never_break_export_lint_neighbors_or_mcp(
+    tmp_path: Path,
+    capsys,
+    case_name: str,
+    override_lines: list[str],
+    expected_code: str,
+    omitted_node_key: str | None,
+    expect_edge: bool,
+):
+    """B5: parser-backed unpaired surrogates in any domain page field produce a clean finding
+    without echoing surrogates, omit bad projections/edges, and never crash UTF-8 serialization."""
+    vault = tmp_path / f"surr_{case_name}"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(SCHEMA_YAML, encoding="utf-8")
+
+    (vault / "wiki" / "INDEX.md").write_text(
+        '---\ntitle: "INDEX"\ntype: meta\nlang: en\nrole: index\nlayer: wiki\nsummary: "Index."\ntags: []\n---\n'
+        "- [[Guide One]]\n- [[Spec One]]\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "sp.md").write_text(
+        "---\n"
+        'title: "Spec One"\n'
+        "type: entity\n"
+        "lang: en\n"
+        "role: entity\n"
+        "layer: wiki\n"
+        'summary: "Spec."\n'
+        "tags: []\n"
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-OK\n"
+        "---\n",
+        encoding="utf-8",
+    )
+
+    has_et = any(line.startswith("entity_type:") for line in override_lines)
+    has_rel = any(line.startswith("relations:") for line in override_lines)
+    guide_fm = [
+        'title: "Guide One"',
+        "type: concept",
+        "lang: en",
+        "role: concept",
+        "layer: wiki",
+        'summary: "Guide."',
+        "tags: []",
+    ]
+    if not has_et:
+        guide_fm.append("entity_type: repair_guide")
+    guide_fm.extend(override_lines)
+    if not has_rel:
+        guide_fm.extend(
+            [
+                "relations:",
+                "  - type: references_spec",
+                "    target: SP-OK",
+            ]
+        )
+    (vault / "wiki" / "guide.md").write_text(
+        "---\n" + "\n".join(guide_fm) + "\n---\nBody.\n",
+        encoding="utf-8",
+    )
+
+    # 1. CLI lint (--json and text) succeeds cleanly and finding messages are strict UTF-8
+    rc_lint = cli_main(["lint", str(vault), "--domain-only", "--json"])
+    io_lint = capsys.readouterr()
+    assert rc_lint == 1
+    io_lint.out.encode("utf-8", errors="strict")
+    lint_data = json.loads(io_lint.out)
+    assert [(f["path"], f["code"], f["severity"]) for f in lint_data["findings"]] == [
+        ("wiki/guide.md", expected_code, "error")
+    ]
+    assert "\ud800" not in lint_data["findings"][0]["message"]
+
+    rc_lint_txt = cli_main(["lint", str(vault), "--domain-only"])
+    io_lint_txt = capsys.readouterr()
+    assert rc_lint_txt == 1
+    io_lint_txt.out.encode("utf-8", errors="strict")
+
+    # 2. CLI export-graph succeeds and writes valid UTF-8 JSON artifacts
+    out_dir = tmp_path / f"graph_{case_name}"
+    rc_eg = cli_main(["export-graph", str(vault), "--out", str(out_dir)])
+    io_eg = capsys.readouterr()
+    assert rc_eg == 0, io_eg
+    nodes = json.loads((out_dir / "nodes.json").read_text(encoding="utf-8"))
+    edges = json.loads((out_dir / "edges.json").read_text(encoding="utf-8"))
+    guide_node = next(n for n in nodes if n["id"] == "page:wiki/guide.md")
+    if omitted_node_key is not None:
+        assert omitted_node_key not in guide_node
+    typed_edges = [e for e in edges if e["relation_type"] == "references_spec"]
+    assert bool(typed_edges) is expect_edge
+
+    # 3. MCP export_graph matches CLI and serializes strictly as UTF-8
+    mcp_graph = mcp_tools.export_graph(vault)
+    json.dumps(mcp_graph, ensure_ascii=False, sort_keys=True).encode("utf-8", errors="strict")
+    assert mcp_graph["nodes"] == nodes
+    assert mcp_graph["edges"] == edges
+
+    # 4. CLI neighbors (--json and text) succeeds and matches MCP neighbors
+    rc_nb = cli_main(["neighbors", "wiki/guide.md", "--vault", str(vault), "--json"])
+    io_nb = capsys.readouterr()
+    assert rc_nb == 0
+    io_nb.out.encode("utf-8", errors="strict")
+    nb_data = json.loads(io_nb.out)
+    assert nb_data == mcp_tools.neighbors(vault, "wiki/guide.md")
+    rel_out = [r for r in nb_data["outbound"] if r["via"] == "relation"]
+    assert bool(rel_out) is expect_edge
+
+
+def test_b5_unpaired_surrogate_in_unused_domain_field_leaves_no_schema_behavior_unchanged(
+    tmp_path: Path, capsys
+):
+    """B5: without .octopus-kb/domain-schema.yaml, unused domain keys with surrogates are untouched."""
+    vault = tmp_path / "no_schema_surr"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "wiki" / "INDEX.md").write_text(
+        '---\ntitle: "INDEX"\ntype: meta\nlang: en\nrole: index\nlayer: wiki\nsummary: "Index."\ntags: []\n---\n- [[Guide One]]\n',
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "guide.md").write_text(
+        "---\n"
+        'title: "Guide One"\n'
+        "type: concept\n"
+        "lang: en\n"
+        "role: concept\n"
+        "layer: wiki\n"
+        'summary: "Guide."\n'
+        "tags: []\n"
+        "entity_type: repair_guide\n"
+        "entity_id: RG-1\n"
+        'component: "seal\\uD800"\n'
+        "---\nBody.\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_no_schema"
+    assert cli_main(["lint", str(vault), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+    assert cli_main(["export-graph", str(vault), "--out", str(out_dir)]) == 0
+    capsys.readouterr()
+    nodes = json.loads((out_dir / "nodes.json").read_text(encoding="utf-8"))
+    guide_node = next(n for n in nodes if n["id"] == "page:wiki/guide.md")
+    assert "component" not in guide_node and "entity_id" not in guide_node
+    assert cli_main(["neighbors", "wiki/guide.md", "--vault", str(vault), "--json"]) == 0
+    capsys.readouterr()

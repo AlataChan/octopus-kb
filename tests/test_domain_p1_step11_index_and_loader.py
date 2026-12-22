@@ -1063,6 +1063,80 @@ def test_variant_check_dedupe_cap_and_linear_scale(tmp_path: Path):
     assert dt_overlap < 2.0
 
 
+def test_n4_variant_conflict_loop_operation_count_scales_linearly(tmp_path: Path):
+    """N4: deterministic line-event count in _find_variant_conflicts grows linearly (5x input -> ~5x ops)."""
+    import sys
+
+    schema = _load_plan_schema(tmp_path)
+
+    def _measure_ops(pages: list[PageRecord]) -> tuple[int, list]:
+        idx = build_domain_index(pages, schema)
+        ops = 0
+
+        def _tracer(frame, event, arg):
+            nonlocal ops
+            if frame.f_code.co_name == "_find_variant_conflicts":
+                if event == "line":
+                    ops += 1
+                return _tracer
+            return _tracer if event == "call" else None
+
+        prev = sys.gettrace()
+        sys.settrace(_tracer)
+        try:
+            findings = lint_domain_pages(pages, idx)
+        finally:
+            sys.settrace(prev)
+        return ops, findings
+
+    for kind in ("disjoint", "overlap"):
+        counts: dict[int, int] = {}
+        for n in (200, 1000):
+            if kind == "disjoint":
+                pages = [
+                    _make_page(
+                        f"wiki/d_{i:04d}.md",
+                        f"Guide D{i}",
+                        {
+                            "title": f"Guide D{i}",
+                            "entity_type": "repair_guide",
+                            "entity_id": f"RG-D-{i}",
+                            "component": "seal",
+                            "fault_mode": "disjoint_mode",
+                            "applies_to": [f"M-{i}", "SHARED"] if i in (1, n - 1) else [f"M-{i}"],
+                        },
+                    )
+                    for i in range(n)
+                ]
+            else:
+                pages = [
+                    _make_page(
+                        f"wiki/o_{i:04d}.md",
+                        f"Guide O{i}",
+                        {
+                            "title": f"Guide O{i}",
+                            "entity_type": "repair_guide",
+                            "entity_id": f"RG-O-{i}",
+                            "component": "seal",
+                            "fault_mode": "overlap_mode",
+                            "applies_to": ["PX-100"],
+                        },
+                    )
+                    for i in range(n)
+                ]
+            ops, findings = _measure_ops(pages)
+            assert ops > 0, "_find_variant_conflicts was not traced"
+            if kind == "disjoint":
+                assert len(findings) == 2
+            else:
+                assert len(findings) == 50
+            counts[n] = ops
+
+        ratio = counts[1000] / counts[200]
+        # 5x input size: linear growth is ~5.0; quadratic would be ~25.0.
+        assert 3.5 <= ratio <= 6.5, (kind, counts, ratio)
+
+
 # --- §4.5 item 7: Malformed frontmatter parse-failure page does not appear in domain checks ---
 
 
@@ -1322,34 +1396,96 @@ def test_b2_fstat_oserror_converted_to_bounded_domain_schema_error(
     _assert_bounded_oneline(exc_info.value, forbidden="SECRET_OS_MSG")
 
 
-def test_b2_close_oserror_does_not_mask_original_error_and_normal_close_error_normalizes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fail_close_call", [1, 2, 3])
+def test_b2_each_fd_close_failure_alone_raises_domain_schema_error_without_fd_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_close_call: int
 ):
+    """B2: each of root_fd (1), leaf_fd (2), ctrl_fd (3) failing ALONE on close raises DomainSchemaError
+    and still releases every opened descriptor."""
     import errno as _errno
 
-    # Case 1: symlink error inside try block must NOT be masked by os.close raising OSError
+    vault = tmp_path / f"close_{fail_close_call}"
+    _write_schema(vault, PLAN_EXAMPLE_YAML)
+
+    real_open = os.open
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    close_calls = {"n": 0}
+
+    def spy_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def spy_close(fd):
+        close_calls["n"] += 1
+        closed_fds.append(fd)
+        real_close(fd)
+        if close_calls["n"] == fail_close_call:
+            raise OSError(_errno.EIO, f"simulated close failure #{fail_close_call}")
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    assert close_calls["n"] >= fail_close_call
+    assert f"errno={_errno.EIO}" in str(exc_info.value)
+    _assert_bounded_oneline(exc_info.value)
+    assert set(opened_fds) == set(closed_fds), f"leaked fds: {set(opened_fds) - set(closed_fds)}"
+
+
+def test_b2_close_oserror_does_not_mask_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """B2: when an error occurs on ctrl_fd/leaf_fd, a failing cleanup close must not mask it."""
+    import errno as _errno
+
     vault_sym = tmp_path / "sym"
     (vault_sym / ".octopus-kb").mkdir(parents=True)
     (vault_sym / ".octopus-kb" / "domain-schema.yaml").symlink_to(vault_sym / "missing.yaml")
 
     real_close = os.close
+    close_calls = {"n": 0}
 
-    def close_always_fails(fd):
+    def close_fails_on_ctrl_cleanup(fd):
+        close_calls["n"] += 1
         real_close(fd)
-        raise OSError(_errno.EIO, "close failed")
+        # 1st close is root_fd (succeeds), 2nd close is ctrl_fd cleanup during symlink_rejected
+        if close_calls["n"] == 2:
+            raise OSError(_errno.EIO, "ctrl close failed during cleanup")
 
-    monkeypatch.setattr(os, "close", close_always_fails)
+    monkeypatch.setattr(os, "close", close_fails_on_ctrl_cleanup)
     with pytest.raises(DomainSchemaError) as exc_sym:
         load_domain_schema(vault_sym)
+    assert close_calls["n"] == 2
     assert "symlink_rejected" in str(exc_sym.value)
 
-    # Case 2: normal read succeeds, then os.close fails -> converted to DomainSchemaError (not raw OSError)
-    vault_ok = tmp_path / "ok"
-    _write_schema(vault_ok, PLAN_EXAMPLE_YAML)
-    with pytest.raises(DomainSchemaError) as exc_ok:
-        load_domain_schema(vault_ok)
-    assert f"errno={_errno.EIO}" in str(exc_ok.value)
-    _assert_bounded_oneline(exc_ok.value)
+
+def test_n7_control_dir_disappearing_after_schema_observed_raises_control_dir_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N7: once domain-schema.yaml is positively observed, control_dir disappearing must error, not return None."""
+    vault = tmp_path / "disappear"
+    _write_schema(vault, PLAN_EXAMPLE_YAML)
+    ctrl_dir = (vault / ".octopus-kb").resolve()
+
+    real_lstat = os.lstat
+    calls = {"ctrl_missing": False}
+
+    def flaky_lstat(path, *args, **kwargs):
+        if Path(path) == ctrl_dir:
+            calls["ctrl_missing"] = True
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", flaky_lstat)
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    assert calls["ctrl_missing"] is True
+    assert "control_dir_changed" in str(exc_info.value)
+    _assert_bounded_oneline(exc_info.value)
 
 
 @pytest.mark.parametrize(

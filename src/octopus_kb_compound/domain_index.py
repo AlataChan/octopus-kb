@@ -249,6 +249,14 @@ def _has_control_chars(value: str) -> bool:
     )
 
 
+def _is_utf8_encodable(value: str) -> bool:
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def escape_domain_text(text: str) -> str:
     """Escape control characters, tabs, and line separators as ``\\uXXXX`` for CLI text rows."""
     out: list[str] = []
@@ -285,11 +293,14 @@ def load_domain_schema(vault: str | Path) -> DomainSchema | None:
             "unreadable", f"cannot inspect {DOMAIN_SCHEMA_FILENAME} (errno={exc.errno})"
         ) from exc
 
-    # Leaf entry exists: reject symlinked or non-directory .octopus-kb before secure read.
+    # Leaf entry was positively observed: disappearance now is a control_dir_changed error (N7).
     try:
         st_dir = os.lstat(control_dir)
-    except FileNotFoundError:
-        return None
+    except FileNotFoundError as exc:
+        raise _schema_error(
+            "control_dir_changed",
+            f"{MANAGED_DIR} disappeared after {DOMAIN_SCHEMA_FILENAME} was observed",
+        ) from exc
     except OSError as exc:
         raise _schema_error(
             "control_dir_unreadable", f"cannot inspect {MANAGED_DIR} (errno={exc.errno})"
@@ -374,14 +385,23 @@ def _read_schema_bytes_secure_inner(vault_real: Path) -> bytes:
 
     # Step 2: open vault root with O_DIRECTORY, open .octopus-kb relative to root_fd with O_NOFOLLOW.
     root_fd = os.open(vault_real, os.O_RDONLY | os.O_DIRECTORY)
+    ctrl_fd: int | None = None
+    open_ctrl_failed = True
     try:
         ctrl_fd = os.open(
             MANAGED_DIR,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
             dir_fd=root_fd,
         )
+        open_ctrl_failed = False
     finally:
-        _close_fd(root_fd, suppress_errors=True)
+        try:
+            _close_fd(root_fd, suppress_errors=open_ctrl_failed)
+        except OSError:
+            if ctrl_fd is not None:
+                _close_fd(ctrl_fd, suppress_errors=True)
+            raise
+    assert ctrl_fd is not None
 
     ctrl_failed = True
     try:
@@ -501,13 +521,11 @@ def _check_yaml_events(text: str) -> None:
                         "scalar_too_long",
                         f"YAML scalar exceeds {MAX_YAML_SCALAR_CHARS} characters",
                     )
-                try:
-                    event.value.encode("utf-8", errors="strict")
-                except UnicodeEncodeError as exc:
+                if not _is_utf8_encodable(event.value):
                     raise _schema_error(
                         "invalid_utf8",
                         "YAML scalar contains characters that cannot be encoded as UTF-8",
-                    ) from exc
+                    )
             elif isinstance(event, yaml.MappingStartEvent):
                 stack.append(["map", 0, False])
                 if len(stack) > MAX_YAML_DEPTH:
@@ -794,6 +812,15 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
                     severity="error",
                 )
             )
+        elif not _is_utf8_encodable(et_raw):
+            p_findings.append(
+                LintFinding(
+                    code="DOMAIN_INVALID_FIELD",
+                    path=page.path,
+                    message="field 'entity_type' contains invalid UTF-8 characters",
+                    severity="error",
+                )
+            )
         elif et_raw != et_raw.strip() or et_raw not in schema.entity_types:
             p_findings.append(
                 LintFinding(
@@ -818,8 +845,8 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
             )
         else:
             eid_raw = fm["entity_id"]
-            if isinstance(eid_raw, str) and eid_raw.strip():
-                # Keep raw non-blank string candidates in id_table independently of identity validity (N1).
+            if isinstance(eid_raw, str) and eid_raw.strip() and _is_utf8_encodable(eid_raw):
+                # Keep raw non-blank UTF-8 string candidates in id_table independently of identity validity (N1).
                 id_buckets[eid_raw].append(page.path)
             if not isinstance(eid_raw, str):
                 p_findings.append(
@@ -827,6 +854,15 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
                         code="DOMAIN_INVALID_FIELD",
                         path=page.path,
                         message="field 'entity_id' must be a string",
+                        severity="error",
+                    )
+                )
+            elif not _is_utf8_encodable(eid_raw):
+                p_findings.append(
+                    LintFinding(
+                        code="DOMAIN_INVALID_FIELD",
+                        path=page.path,
+                        message="field 'entity_id' contains invalid UTF-8 characters",
                         severity="error",
                     )
                 )
@@ -1114,6 +1150,17 @@ def _validate_applies_to(
                     severity="error",
                 ),
             )
+        if not _is_utf8_encodable(stripped):
+            return (
+                "invalid",
+                (),
+                LintFinding(
+                    code="DOMAIN_INVALID_FIELD",
+                    path=path,
+                    message="field 'applies_to' contains invalid UTF-8 characters",
+                    severity="error",
+                ),
+            )
         return "valid", (stripped,), None
 
     if isinstance(raw, list):
@@ -1127,6 +1174,17 @@ def _validate_applies_to(
                         code="DOMAIN_INVALID_FIELD",
                         path=path,
                         message="field 'applies_to' contains an invalid or blank element",
+                        severity="error",
+                    ),
+                )
+            if not _is_utf8_encodable(item):
+                return (
+                    "invalid",
+                    (),
+                    LintFinding(
+                        code="DOMAIN_INVALID_FIELD",
+                        path=path,
+                        message="field 'applies_to' contains invalid UTF-8 characters",
                         severity="error",
                     ),
                 )
@@ -1192,6 +1250,17 @@ def _validate_reserved_str_field(
                 severity="error",
             ),
         )
+    if not _is_utf8_encodable(raw):
+        return (
+            None,
+            False,
+            LintFinding(
+                code="DOMAIN_INVALID_FIELD",
+                path=path,
+                message=f"field '{field_name}' contains invalid UTF-8 characters",
+                severity="error",
+            ),
+        )
     return raw, False, None
 
 
@@ -1224,6 +1293,16 @@ def _validate_negative_constraints(
                 code="DOMAIN_INVALID_FIELD",
                 path=path,
                 message="field 'negative_constraints' must be a list of non-empty strings",
+                severity="error",
+            ),
+        )
+    if not all(_is_utf8_encodable(item) for item in raw):
+        return (
+            (),
+            LintFinding(
+                code="DOMAIN_INVALID_FIELD",
+                path=path,
+                message="field 'negative_constraints' contains invalid UTF-8 characters",
                 severity="error",
             ),
         )
@@ -1320,6 +1399,19 @@ def _validate_generic_field(
                 severity="error",
             ),
         )
+    if (isinstance(raw, str) and not _is_utf8_encodable(raw)) or (
+        isinstance(raw, list)
+        and any(isinstance(item, str) and not _is_utf8_encodable(item) for item in raw)
+    ):
+        return (
+            None,
+            LintFinding(
+                code="DOMAIN_INVALID_FIELD",
+                path=path,
+                message=f"field '{field_name}' contains invalid UTF-8 characters",
+                severity="error",
+            ),
+        )
     return raw, None
 
 
@@ -1386,6 +1478,7 @@ def _resolve_relation_item(
         or not rel_type
         or rel_type != rel_type.strip()
         or _has_control_chars(rel_type)
+        or not _is_utf8_encodable(rel_type)
     ):
         return _invalid(f"relation[{index}] has invalid 'type'")
     if rel_type not in schema.relation_types:
@@ -1397,6 +1490,7 @@ def _resolve_relation_item(
         or not target
         or target != target.strip()
         or _has_control_chars(target)
+        or not _is_utf8_encodable(target)
     ):
         return _invalid(f"relation[{index}] has invalid 'target'", rel_type=rel_type)
 
@@ -1404,7 +1498,7 @@ def _resolve_relation_item(
     for opt_key in ("condition", "via_cause", "note"):
         if opt_key in item:
             val = item[opt_key]
-            if not isinstance(val, str) or _has_control_chars(val):
+            if not isinstance(val, str) or _has_control_chars(val) or not _is_utf8_encodable(val):
                 return _invalid(
                     f"relation[{index}] has invalid '{opt_key}'",
                     rel_type=rel_type,
@@ -1474,6 +1568,25 @@ def _resolve_relation_item(
     return _result("valid", target_path=candidate_path, **common)
 
 
+def _find_variant_conflicts(group_entries: list[DomainPageEntry]) -> list[DomainPageEntry]:
+    """Return conflicting entries in one ``(key, variant)`` group using linear bucket indexing."""
+    if len(group_entries) < 2:
+        return []
+    if any(e.scope_state == "universal" for e in group_entries):
+        return list(group_entries)
+    scope_buckets: dict[str, list[DomainPageEntry]] = defaultdict(list)
+    for entry in group_entries:
+        seen_scopes = {_norm_text(sc) for sc in entry.applies_to}
+        for sc in seen_scopes:
+            scope_buckets[sc].append(entry)
+    conflicting_paths: set[str] = set()
+    for bucket in scope_buckets.values():
+        if len(bucket) >= 2:
+            for entry in bucket:
+                conflicting_paths.add(entry.path)
+    return [e for e in group_entries if e.path in conflicting_paths]
+
+
 def lint_domain_pages(pages: list[PageRecord], index: DomainIndex) -> list[LintFinding]:
     """Compute domain-level lint findings using the pre-built ``DomainIndex``."""
     del pages  # All visible and participating pages are already captured in index.
@@ -1529,23 +1642,7 @@ def lint_domain_pages(pages: list[PageRecord], index: DomainIndex) -> list[LintF
             groups[(norm_key, norm_var)].append(entry)
 
         for (norm_key, norm_var), group_entries in sorted(groups.items()):
-            if len(group_entries) < 2:
-                continue
-            if any(e.scope_state == "universal" for e in group_entries):
-                conflicting = list(group_entries)
-            else:
-                scope_buckets: dict[str, list[DomainPageEntry]] = defaultdict(list)
-                for entry in group_entries:
-                    seen_scopes = {_norm_text(sc) for sc in entry.applies_to}
-                    for sc in seen_scopes:
-                        scope_buckets[sc].append(entry)
-                conflicting_paths: set[str] = set()
-                for bucket in scope_buckets.values():
-                    if len(bucket) >= 2:
-                        for entry in bucket:
-                            conflicting_paths.add(entry.path)
-                conflicting = [e for e in group_entries if e.path in conflicting_paths]
-
+            conflicting = _find_variant_conflicts(group_entries)
             if not conflicting:
                 continue
             conflicting.sort(key=lambda e: e.path)
