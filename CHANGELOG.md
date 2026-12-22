@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.10.0] - Unreleased
+## [0.10.0] - 2026-12-22
 
 ### Added
 
@@ -9,9 +9,11 @@
   - Added domain tree lint findings (`DOMAIN_TREE_PARSE_ERROR` reporting row numbers without echoing cell values, `DOMAIN_TREE_EMPTY_STANDARD` using exact integer ratio comparison, `DOMAIN_TREE_STANDARD_CONFLICT` with linear grouping and 50-per-tree cap) composed at CLI `lint` without altering `export-graph` or `neighbors`, plus synthetic tree fixture `tests/fixtures/domain_p2/pump_fault_tree.md`.
   - Added `octopus-kb graph step-tree <tree> --vault <v> [--scope S] [--ruled-out X ...] [--confirmed X ...] [--json]` (schema: `schemas/cli/graph-step-tree.json` + mirror) resolving only visible indexed paths or unique C1 matches, validating all tokens against the original tree before mutually exclusive scope and cause/id pruning, and returning complete group counts with bounded standards and row details (≤ 2,000 tree rows examined).
   - Appended `kb_graph_step_tree` to `mcp/octopus_kb_mcp/server.py` (updating `tests/fixtures/mcp_tool_signatures.json` and `tests/test_mcp_contract_snapshot.py`) with strict pre-FastMCP argument validation (`tree`/`scope` strings ≤ 500 chars, `ruled_out`/`confirmed` lists ≤ 50 items of ≤ 500 chars, whole argument mapping ≤ 64 KiB), CLI `--json` result parity, and no input or vault/row-ID echo.
+  - Updated `mcp/pyproject.toml` to require minimum core package version `octopus-kb>=0.10.0`.
 - **Wiki export header materialization (`export-wiki --materialize {none,header}`):**
   - Added `[export] materialize` (`none` | `header`, parsed independently of `asset_base_url`) to `config.py`, `schemas/config/v1.json`, and its packaged mirror `src/octopus_kb_compound/_schemas/config/v1.json`, with precedence CLI `--materialize` > config > `none`; MCP `kb_export_wiki` honors config without signature change.
   - Kept `none` byte-identical on the existing v0.8.0 path (including CR-only image rewriting and absent or malformed domain schemas). In `header` mode, loads the domain schema and builds the live index before creating `--out`, verifies exported raw bytes against the indexed view and fails closed if an identity-valid page cannot be split consistently with `parse_document` (exiting `2` / MCP tool error before creating `--out`), rewrites images in the original body first using the parser-consistent frontmatter boundary, filters non-UTF-8-encodable aliases and applies the page-path fallback for non-UTF-8-encodable relation target titles, and inserts a deterministic Markdown-escaped blockquote context header after the closing frontmatter delimiter on identity-valid pages while preserving raw frontmatter, body bytes, BOM, and original line endings (including LF, CRLF, CR, and Unicode `splitlines()` closing-delimiter separators) and omitting relations targeting pages outside the export set.
+- **Known limitations:** Page bodies are split by the existing vault reader, so U+000C, U+0085 and U+2028 act as line boundaries for tree recognition.
 
 ## [0.9.0] - 2026-12-21
 

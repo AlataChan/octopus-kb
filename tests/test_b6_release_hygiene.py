@@ -20,17 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = REPO_ROOT / "src" / "octopus_kb_compound"
 
 
-def test_pyproject_version_is_0_9_0():
+def test_pyproject_version_is_0_10_0():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.9.0"
+    assert data["project"]["version"] == "0.10.0"
     mcp_data = tomllib.loads((REPO_ROOT / "mcp" / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "octopus-kb>=0.9.0" in mcp_data["project"]["dependencies"]
+    assert "octopus-kb>=0.10.0" in mcp_data["project"]["dependencies"]
 
 
 def test_package_exposes_version_from_metadata():
     assert hasattr(octopus_kb_compound, "__version__")
     assert "__version__" in octopus_kb_compound.__all__
-    assert octopus_kb_compound.__version__ == "0.9.0"
+    assert octopus_kb_compound.__version__ == "0.10.0"
 
 
 def test_cli_version_flag_outputs_version_and_exits_0(capsys):
@@ -78,10 +78,34 @@ def test_llm_and_ingest_user_agent_derived_from_version_and_no_hardcoded_0_6(mon
     assert hardcoded == [], f"hardcoded 0.6 version strings found in: {hardcoded}"
 
 
+_HEADER_0100 = re.compile(r"^## \[0\.10\.0\] - 2026-12-22$", re.M)
 _HEADER_090 = re.compile(r"^## \[0\.9\.0\] - 2026-12-21$", re.M)
 _HEADER_080 = re.compile(r"^## \[0\.8\.0\] - 2026-12-21$", re.M)
 _HEADER_070 = re.compile(r"^## \[0\.7\.0\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
 _HEADER_062 = re.compile(r"^## \[0\.6\.2\] - (?:Unreleased|\d{4}-\d{2}-\d{2})$", re.M)
+
+
+def test_changelog_has_0_10_0_release_header_and_mcp_floor():
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.10.0] - Unreleased" not in changelog
+    match_0100 = _HEADER_0100.search(changelog)
+    match_090 = _HEADER_090.search(changelog)
+    assert match_0100, "CHANGELOG.md lacks ## [0.10.0] - 2026-12-22"
+    assert match_090 and match_0100.start() < match_090.start(), "0.10.0 must appear above 0.9.0"
+    sec_0100 = changelog[match_0100.end():match_090.start()]
+    for needle in (
+        "top-level-only",
+        "DOMAIN_TREE_PARSE_ERROR",
+        "graph step-tree",
+        "kb_graph_step_tree",
+        "export-wiki --materialize",
+        "octopus-kb>=0.10.0",
+        "Known limitations",
+        "U+000C",
+        "U+0085",
+        "U+2028",
+    ):
+        assert needle in sec_0100, f"CHANGELOG [0.10.0] missing {needle!r}"
 
 
 def test_changelog_has_0_9_0_release_header_and_mcp_floor():
