@@ -237,3 +237,162 @@ def test_fastmcp_graph_tools_resolve_vault_mapping_per_request(
     assert res_t_ok.isError is False
     assert _extract_payload(res_t_ok)["status"] == "ok"
     assert _extract_payload(res_t_ok)["start_node"]["entity_id"] == "SP-ONLY-B"
+
+
+def test_fastmcp_graph_tools_redact_malformed_profile_and_recover(tmp_path: Path):
+    """Review B1 regression: malformed .octopus-kb.yml containing MARKER never leaks into MCP errors."""
+    bad_dup = _make_v2_vault(tmp_path / "bad_profile_dup")
+    (bad_dup / ".octopus-kb.yml").write_text(
+        "MARKER_PROFILE_SECRET: first\nMARKER_PROFILE_SECRET: second\n",
+        encoding="utf-8",
+    )
+    bad_syntax = _make_v2_vault(tmp_path / "bad_profile_syntax")
+    (bad_syntax / ".octopus-kb.yml").write_text(
+        "exclude_globs:\n  - *MARKER_PROFILE_SECRET\n",
+        encoding="utf-8",
+    )
+    good_vault = _make_v2_vault(tmp_path / "good_vault")
+
+    for bad_vault in (bad_dup, bad_syntax):
+        res_r = _dispatch_call_tool(
+            "kb_graph_resolve", {"vault": str(bad_vault), "query": "FC-101"}
+        )
+        err_r = _assert_bounded_error(res_r, forbidden="MARKER_PROFILE_SECRET")
+        assert "profile_error" in err_r
+
+        res_t = _dispatch_call_tool(
+            "kb_graph_traverse", {"vault": str(bad_vault), "start": "RG-201"}
+        )
+        err_t = _assert_bounded_error(res_t, forbidden="MARKER_PROFILE_SECRET")
+        assert "profile_error" in err_t
+
+    # Valid request on the SAME server succeeds immediately afterwards
+    ok = _dispatch_call_tool("kb_graph_resolve", {"vault": str(good_vault), "query": "FC-101"})
+    assert ok.isError is False
+    assert _extract_payload(ok)["matched"]["entity_id"] == "FC-101"
+
+
+def test_fastmcp_graph_tools_handle_surrogate_titles_without_crash(tmp_path: Path):
+    """Review B2 regression: real FastMCP calls succeed when page titles contain lone surrogates."""
+    vault = tmp_path / "mcp_surr"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(
+        "version: 2\ndomain: demo\nentity_types:\n  node: {}\n"
+        "relation_types:\n  link: { from: [node], to: [node] }\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "s1.md").write_text(
+        '---\ntitle: "Bad \\ud800"\nentity_type: node\nentity_id: S1\naliases: ["DupSurr"]\n'
+        "relations:\n  - type: link\n    target: S2\n---\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "s2.md").write_text(
+        '---\ntitle: "Bad \\ud801"\nentity_type: node\nentity_id: S2\naliases: ["DupSurr"]\n---\n',
+        encoding="utf-8",
+    )
+
+    res_m = _dispatch_call_tool("kb_graph_resolve", {"vault": str(vault), "query": "S1"})
+    assert res_m.isError is False
+    assert _extract_payload(res_m)["matched"]["title"] == "wiki/s1.md"
+
+    res_a = _dispatch_call_tool("kb_graph_resolve", {"vault": str(vault), "query": "DupSurr"})
+    assert res_a.isError is False
+    assert [i["title"] for i in _extract_payload(res_a)["ambiguous"]["items"]] == [
+        "wiki/s1.md",
+        "wiki/s2.md",
+    ]
+
+    res_t = _dispatch_call_tool("kb_graph_traverse", {"vault": str(vault), "start": "S1"})
+    assert res_t.isError is False
+    pt = _extract_payload(res_t)
+    assert pt["start_node"]["title"] == "wiki/s1.md"
+    assert [n["title"] for n in pt["nodes"]["items"]] == ["wiki/s1.md", "wiki/s2.md"]
+
+
+def test_fastmcp_graph_tools_exact_65536_mapping_and_500_char_item_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Review N3 regression: exact 65,536/65,537 byte envelope and 500/501 list-item boundaries."""
+    from octopus_kb_compound import graph_query as gq_mod
+    from octopus_kb_mcp import tools as mcp_tools_mod
+
+    vault = _make_v2_vault(tmp_path / "v2_bounds")
+
+    # 1. Exact 500-char relation_types item passes arg validation and reaches undeclared_relation_type;
+    #    501-char item is rejected by argument_too_long (distinguishable error code & no MARKER echo).
+    res_item_500 = _dispatch_call_tool(
+        "kb_graph_traverse",
+        {"vault": str(vault), "start": "RG-201", "relation_types": ["a" * 500]},
+    )
+    err_500 = _assert_bounded_error(res_item_500)
+    assert "undeclared_relation_type" in err_500
+    assert "argument_too_long" not in err_500
+
+    res_item_501 = _dispatch_call_tool(
+        "kb_graph_traverse",
+        {"vault": str(vault), "start": "RG-201", "relation_types": ["MARKER" + ("a" * 495)]},
+    )
+    err_501 = _assert_bounded_error(res_item_501, forbidden="MARKER")
+    assert "argument_too_long" in err_501
+    assert "undeclared_relation_type" not in err_501
+
+    # 2. Exact 65,536-byte argument mapping accepted (isError=False) vs 65,537-byte rejected (arguments_too_large).
+    base_args = {"vault": "", "query": "FC-101"}
+    overhead = len(
+        json.dumps(base_args, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    )
+    vault_token_65536 = "v" * (65_536 - overhead)
+    args_65536 = {"vault": vault_token_65536, "query": "FC-101"}
+    assert (
+        len(
+            json.dumps(args_65536, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        )
+        == 65_536
+    )
+    vault_token_65537 = "MARKER" + ("v" * (65_537 - overhead - 6))
+    args_65537 = {"vault": vault_token_65537, "query": "FC-101"}
+    assert (
+        len(
+            json.dumps(args_65537, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        )
+        == 65_537
+    )
+
+    real_resolve_vault = mcp_tools_mod.resolve_vault
+
+    def _mapped_resolve_vault(v):
+        if v == vault_token_65536:
+            return vault.resolve()
+        return real_resolve_vault(v)
+
+    monkeypatch.setattr(mcp_tools_mod, "resolve_vault", _mapped_resolve_vault)
+    monkeypatch.setattr(gq_mod, "resolve_vault", _mapped_resolve_vault)
+
+    ok_65536 = _dispatch_call_tool("kb_graph_resolve", args_65536)
+    assert ok_65536.isError is False
+    assert _extract_payload(ok_65536)["matched"]["entity_id"] == "FC-101"
+
+    err_65537 = _dispatch_call_tool("kb_graph_resolve", args_65537)
+    err_65537_text = _assert_bounded_error(err_65537, forbidden="MARKER")
+    assert "arguments_too_large" in err_65537_text
+
+
+def test_fastmcp_adapter_compat_self_check_passes_and_fails_clearly_when_hooks_missing():
+    """Review N4 regression: startup/self-check detects missing FastMCP private hooks with a clear message."""
+    from types import SimpleNamespace
+    from octopus_kb_mcp.server import verify_fastmcp_adapter_compat
+
+    # Real installed server passes cleanly
+    verify_fastmcp_adapter_compat(server_mcp)
+
+    # Missing _tool_manager fails with clear RuntimeError
+    with pytest.raises(RuntimeError, match="_tool_manager"):
+        verify_fastmcp_adapter_compat(SimpleNamespace())  # type: ignore[arg-type]
+
+    # Missing fn_metadata.convert_result fails with clear RuntimeError
+    fake_tm = SimpleNamespace(
+        get_tool=lambda name: SimpleNamespace(fn=lambda **kw: {}, fn_metadata=SimpleNamespace())
+    )
+    with pytest.raises(RuntimeError, match="fn_metadata.convert_result"):
+        verify_fastmcp_adapter_compat(SimpleNamespace(_tool_manager=fake_tm))  # type: ignore[arg-type]

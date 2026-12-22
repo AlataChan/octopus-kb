@@ -600,3 +600,61 @@ def test_shared_budget_200_items_256kib_multibyte_utf8_oversized_item_and_mandat
     payload_over = {"mandatory": exact_pad + "a", "d": coll_over}
     with pytest.raises(GraphQueryError, match="output_budget_exceeded"):
         _apply_shared_budget(payload_over, [(coll_over, [])])
+
+
+def test_graph_resolve_non_utf8_surrogate_titles_never_crash_json_or_text(
+    tmp_path: Path, capsys
+):
+    """Review B2 regression: lone-surrogate page titles fall back to page path in matched & ambiguous outputs."""
+    vault = tmp_path / "surrogate_vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(
+        "version: 2\ndomain: demo\nentity_types:\n  item: {}\n",
+        encoding="utf-8",
+    )
+    # Valid UTF-8 YAML file containing escaped lone surrogate \ud800 in double-quoted title
+    (vault / "wiki" / "s1.md").write_text(
+        '---\ntitle: "Bad \\ud800 Title"\nentity_type: item\nentity_id: S1\naliases: ["SharedSurr"]\n---\n',
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "s2.md").write_text(
+        '---\ntitle: "Also \\ud801 Bad"\nentity_type: item\nentity_id: S2\naliases: ["SharedSurr"]\n---\n',
+        encoding="utf-8",
+    )
+
+    # 1. Matched: JSON & text mode succeed (exit 0) and replace surrogate title with page path
+    rc_m = cli_main(["graph", "resolve", "S1", "--vault", str(vault), "--json"])
+    io_m = capsys.readouterr()
+    assert rc_m == 0
+    assert io_m.err == ""
+    pm = json.loads(io_m.out)
+    _validate_resolve_payload(pm)
+    assert pm["matched"]["title"] == "wiki/s1.md"
+
+    rc_mt = cli_main(["graph", "resolve", "S1", "--vault", str(vault)])
+    io_mt = capsys.readouterr()
+    assert rc_mt == 0
+    io_mt.out.encode("utf-8")
+    assert "wiki/s1.md" in io_mt.out
+
+    # 2. Ambiguous: JSON & text mode succeed (exit 1) and replace surrogate titles with page paths
+    rc_a = cli_main(["graph", "resolve", "SharedSurr", "--vault", str(vault), "--json"])
+    io_a = capsys.readouterr()
+    assert rc_a == 1
+    assert io_a.err == ""
+    pa = json.loads(io_a.out)
+    _validate_resolve_payload(pa)
+    assert [(i["path"], i["title"]) for i in pa["ambiguous"]["items"]] == [
+        ("wiki/s1.md", "wiki/s1.md"),
+        ("wiki/s2.md", "wiki/s2.md"),
+    ]
+
+    rc_at = cli_main(["graph", "resolve", "SharedSurr", "--vault", str(vault)])
+    io_at = capsys.readouterr()
+    assert rc_at == 1
+    io_at.out.encode("utf-8")
+
+    # 3. Non-UTF-8 caller input returns clean GraphQueryError (exit 2), never UnicodeEncodeError
+    with pytest.raises(GraphQueryError, match="invalid_input"):
+        resolve_entity(vault, "bad\ud800query")

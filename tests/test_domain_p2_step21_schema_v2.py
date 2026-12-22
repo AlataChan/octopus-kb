@@ -377,3 +377,44 @@ def test_canonical_scope_display_preserved_and_v2_variant_conflict_overlap(tmp_p
     assert canonical_scope("PX-300", schema_v2) == "px-300"
     assert canonical_scope("   ", schema_v2) == ""
     assert canonical_scope("PX100", schema_v1) == "px100"
+
+
+@pytest.mark.parametrize(
+    "label,yaml_text,expected_exact",
+    [
+        (
+            "v1_invalid_entity_type_named_expand",
+            "version: 1\ndomain: demo\nentity_types:\n  expand: not_a_mapping\n",
+            "domain_schema_validation_failed: schema validation failed at entity_types.<key> (type)",
+        ),
+        (
+            "v1_invalid_entity_type_named_id",
+            "version: 1\ndomain: demo\nentity_types:\n  id: not_a_mapping\n",
+            "domain_schema_validation_failed: schema validation failed at entity_types.<key> (type)",
+        ),
+        (
+            "v1_invalid_entity_type_named_scope_aliases",
+            "version: 1\ndomain: demo\nentity_types:\n  scope_aliases: not_a_mapping\n",
+            "domain_schema_validation_failed: schema validation failed at entity_types.<key> (type)",
+        ),
+        (
+            "malformed_version_with_trees_preserves_v080_precedence",
+            "version: not_an_int\ndomain: demo\nentity_types: {}\ntrees: {}\n",
+            "domain_schema_requires_higher_version: key 'trees' requires a higher schema version (not supported in v1)",
+        ),
+        (
+            "malformed_version_without_phase2_keys_preserves_v080_exact_error",
+            "version: not_an_int\ndomain: demo\nentity_types: {}\n",
+            "domain_schema_invalid_version: version must be integer 1",
+        ),
+    ],
+)
+def test_v1_and_malformed_version_diagnostics_match_v080_exact_strings(
+    tmp_path: Path, label: str, yaml_text: str, expected_exact: str
+):
+    """Review B3 regression: v1 diagnostics and malformed-version precedence stay byte-identical to v0.8.0."""
+    vault = tmp_path / label
+    _write_schema(vault, yaml_text)
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    assert str(exc_info.value) == expected_exact

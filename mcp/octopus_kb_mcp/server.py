@@ -29,6 +29,18 @@ _MAX_GRAPH_ARG_STR_CHARS = 500
 _MAX_GRAPH_ARG_LIST_ITEMS = 50
 _MAX_GRAPH_ARGS_BYTES = 64 * 1024
 _MAX_TOOL_ERROR_CHARS = 240
+_TESTED_MCP_VERSION_SPEC = "mcp>=1.0,<2 (verified on 1.30.0)"
+_SAFE_VAULT_ERROR_REASONS = frozenset(
+    {
+        "vaults_unconfigured",
+        "vault_unconfigured",
+        "managed_root",
+        "outside_root",
+        "not_found",
+        "outside_wiki",
+        "symlink_in_path",
+    }
+)
 
 
 def _bounded_tool_error(code: str, detail: str) -> ToolError:
@@ -188,21 +200,63 @@ class _StrictGraphFastMCP(FastMCP):
         validator = _GRAPH_TOOL_VALIDATORS.get(name)
         if validator is None:
             return await super().call_tool(name, arguments)
-        tool = self._tool_manager.get_tool(name)
+        tool_manager = getattr(self, "_tool_manager", None)
+        if tool_manager is None or not callable(getattr(tool_manager, "get_tool", None)):
+            raise _bounded_tool_error(
+                "adapter_incompatible",
+                f"FastMCP tool manager hook unavailable ({_TESTED_MCP_VERSION_SPEC})",
+            )
+        tool = tool_manager.get_tool(name)
         if tool is None:
-            raise _bounded_tool_error("unknown_tool", f"unknown tool '{name}'")
+            raise _bounded_tool_error("unknown_tool", "unknown graph tool")
+        fn_meta = getattr(tool, "fn_metadata", None)
+        if fn_meta is None or not callable(getattr(fn_meta, "convert_result", None)):
+            raise _bounded_tool_error(
+                "adapter_incompatible",
+                f"FastMCP result converter hook unavailable ({_TESTED_MCP_VERSION_SPEC})",
+            )
         validated = validator(arguments)
         try:
             result = tool.fn(**validated)
         except ToolError:
             raise
-        except (DomainSchemaError, GraphQueryError, ProfileError) as exc:
+        except (DomainSchemaError, GraphQueryError) as exc:
             raise _bounded_tool_error("graph_tool_error", str(exc)) from None
+        except ProfileError:
+            # Never forward ProfileError text: YAML parse diagnostics may include vault profile excerpts.
+            raise _bounded_tool_error("profile_error", "invalid vault profile configuration") from None
         except VaultRootError as exc:
-            raise _bounded_tool_error("vault_error", exc.reason) from None
+            safe_reason = (
+                exc.reason if exc.reason in _SAFE_VAULT_ERROR_REASONS else "invalid_vault"
+            )
+            raise _bounded_tool_error("vault_error", safe_reason) from None
         except Exception:
             raise _bounded_tool_error("graph_tool_error", f"failed executing {name}") from None
-        return tool.fn_metadata.convert_result(result)
+        return fn_meta.convert_result(result)
+
+
+def verify_fastmcp_adapter_compat(server: FastMCP | None = None) -> None:
+    """Verify the FastMCP private hooks relied upon by the strict graph-tool adapter."""
+    target = mcp if server is None else server
+    tool_manager = getattr(target, "_tool_manager", None)
+    if tool_manager is None or not callable(getattr(tool_manager, "get_tool", None)):
+        raise RuntimeError(
+            "Incompatible FastMCP SDK: missing '_tool_manager.get_tool' required by "
+            f"graph tool dispatch adapter (tested with {_TESTED_MCP_VERSION_SPEC})"
+        )
+    for tool_name in sorted(_GRAPH_TOOL_VALIDATORS):
+        tool = tool_manager.get_tool(tool_name)
+        if tool is None or not callable(getattr(tool, "fn", None)):
+            raise RuntimeError(
+                f"Incompatible FastMCP SDK: graph tool '{tool_name}' is not accessible "
+                f"via '_tool_manager.get_tool' (tested with {_TESTED_MCP_VERSION_SPEC})"
+            )
+        fn_meta = getattr(tool, "fn_metadata", None)
+        if fn_meta is None or not callable(getattr(fn_meta, "convert_result", None)):
+            raise RuntimeError(
+                f"Incompatible FastMCP SDK: missing 'fn_metadata.convert_result' on "
+                f"'{tool_name}' (tested with {_TESTED_MCP_VERSION_SPEC})"
+            )
 
 
 mcp = _StrictGraphFastMCP("octopus-kb")
@@ -293,6 +347,7 @@ def kb_graph_traverse(
 
 def main() -> None:
     require_mcp_mapping()
+    verify_fastmcp_adapter_compat(mcp)
     mcp.run(transport="stdio")
 
 

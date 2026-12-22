@@ -516,3 +516,37 @@ def test_graph_traverse_truncation_and_limits_at_max_and_max_plus_one(tmp_path: 
         for i in range(2500)
     ]
     assert _count_dfs_back_edges(deep_nodes, deep_edges) == 1
+
+
+def test_graph_traverse_non_utf8_surrogate_titles_never_crash_json_or_text(
+    tmp_path: Path, capsys
+):
+    """Review B2 regression: lone-surrogate start/neighbor node titles fall back to page path."""
+    vault = _make_graph_vault(
+        tmp_path / "surr_trav",
+        {
+            "wiki/a.md": (
+                '---\ntitle: "Start \\ud800"\nentity_type: node\nentity_id: A\n'
+                "relations:\n  - type: link\n    target: B\n---\n"
+            ),
+            "wiki/b.md": '---\ntitle: "Neighbor \\ud801"\nentity_type: node\nentity_id: B\n---\n',
+        },
+    )
+
+    rc_j = cli_main(["graph", "traverse", "A", "--vault", str(vault), "--json"])
+    io_j = capsys.readouterr()
+    assert rc_j == 0
+    assert io_j.err == ""
+    pj = json.loads(io_j.out)
+    _validate_traverse_payload(pj)
+    assert pj["start_node"]["title"] == "wiki/a.md"
+    assert [(n["path"], n["title"]) for n in pj["nodes"]["items"]] == [
+        ("wiki/a.md", "wiki/a.md"),
+        ("wiki/b.md", "wiki/b.md"),
+    ]
+
+    rc_t = cli_main(["graph", "traverse", "A", "--vault", str(vault)])
+    io_t = capsys.readouterr()
+    assert rc_t == 0
+    io_t.out.encode("utf-8")
+    assert "wiki/a.md" in io_t.out and "wiki/b.md" in io_t.out

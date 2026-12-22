@@ -589,20 +589,11 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
     if not isinstance(raw_data, dict):
         raise _schema_error("invalid_root", "domain schema root must be a YAML mapping")
 
-    # Dispatch validation by parsed version; preserve exact v1 error precedence when version is 1 or missing.
-    ver_int: int | None = None
-    if "version" in raw_data:
-        ver_raw = raw_data["version"]
-        if not isinstance(ver_raw, str) or not CONFIG_INT_PATTERN.fullmatch(ver_raw):
-            raise _schema_error("invalid_version", "version must be integer 1 or 2")
-        ver_int = int(ver_raw)
-        if ver_int not in (1, 2):
-            raise _schema_error(
-                "unsupported_version",
-                "unsupported schema version (expected 1 or 2)",
-            )
-
-    if ver_int == 2:
+    # Dispatch to v2 ONLY after recognizing supported version 2; all other inputs
+    # (v1, missing version, malformed/unsupported version) preserve exact v0.8.0 v1
+    # error precedence and diagnostics.
+    ver_raw = raw_data.get("version")
+    if isinstance(ver_raw, str) and CONFIG_INT_PATTERN.fullmatch(ver_raw) and int(ver_raw) == 2:
         return _validate_schema_v2(raw_data, sha256)
     return _validate_schema_v1(raw_data, sha256)
 
@@ -629,7 +620,16 @@ def _validate_schema_v1(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
     # §3.1.1 Positional scalar conversion before JSON Schema validation.
     converted: dict[str, Any] = dict(raw_data)
     if "version" in converted:
-        converted["version"] = 1
+        ver_raw = converted["version"]
+        if not isinstance(ver_raw, str) or not CONFIG_INT_PATTERN.fullmatch(ver_raw):
+            raise _schema_error("invalid_version", "version must be integer 1")
+        ver_int = int(ver_raw)
+        if ver_int != 1:
+            raise _schema_error(
+                "unsupported_version",
+                "unsupported schema version (expected 1 or 2)",
+            )
+        converted["version"] = ver_int
 
     raw_gov = converted.get("governance_checks")
     if isinstance(raw_gov, dict):
@@ -648,7 +648,7 @@ def _validate_schema_v1(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
     errors = sorted(validator.iter_errors(converted), key=lambda e: [str(p) for p in e.absolute_path])
     if errors:
         first = errors[0]
-        location = _safe_error_location(first)
+        location = _safe_error_location(first, version=1)
         raise _schema_error(
             "validation_failed",
             f"schema validation failed at {location} ({first.validator})",
@@ -699,7 +699,7 @@ def _validate_schema_v2(raw_data: dict[str, Any], sha256: str) -> DomainSchema:
     errors = sorted(validator.iter_errors(converted), key=lambda e: [str(p) for p in e.absolute_path])
     if errors:
         first = errors[0]
-        location = _safe_error_location(first)
+        location = _safe_error_location(first, version=2)
         raise _schema_error(
             "validation_failed",
             f"schema validation failed at {location} ({first.validator})",
@@ -885,9 +885,8 @@ def _build_validated_domain_schema(
     )
 
 
-def _safe_error_location(error) -> str:
-    """Return a sanitized schema path string without echoing arbitrary untrusted key strings."""
-    known_segments = {
+_V1_SAFE_ERROR_SEGMENTS = frozenset(
+    {
         "version",
         "domain",
         "entity_types",
@@ -898,13 +897,23 @@ def _safe_error_location(error) -> str:
         "from",
         "to",
         "dangling",
-        "expand",
         "distinct_variant",
         "key_field",
         "min_title_chars",
+    }
+)
+_V2_SAFE_ERROR_SEGMENTS = _V1_SAFE_ERROR_SEGMENTS | frozenset(
+    {
+        "expand",
         "scope_aliases",
         "mutually_exclusive_scopes",
     }
+)
+
+
+def _safe_error_location(error, *, version: int = 1) -> str:
+    """Return a sanitized schema path string without echoing arbitrary untrusted key strings."""
+    known_segments = _V1_SAFE_ERROR_SEGMENTS if version == 1 else _V2_SAFE_ERROR_SEGMENTS
     parts: list[str] = []
     for seg in error.absolute_path:
         if isinstance(seg, int):

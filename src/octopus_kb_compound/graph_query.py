@@ -17,6 +17,7 @@ from octopus_kb_compound.domain_index import (
     DomainSchema,
     TypedEdge,
     _has_control_chars,
+    _is_utf8_encodable,
     _norm_text,
     build_domain_index,
     canonical_scope,
@@ -38,6 +39,7 @@ MAX_TRAVERSE_HOPS = 5
 VALID_TRAVERSE_DIRECTIONS = frozenset({"out", "in", "both"})
 
 _EXCLUSION_REASONS = ("scope_invalid", "scope_mismatch", "variant_mismatch")
+_UNENCODABLE_PLACEHOLDER = "<unencodable>"
 
 
 class GraphQueryError(ValueError):
@@ -63,15 +65,32 @@ def _query_error(code: str, detail: str) -> GraphQueryError:
     return GraphQueryError(collapsed)
 
 
+def _safe_utf8_text(value: str) -> str:
+    return value if _is_utf8_encodable(value) else _UNENCODABLE_PLACEHOLDER
+
+
+def _safe_utf8_title(title: str, path: str) -> str:
+    """Return ``title`` if UTF-8 encodable, else fall back to the page ``path`` (or placeholder)."""
+    if _is_utf8_encodable(title):
+        return title
+    return _safe_utf8_text(path)
+
+
 def _compact_json_bytes(obj: Any) -> int:
-    return len(
-        json.dumps(
-            obj,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    )
+    try:
+        return len(
+            json.dumps(
+                obj,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+    except UnicodeEncodeError as exc:
+        raise _query_error(
+            "encoding_error",
+            "query output contains characters that cannot be encoded as UTF-8",
+        ) from exc
 
 
 def _apply_shared_budget(
@@ -167,8 +186,16 @@ def load_query_index(
 
 
 def _validate_non_blank_input(value: str, label: str) -> str:
-    if not isinstance(value, str) or not value.strip() or _has_control_chars(value):
-        raise _query_error("invalid_input", f"{label} must be a non-blank string without control characters")
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or _has_control_chars(value)
+        or not _is_utf8_encodable(value)
+    ):
+        raise _query_error(
+            "invalid_input",
+            f"{label} must be a non-blank UTF-8 string without control characters",
+        )
     return value
 
 
@@ -207,11 +234,11 @@ def _match_candidates(
         is_match = False
         if entry.entity_id == query:
             is_match = True
-        elif _fold_exact(entry.page.title) == q_fold:
+        elif _is_utf8_encodable(entry.page.title) and _fold_exact(entry.page.title) == q_fold:
             is_match = True
         else:
             for alias in _string_aliases(entry):
-                if _fold_exact(alias) == q_fold:
+                if _is_utf8_encodable(alias) and _fold_exact(alias) == q_fold:
                     is_match = True
                     break
         if is_match:
@@ -249,11 +276,12 @@ def _filter_reason(
 
 
 def _candidate_summary(entry: DomainPageEntry, *, fallback_entity_id: str | None = None) -> dict[str, Any]:
+    raw_eid = entry.entity_id if entry.entity_id is not None else (fallback_entity_id or "")
     return {
-        "path": entry.path,
-        "entity_id": entry.entity_id if entry.entity_id is not None else (fallback_entity_id or ""),
-        "entity_type": entry.entity_type,
-        "title": entry.page.title,
+        "path": _safe_utf8_text(entry.path),
+        "entity_id": _safe_utf8_text(raw_eid),
+        "entity_type": _safe_utf8_text(entry.entity_type) if entry.entity_type is not None else None,
+        "title": _safe_utf8_title(entry.page.title, entry.path),
     }
 
 
@@ -366,23 +394,23 @@ def resolve_entity(
                     continue
                 assert target_entry.entity_id is not None
                 exp_item: dict[str, Any] = {
-                    "relation_type": edge.relation_type,
-                    "path": target_entry.path,
-                    "entity_id": target_entry.entity_id,
+                    "relation_type": _safe_utf8_text(edge.relation_type),
+                    "path": _safe_utf8_text(target_entry.path),
+                    "entity_id": _safe_utf8_text(target_entry.entity_id),
                 }
                 if edge.condition:
-                    exp_item["condition"] = edge.condition
+                    exp_item["condition"] = _safe_utf8_text(edge.condition)
                 if edge.via_cause:
-                    exp_item["via_cause"] = edge.via_cause
+                    exp_item["via_cause"] = _safe_utf8_text(edge.via_cause)
                 if edge.note:
-                    exp_item["note"] = edge.note
+                    exp_item["note"] = _safe_utf8_text(edge.note)
                 expanded_full.append(exp_item)
 
             matched_obj = {
-                "path": winner.path,
-                "entity_id": winner.entity_id,
-                "entity_type": winner.entity_type,
-                "title": winner.page.title,
+                "path": _safe_utf8_text(winner.path),
+                "entity_id": _safe_utf8_text(winner.entity_id),
+                "entity_type": _safe_utf8_text(winner.entity_type),
+                "title": _safe_utf8_title(winner.page.title, winner.path),
                 "expanded": {"items": [], "total": 0, "truncated": False},
             }
 
@@ -391,7 +419,7 @@ def resolve_entity(
     for path in sorted(excluded_map):
         reason = excluded_map[path]
         excluded_counts[reason] += 1
-        excluded_full.append({"path": path, "reason": reason})
+        excluded_full.append({"path": _safe_utf8_text(path), "reason": reason})
 
     ambiguous_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
     excluded_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
@@ -597,27 +625,27 @@ def traverse_graph(
             assert entry.entity_id is not None and entry.entity_type is not None
             nodes_full.append(
                 {
-                    "path": entry.path,
-                    "entity_id": entry.entity_id,
-                    "entity_type": entry.entity_type,
-                    "title": entry.page.title,
+                    "path": _safe_utf8_text(entry.path),
+                    "entity_id": _safe_utf8_text(entry.entity_id),
+                    "entity_type": _safe_utf8_text(entry.entity_type),
+                    "title": _safe_utf8_title(entry.page.title, entry.path),
                     "hop": visited_hop[path],
                 }
             )
 
         for discovery_hop, edge in ordered_edge_pairs:
             edge_obj: dict[str, Any] = {
-                "source": edge.source_path,
-                "target": edge.target_path,
-                "relation_type": edge.relation_type,
+                "source": _safe_utf8_text(edge.source_path),
+                "target": _safe_utf8_text(edge.target_path),
+                "relation_type": _safe_utf8_text(edge.relation_type),
                 "hop": discovery_hop,
             }
             if edge.condition:
-                edge_obj["condition"] = edge.condition
+                edge_obj["condition"] = _safe_utf8_text(edge.condition)
             if edge.via_cause:
-                edge_obj["via_cause"] = edge.via_cause
+                edge_obj["via_cause"] = _safe_utf8_text(edge.via_cause)
             if edge.note:
-                edge_obj["note"] = edge.note
+                edge_obj["note"] = _safe_utf8_text(edge.note)
             edges_full.append(edge_obj)
 
     ambiguous_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
