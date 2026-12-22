@@ -219,9 +219,57 @@ def test_wheel_includes_domain_schema_v1_and_updated_cli_schemas(tmp_path: Path)
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as zf:
         names = set(zf.namelist())
-        target = "octopus_kb_compound/_schemas/domain-schema/v1.json"
-        assert target in names, sorted(n for n in names if "_schemas" in n)
-        assert zf.read(target) == repo_domain_schema.read_bytes()
+        expected_mirrors = {
+            "octopus_kb_compound/_schemas/domain-schema/v1.json": REPO_ROOT / "schemas" / "domain-schema" / "v1.json",
+            "octopus_kb_compound/_schemas/cli/lint.json": REPO_ROOT / "schemas" / "cli" / "lint.json",
+            "octopus_kb_compound/_schemas/cli/neighbors.json": REPO_ROOT / "schemas" / "cli" / "neighbors.json",
+        }
+        for target, repo_path in expected_mirrors.items():
+            assert target in names, sorted(n for n in names if "_schemas" in n)
+            assert zf.read(target) == repo_path.read_bytes(), f"wheel diverged for {target}"
+
+        # Extract wheel outside checkout and verify installed domain loader/lint/export-graph/neighbors run cleanly
+        installed_dir = tmp_path / "installed_site"
+        installed_dir.mkdir()
+        zf.extractall(installed_dir)
+
+    smoke_out = tmp_path / "wheel_smoke_graph"
+    smoke_script = (
+        "import json, pathlib, sys\n"
+        "import octopus_kb_compound\n"
+        "pkg_file = pathlib.Path(octopus_kb_compound.__file__).resolve()\n"
+        "assert str(pkg_file).startswith(sys.argv[1]), pkg_file\n"
+        "from octopus_kb_compound.domain_index import load_domain_schema\n"
+        "from octopus_kb_compound.cli import main\n"
+        "vault = sys.argv[2]\n"
+        "out_dir = sys.argv[3]\n"
+        "schema = load_domain_schema(vault)\n"
+        "assert schema is not None and schema.domain == 'pump_service'\n"
+        "assert main(['lint', vault, '--domain-only', '--json']) == 1\n"
+        "assert main(['export-graph', vault, '--out', out_dir]) == 0\n"
+        "assert main(['neighbors', 'wiki/guides/rg-201-seal-overhaul.md', '--vault', vault, '--json']) == 0\n"
+        "manifest = json.loads((pathlib.Path(out_dir) / 'manifest.json').read_text(encoding='utf-8'))\n"
+        "assert manifest['domain_schema']['domain'] == 'pump_service'\n"
+    )
+    import os as _os
+
+    env = dict(_os.environ)
+    env["PYTHONPATH"] = str(installed_dir)
+    smoke_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            smoke_script,
+            str(installed_dir.resolve()),
+            str(DOMAIN_VAULT.resolve()),
+            str(smoke_out.resolve()),
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert smoke_proc.returncode == 0, (smoke_proc.stdout, smoke_proc.stderr)
 
 
 def test_docs_and_protocol_template_pass_redaction_and_document_phase1():
@@ -236,6 +284,8 @@ def test_docs_and_protocol_template_pass_redaction_and_document_phase1():
     assert "ORPHAN_PAGE" in readme
     assert "symlink" in readme.lower()
     assert "frontmatter" in readme.lower()
+    assert "regular file named `.octopus-kb`" in readme
     assert "## [0.8.0] - Unreleased" in changelog
+    assert "regular file named `.octopus-kb`" in changelog
     assert "insufficient evidence" in protocol.lower()
     assert "PX-100" in protocol

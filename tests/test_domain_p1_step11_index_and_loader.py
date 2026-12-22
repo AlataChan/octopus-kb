@@ -1056,7 +1056,10 @@ def test_variant_check_dedupe_cap_and_linear_scale(tmp_path: Path):
     dt_overlap = perf_counter() - t1
     assert len(findings_overlap) == 50
     assert [f.path for f in findings_overlap] == [f"wiki/o_{i:04d}.md" for i in range(50)]
-    assert all("70" in f.message for f in findings_overlap)
+    assert all(
+        f.message.endswith(" across 120 overlapping pages (70 more omitted)")
+        for f in findings_overlap
+    )
     assert dt_overlap < 2.0
 
 
@@ -1259,3 +1262,299 @@ def test_loader_rejects_regular_file_control_dir(tmp_path: Path):
     with pytest.raises(DomainSchemaError) as exc_info:
         load_domain_schema(vault)
     _assert_bounded_oneline(exc_info.value, forbidden="not a directory")
+
+
+# --- Code review round 2 regressions: B1, B2, B3, B4, N1 ---
+
+
+@pytest.mark.parametrize(
+    "label,yaml_text,secret",
+    [
+        (
+            "scanner_value_error_unicode_escape",
+            'version: 1\ndomain: "SECRET_ESC_\\U00110000"\nentity_types: {}\n',
+            "SECRET_ESC_",
+        ),
+        (
+            "escaped_unpaired_surrogate_domain",
+            'version: 1\ndomain: "SECRET_SURR_\\uD800"\nentity_types: {}\n',
+            "SECRET_SURR_",
+        ),
+        (
+            "escaped_unpaired_surrogate_field",
+            'version: 1\ndomain: pump_service\nentity_types:\n  pump:\n    required_fields: ["SECRET_F_\\uDC00"]\n',
+            "SECRET_F_",
+        ),
+    ],
+)
+def test_b1_loader_rejects_yaml_scanner_value_error_and_unpaired_surrogates(
+    tmp_path: Path, label: str, yaml_text: str, secret: str
+):
+    vault = tmp_path / label
+    _write_schema(vault, yaml_text)
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    _assert_bounded_oneline(exc_info.value, forbidden=secret)
+
+
+@pytest.mark.parametrize("fail_call", [1, 2, 3])
+def test_b2_fstat_oserror_converted_to_bounded_domain_schema_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_call: int
+):
+    import errno as _errno
+
+    vault = tmp_path / f"fstat_{fail_call}"
+    _write_schema(vault, PLAN_EXAMPLE_YAML)
+    real_fstat = os.fstat
+    seen = {"n": 0}
+
+    def flaky_fstat(fd):
+        seen["n"] += 1
+        if seen["n"] == fail_call:
+            raise OSError(_errno.EIO, "simulated fstat I/O failure SECRET_OS_MSG")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", flaky_fstat)
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    assert seen["n"] == fail_call
+    assert f"errno={_errno.EIO}" in str(exc_info.value)
+    _assert_bounded_oneline(exc_info.value, forbidden="SECRET_OS_MSG")
+
+
+def test_b2_close_oserror_does_not_mask_original_error_and_normal_close_error_normalizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import errno as _errno
+
+    # Case 1: symlink error inside try block must NOT be masked by os.close raising OSError
+    vault_sym = tmp_path / "sym"
+    (vault_sym / ".octopus-kb").mkdir(parents=True)
+    (vault_sym / ".octopus-kb" / "domain-schema.yaml").symlink_to(vault_sym / "missing.yaml")
+
+    real_close = os.close
+
+    def close_always_fails(fd):
+        real_close(fd)
+        raise OSError(_errno.EIO, "close failed")
+
+    monkeypatch.setattr(os, "close", close_always_fails)
+    with pytest.raises(DomainSchemaError) as exc_sym:
+        load_domain_schema(vault_sym)
+    assert "symlink_rejected" in str(exc_sym.value)
+
+    # Case 2: normal read succeeds, then os.close fails -> converted to DomainSchemaError (not raw OSError)
+    vault_ok = tmp_path / "ok"
+    _write_schema(vault_ok, PLAN_EXAMPLE_YAML)
+    with pytest.raises(DomainSchemaError) as exc_ok:
+        load_domain_schema(vault_ok)
+    assert f"errno={_errno.EIO}" in str(exc_ok.value)
+    _assert_bounded_oneline(exc_ok.value)
+
+
+@pytest.mark.parametrize(
+    "field_name,bad_type",
+    [
+        ("entity_id", "int"),
+        ("entity_type", "bool"),
+        ("negative_constraints", "bool"),
+        ("applies_to", "int"),
+        ("relations", "str"),
+        ("component", "int"),
+        ("variant", "float"),
+    ],
+)
+def test_b3_incompatible_reserved_field_type_declarations_rejected_at_load(
+    tmp_path: Path, field_name: str, bad_type: str
+):
+    vault = tmp_path / f"bad_{field_name}_{bad_type}"
+    _write_schema(
+        vault,
+        (
+            "version: 1\n"
+            "domain: pump_service\n"
+            "entity_types:\n"
+            "  pump:\n"
+            f"    field_types: {{ {field_name}: {bad_type} }}\n"
+        ),
+    )
+    with pytest.raises(DomainSchemaError) as exc_info:
+        load_domain_schema(vault)
+    assert "reserved_field_type_conflict" in str(exc_info.value)
+    _assert_bounded_oneline(exc_info.value)
+
+
+def test_b3_compatible_reserved_field_type_declarations_allowed_and_keep_scope_rules(
+    tmp_path: Path,
+):
+    vault = tmp_path / "compat"
+    _write_schema(
+        vault,
+        """\
+version: 1
+domain: pump_service
+entity_types:
+  pump:
+    field_types:
+      entity_type: str
+      entity_id: str
+      component: str
+      variant: str
+      applies_to: list
+      negative_constraints: list
+      relations: list
+""",
+    )
+    schema = load_domain_schema(vault)
+    assert schema is not None
+    # Specialized single-string applies_to expansion remains intact!
+    page = _make_page(
+        "wiki/p1.md",
+        "Pump One",
+        {
+            "title": "Pump One",
+            "entity_type": "pump",
+            "entity_id": "P-1",
+            "component": "seal",
+            "variant": "v1",
+            "applies_to": "PX-100",
+            "negative_constraints": ["Do not run dry"],
+        },
+    )
+    idx = build_domain_index([page], schema)
+    assert lint_domain_pages([page], idx) == []
+    assert idx.entries["wiki/p1.md"].applies_to == ("PX-100",)
+
+
+def test_b4_optional_and_required_distinct_variant_key_field_matrix(tmp_path: Path):
+    # Optional key_field ('mode' NOT in required_fields) tested through real frontmatter parsing
+    vault_opt = tmp_path / "opt"
+    _write_schema(
+        vault_opt,
+        """\
+version: 1
+domain: pump_service
+entity_types:
+  repair_guide: {}
+governance_checks:
+  distinct_variant: { entity_types: [repair_guide], key_field: mode }
+""",
+    )
+    schema_opt = load_domain_schema(vault_opt)
+    assert schema_opt is not None
+
+    opt_cases = [
+        ("absent.md", "", []),
+        ("empty_quoted.md", 'mode: ""\n', [("DOMAIN_INVALID_FIELD", "error")]),
+        ("blank_quoted.md", 'mode: "    "\n', [("DOMAIN_INVALID_FIELD", "error")]),
+        ("empty_list.md", "mode: []\n", [("DOMAIN_INVALID_FIELD", "error")]),
+        ("bare_empty.md", "mode:\n", [("DOMAIN_INVALID_FIELD", "error")]),
+        ("nonempty_list.md", "mode: [abc]\n", [("DOMAIN_INVALID_FIELD", "error")]),
+        ("mapping.md", "mode: {k: v}\n", [("DOMAIN_INVALID_FIELD", "error")]),
+        ("valid_str.md", "mode: leak\n", []),
+    ]
+    for idx_i, (fname, mode_line, expected) in enumerate(opt_cases):
+        case_vault = tmp_path / f"opt_case_{idx_i}"
+        (case_vault / "wiki").mkdir(parents=True)
+        (case_vault / "wiki" / fname).write_text(
+            "---\n"
+            'title: "Guide"\n'
+            "entity_type: repair_guide\n"
+            f"entity_id: RG-OPT-{idx_i}\n"
+            f"{mode_line}"
+            "---\nBody.\n",
+            encoding="utf-8",
+        )
+        pages = ObsidianStore(case_vault).list_page_records()
+        didx = build_domain_index(pages, schema_opt)
+        got = [(f.code, f.severity) for f in lint_domain_pages(pages, didx)]
+        assert got == expected, (fname, mode_line, got)
+
+    # Required key_field ('mode' IN required_fields): required-field precedence preserved!
+    vault_req = tmp_path / "req"
+    _write_schema(
+        vault_req,
+        """\
+version: 1
+domain: pump_service
+entity_types:
+  repair_guide:
+    required_fields: [mode]
+governance_checks:
+  distinct_variant: { entity_types: [repair_guide], key_field: mode }
+""",
+    )
+    schema_req = load_domain_schema(vault_req)
+    assert schema_req is not None
+
+    req_cases = [
+        ("absent.md", "", [("DOMAIN_MISSING_REQUIRED_FIELD", "error")]),
+        ("empty_quoted.md", 'mode: ""\n', [("DOMAIN_MISSING_REQUIRED_FIELD", "error")]),
+        ("blank_quoted.md", 'mode: "   "\n', [("DOMAIN_MISSING_REQUIRED_FIELD", "error")]),
+        ("empty_list.md", "mode: []\n", [("DOMAIN_MISSING_REQUIRED_FIELD", "error")]),
+        ("bare_empty.md", "mode:\n", [("DOMAIN_MISSING_REQUIRED_FIELD", "error")]),
+        ("nonempty_list.md", "mode: [abc]\n", [("DOMAIN_INVALID_FIELD", "error")]),
+        ("valid_str.md", "mode: leak\n", []),
+    ]
+    for idx_i, (fname, mode_line, expected) in enumerate(req_cases):
+        case_vault = tmp_path / f"req_case_{idx_i}"
+        (case_vault / "wiki").mkdir(parents=True)
+        (case_vault / "wiki" / fname).write_text(
+            "---\n"
+            'title: "Guide"\n'
+            "entity_type: repair_guide\n"
+            f"entity_id: RG-REQ-{idx_i}\n"
+            f"{mode_line}"
+            "---\nBody.\n",
+            encoding="utf-8",
+        )
+        pages = ObsidianStore(case_vault).list_page_records()
+        didx = build_domain_index(pages, schema_req)
+        got = [(f.code, f.severity) for f in lint_domain_pages(pages, didx)]
+        assert got == expected, (fname, mode_line, got)
+
+
+def test_n1_201_char_entity_id_stays_in_id_table_and_resolves_to_ineligible(tmp_path: Path):
+    schema = _load_plan_schema(tmp_path)
+    long_id = "S" * 201
+    pages = [
+        _make_page(
+            "wiki/sp_long.md",
+            "Long ID Spec",
+            {
+                "title": "Long ID Spec",
+                "entity_type": "spec_sheet",
+                "entity_id": long_id,
+            },
+        ),
+        _make_page(
+            "wiki/rg_ref.md",
+            "Guide Ref",
+            {
+                "title": "Guide Ref",
+                "entity_type": "repair_guide",
+                "entity_id": "RG-1",
+                "component": "seal",
+                "fault_mode": "leak",
+                "relations": [
+                    # references_spec has dangling: warning, so missing would be warning,
+                    # whereas ineligible MUST be error (DOMAIN_INELIGIBLE_RELATION_TARGET)!
+                    {"type": "references_spec", "target": long_id},
+                ],
+            },
+        ),
+    ]
+    index = build_domain_index(pages, schema)
+    assert index.id_table[long_id] == ("wiki/sp_long.md",)
+    assert index.identity_valid["wiki/sp_long.md"] is False
+    rels = index.entries["wiki/rg_ref.md"].resolved_relations
+    assert len(rels) == 1
+    assert rels[0].outcome == "ineligible"
+    assert rels[0].finding_code == "DOMAIN_INELIGIBLE_RELATION_TARGET"
+    assert rels[0].finding_severity == "error"
+    findings = lint_domain_pages(pages, index)
+    assert [(f.path, f.code, f.severity) for f in findings] == [
+        ("wiki/rg_ref.md", "DOMAIN_INELIGIBLE_RELATION_TARGET", "error"),
+        ("wiki/sp_long.md", "DOMAIN_INVALID_FIELD", "error"),
+    ]
+

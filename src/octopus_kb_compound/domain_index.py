@@ -57,6 +57,15 @@ RESERVED_FIELDS = frozenset(
         "relations",
     }
 )
+RESERVED_FIELD_COMPATIBLE_TYPES: dict[str, frozenset[str]] = {
+    "entity_type": frozenset({"str"}),
+    "entity_id": frozenset({"str"}),
+    "component": frozenset({"str"}),
+    "variant": frozenset({"str"}),
+    "applies_to": frozenset({"list"}),
+    "negative_constraints": frozenset({"list"}),
+    "relations": frozenset({"list"}),
+}
 
 NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 CONFIG_INT_PATTERN = re.compile(r"^[0-9]{1,18}$")
@@ -324,44 +333,57 @@ def load_domain_schema(vault: str | Path) -> DomainSchema | None:
     return _validate_schema_data(raw_data, sha256)
 
 
+def _close_fd(fd: int, *, suppress_errors: bool) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        if not suppress_errors:
+            raise
+
+
 def _read_schema_bytes_secure(vault_real: Path) -> bytes:
-    """Execute §3.1 steps 1–5 using require_control_dir, dir_fd, O_NOFOLLOW, and stat_stamp."""
+    """Execute §3.1 steps 1–5 with a single error boundary normalizing all OSError failures."""
+    try:
+        return _read_schema_bytes_secure_inner(vault_real)
+    except DomainSchemaError:
+        raise
+    except NotImplementedError as exc:
+        raise _schema_error(
+            "unsupported_platform",
+            "secure loading requires dir_fd and O_NOFOLLOW support",
+        ) from exc
+    except OSError as exc:
+        errno_part = f" (errno={exc.errno})" if exc.errno is not None else ""
+        raise _schema_error(
+            "io_error",
+            f"I/O error reading {DOMAIN_SCHEMA_FILENAME}{errno_part}",
+        ) from exc
+
+
+def _read_schema_bytes_secure_inner(vault_real: Path) -> bytes:
     # Step 1: lexical & containment validation + control-directory identity capture.
     try:
         ctrl_path = require_control_dir(vault_real, create=False)
-    except (ValidateInputError, OSError) as exc:
+    except ValidateInputError as exc:
         raise _schema_error("control_dir_unsafe", f"{MANAGED_DIR} failed containment check") from exc
 
-    try:
-        st_ctrl = os.lstat(ctrl_path)
-    except OSError as exc:
-        raise _schema_error(
-            "control_dir_unreadable", f"cannot stat {MANAGED_DIR} (errno={exc.errno})"
-        ) from exc
+    st_ctrl = os.lstat(ctrl_path)
     if stat.S_ISLNK(st_ctrl.st_mode) or not stat.S_ISDIR(st_ctrl.st_mode):
         raise _schema_error("control_dir_unsafe", f"{MANAGED_DIR} must be a real directory")
     ctrl_ident = (st_ctrl.st_dev, st_ctrl.st_ino)
 
     # Step 2: open vault root with O_DIRECTORY, open .octopus-kb relative to root_fd with O_NOFOLLOW.
+    root_fd = os.open(vault_real, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        root_fd = os.open(vault_real, os.O_RDONLY | os.O_DIRECTORY)
-    except (OSError, NotImplementedError) as exc:
-        raise _schema_error("vault_open_failed", "cannot open vault root directory") from exc
-
-    try:
-        try:
-            ctrl_fd = os.open(
-                MANAGED_DIR,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=root_fd,
-            )
-        except (OSError, NotImplementedError) as exc:
-            raise _schema_error(
-                "control_dir_open_failed", f"cannot safely open {MANAGED_DIR}"
-            ) from exc
+        ctrl_fd = os.open(
+            MANAGED_DIR,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=root_fd,
+        )
     finally:
-        os.close(root_fd)
+        _close_fd(root_fd, suppress_errors=True)
 
+    ctrl_failed = True
     try:
         fst_ctrl = os.fstat(ctrl_fd)
         if not stat.S_ISDIR(fst_ctrl.st_mode) or (fst_ctrl.st_dev, fst_ctrl.st_ino) != ctrl_ident:
@@ -370,12 +392,7 @@ def _read_schema_bytes_secure(vault_real: Path) -> bytes:
             )
 
         # Step 3: lstat leaf relative to verified ctrl_fd (fstatat AT_SYMLINK_NOFOLLOW).
-        try:
-            lst_leaf = os.stat(DOMAIN_SCHEMA_FILENAME, dir_fd=ctrl_fd, follow_symlinks=False)
-        except (OSError, NotImplementedError) as exc:
-            raise _schema_error(
-                "leaf_stat_failed", f"cannot stat {DOMAIN_SCHEMA_FILENAME}"
-            ) from exc
+        lst_leaf = os.stat(DOMAIN_SCHEMA_FILENAME, dir_fd=ctrl_fd, follow_symlinks=False)
         if stat.S_ISLNK(lst_leaf.st_mode):
             raise _schema_error("symlink_rejected", f"{DOMAIN_SCHEMA_FILENAME} must not be a symlink")
         if not stat.S_ISREG(lst_leaf.st_mode):
@@ -386,13 +403,8 @@ def _read_schema_bytes_secure(vault_real: Path) -> bytes:
 
         # Step 4: open leaf relative to ctrl_fd with O_RDONLY | O_NOFOLLOW | O_NONBLOCK.
         open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-        try:
-            leaf_fd = os.open(DOMAIN_SCHEMA_FILENAME, open_flags, dir_fd=ctrl_fd)
-        except (OSError, NotImplementedError) as exc:
-            raise _schema_error(
-                "leaf_open_failed", f"cannot safely open {DOMAIN_SCHEMA_FILENAME}"
-            ) from exc
-
+        leaf_fd = os.open(DOMAIN_SCHEMA_FILENAME, open_flags, dir_fd=ctrl_fd)
+        leaf_failed = True
         try:
             fst_before = os.fstat(leaf_fd)
             if not stat.S_ISREG(fst_before.st_mode):
@@ -406,17 +418,12 @@ def _read_schema_bytes_secure(vault_real: Path) -> bytes:
             limit = MAX_SCHEMA_BYTES + 1
             chunks: list[bytes] = []
             total = 0
-            try:
-                while total < limit:
-                    chunk = os.read(leaf_fd, min(65536, limit - total))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-            except OSError as exc:
-                raise _schema_error(
-                    "read_failed", f"error reading {DOMAIN_SCHEMA_FILENAME}"
-                ) from exc
+            while total < limit:
+                chunk = os.read(leaf_fd, min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
 
             if total > MAX_SCHEMA_BYTES:
                 raise _schema_error(
@@ -433,11 +440,13 @@ def _read_schema_bytes_secure(vault_real: Path) -> bytes:
                 raise _schema_error(
                     "changed_during_read", f"{DOMAIN_SCHEMA_FILENAME} changed during read"
                 )
-            return raw_bytes
+            leaf_failed = False
         finally:
-            os.close(leaf_fd)
+            _close_fd(leaf_fd, suppress_errors=leaf_failed)
+        ctrl_failed = False
+        return raw_bytes
     finally:
-        os.close(ctrl_fd)
+        _close_fd(ctrl_fd, suppress_errors=ctrl_failed)
 
 
 def _check_yaml_events(text: str) -> None:
@@ -492,6 +501,13 @@ def _check_yaml_events(text: str) -> None:
                         "scalar_too_long",
                         f"YAML scalar exceeds {MAX_YAML_SCALAR_CHARS} characters",
                     )
+                try:
+                    event.value.encode("utf-8", errors="strict")
+                except UnicodeEncodeError as exc:
+                    raise _schema_error(
+                        "invalid_utf8",
+                        "YAML scalar contains characters that cannot be encoded as UTF-8",
+                    ) from exc
             elif isinstance(event, yaml.MappingStartEvent):
                 stack.append(["map", 0, False])
                 if len(stack) > MAX_YAML_DEPTH:
@@ -511,7 +527,7 @@ def _check_yaml_events(text: str) -> None:
                     stack.pop()
     except DomainSchemaError:
         raise
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         raise _schema_error("invalid_yaml", "malformed YAML syntax in domain schema") from exc
 
 
@@ -605,6 +621,12 @@ def _validate_schema_data(raw_data: dict[str, Any], sha256: str) -> DomainSchema
                 raise _schema_error("invalid_field_name", "invalid field name in field_types")
             if field_type not in VALID_FIELD_TYPES:
                 raise _schema_error("invalid_field_type", "unsupported type in field_types")
+            compat = RESERVED_FIELD_COMPATIBLE_TYPES.get(field_name)
+            if compat is not None and field_type not in compat:
+                raise _schema_error(
+                    "reserved_field_type_conflict",
+                    f"reserved field '{field_name}' is incompatible with declared type '{field_type}'",
+                )
         entity_types[et_name] = EntityTypeSpec(
             name=et_name,
             required_fields=req_fields,
@@ -796,6 +818,9 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
             )
         else:
             eid_raw = fm["entity_id"]
+            if isinstance(eid_raw, str) and eid_raw.strip():
+                # Keep raw non-blank string candidates in id_table independently of identity validity (N1).
+                id_buckets[eid_raw].append(page.path)
             if not isinstance(eid_raw, str):
                 p_findings.append(
                     LintFinding(
@@ -843,7 +868,6 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
                 )
             else:
                 valid_eid = eid_raw
-                id_buckets[valid_eid].append(page.path)
 
         prelim_et[page.path] = declared_et
         prelim_eid[page.path] = valid_eid
@@ -898,7 +922,7 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
             fm,
             "component",
             required="component" in req_set,
-            extra_type=ft_map.get("component"),
+            is_key_field=dv_key_field == "component",
         )
         if comp_finding is not None:
             p_findings.append(comp_finding)
@@ -908,7 +932,7 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
             fm,
             "variant",
             required="variant" in req_set,
-            extra_type=ft_map.get("variant"),
+            is_key_field=dv_key_field == "variant",
         )
         var_invalid = var_finding is not None and var_finding.code == "DOMAIN_INVALID_FIELD"
         if var_finding is not None:
@@ -937,13 +961,15 @@ def build_domain_index(pages: list[PageRecord], schema: DomainSchema) -> DomainI
 
         validated_extra_str: dict[str, str | None] = {}
         for fname in extra_field_names:
-            expected_type = "str" if fname == dv_key_field else ft_map.get(fname)
+            is_dv_key = fname == dv_key_field
+            expected_type = "str" if is_dv_key else ft_map.get(fname)
             f_val, f_finding = _validate_generic_field(
                 page.path,
                 fm,
                 fname,
                 required=fname in req_set,
                 expected_type=expected_type,
+                is_key_field=is_dv_key,
             )
             if f_finding is not None:
                 p_findings.append(f_finding)
@@ -1125,13 +1151,12 @@ def _validate_reserved_str_field(
     field_name: str,
     *,
     required: bool,
-    extra_type: str | None,
+    is_key_field: bool = False,
 ) -> tuple[str | None, bool, LintFinding | None]:
-    if (
-        field_name not in fm
-        or _is_empty_missing_or_empty_list(fm.get(field_name))
-        or _is_blank_str(fm.get(field_name))
-    ):
+    present = field_name in fm and fm[field_name] is not None
+    raw = fm.get(field_name)
+    is_empty = not present or _is_empty_missing_or_empty_list(raw) or _is_blank_str(raw)
+    if is_empty:
         if required:
             return (
                 None,
@@ -1143,9 +1168,19 @@ def _validate_reserved_str_field(
                     severity="error",
                 ),
             )
+        if is_key_field and present:
+            return (
+                None,
+                True,
+                LintFinding(
+                    code="DOMAIN_INVALID_FIELD",
+                    path=path,
+                    message=f"field '{field_name}' must be a non-empty string",
+                    severity="error",
+                ),
+            )
         return None, True, None
 
-    raw = fm[field_name]
     if not isinstance(raw, str):
         return (
             None,
@@ -1154,17 +1189,6 @@ def _validate_reserved_str_field(
                 code="DOMAIN_INVALID_FIELD",
                 path=path,
                 message=f"field '{field_name}' must be a string",
-                severity="error",
-            ),
-        )
-    if extra_type is not None and not _validate_typed_value(raw, extra_type):
-        return (
-            None,
-            False,
-            LintFinding(
-                code="DOMAIN_INVALID_FIELD",
-                path=path,
-                message=f"field '{field_name}' does not match declared type '{extra_type}'",
                 severity="error",
             ),
         )
@@ -1213,8 +1237,10 @@ def _validate_generic_field(
     *,
     required: bool,
     expected_type: str | None,
+    is_key_field: bool = False,
 ) -> tuple[Any, LintFinding | None]:
-    if field_name not in fm or _is_empty_missing_or_empty_list(fm.get(field_name)):
+    present = field_name in fm and fm[field_name] is not None
+    if not present:
         if required:
             return (
                 None,
@@ -1228,6 +1254,29 @@ def _validate_generic_field(
         return None, None
 
     raw = fm[field_name]
+    if _is_empty_missing_or_empty_list(raw):
+        if required:
+            return (
+                None,
+                LintFinding(
+                    code="DOMAIN_MISSING_REQUIRED_FIELD",
+                    path=path,
+                    message=f"missing required field '{field_name}'",
+                    severity="error",
+                ),
+            )
+        if is_key_field:
+            return (
+                None,
+                LintFinding(
+                    code="DOMAIN_INVALID_FIELD",
+                    path=path,
+                    message=f"field '{field_name}' must be a non-empty string",
+                    severity="error",
+                ),
+            )
+        return None, None
+
     if _is_blank_str(raw):
         if expected_type in (None, "str"):
             if required:
@@ -1237,6 +1286,16 @@ def _validate_generic_field(
                         code="DOMAIN_MISSING_REQUIRED_FIELD",
                         path=path,
                         message=f"missing required field '{field_name}'",
+                        severity="error",
+                    ),
+                )
+            if is_key_field:
+                return (
+                    None,
+                    LintFinding(
+                        code="DOMAIN_INVALID_FIELD",
+                        path=path,
+                        message=f"field '{field_name}' must be a non-empty string",
                         severity="error",
                     ),
                 )
@@ -1276,17 +1335,39 @@ def _resolve_relation_item(
     identity_valid: dict[str, bool],
     prelim_et: dict[str, str | None],
 ) -> ResolvedRelation:
-    def _invalid(msg: str, rel_type: str | None = None, target: str | None = None) -> ResolvedRelation:
+    def _result(
+        outcome: RelationOutcome,
+        *,
+        rel_type: str | None = None,
+        target: str | None = None,
+        target_path: str | None = None,
+        condition: str | None = None,
+        via_cause: str | None = None,
+        note: str | None = None,
+        finding_code: str | None = None,
+        finding_severity: str | None = None,
+        finding_message: str | None = None,
+    ) -> ResolvedRelation:
         return ResolvedRelation(
             source_path=source_path,
             index=index,
-            outcome="invalid",
+            outcome=outcome,
             relation_type=rel_type,
             raw_target=target,
-            target_path=None,
-            condition=None,
-            via_cause=None,
-            note=None,
+            target_path=target_path,
+            condition=condition,
+            via_cause=via_cause,
+            note=note,
+            finding_code=finding_code,
+            finding_severity=finding_severity,
+            finding_message=finding_message,
+        )
+
+    def _invalid(msg: str, rel_type: str | None = None, target: str | None = None) -> ResolvedRelation:
+        return _result(
+            "invalid",
+            rel_type=rel_type,
+            target=target,
             finding_code="DOMAIN_INVALID_RELATION",
             finding_severity="error",
             finding_message=msg,
@@ -1296,8 +1377,7 @@ def _resolve_relation_item(
     if not isinstance(item, dict):
         return _invalid(f"relation[{index}] must be a mapping")
 
-    unknown_keys = [k for k in item if not isinstance(k, str) or k not in ALLOWED_RELATION_ITEM_KEYS]
-    if unknown_keys:
+    if any(not isinstance(k, str) or k not in ALLOWED_RELATION_ITEM_KEYS for k in item):
         return _invalid(f"relation[{index}] contains unsupported key")
 
     rel_type = item.get("type")
@@ -1333,105 +1413,57 @@ def _resolve_relation_item(
             opt_values[opt_key] = val if val.strip() else None
 
     rel_spec = schema.relation_types[rel_type]
+    common = {
+        "rel_type": rel_type,
+        "target": target,
+        "condition": opt_values["condition"],
+        "via_cause": opt_values["via_cause"],
+        "note": opt_values["note"],
+    }
 
-    # Step 1 & Step 2: target lookup.
-    target_path: str | None = None
+    # Step 1 (page:) & Step 2 (entity_id): locate candidate path.
+    candidate_path: str | None = None
     if target.startswith("page:"):
         rel_path = target[len("page:") :]
-        if rel_path not in visible_pages:
-            return ResolvedRelation(
-                source_path=source_path,
-                index=index,
-                outcome="missing",
-                relation_type=rel_type,
-                raw_target=target,
-                target_path=None,
-                condition=opt_values["condition"],
-                via_cause=opt_values["via_cause"],
-                note=opt_values["note"],
-                finding_code="DOMAIN_DANGLING_RELATION",
-                finding_severity=rel_spec.dangling,
-                finding_message=f"relation '{rel_type}' target '{target}' not found",
-            )
-        if not identity_valid.get(rel_path, False):
-            return ResolvedRelation(
-                source_path=source_path,
-                index=index,
-                outcome="ineligible",
-                relation_type=rel_type,
-                raw_target=target,
-                target_path=None,
-                condition=opt_values["condition"],
-                via_cause=opt_values["via_cause"],
-                note=opt_values["note"],
-                finding_code="DOMAIN_INELIGIBLE_RELATION_TARGET",
-                finding_severity="error",
-                finding_message=f"relation '{rel_type}' target '{target}' is not identity-valid",
-            )
-        target_path = rel_path
+        if rel_path in visible_pages:
+            candidate_path = rel_path
     else:
         candidates = id_table.get(target)
-        if not candidates:
-            return ResolvedRelation(
-                source_path=source_path,
-                index=index,
-                outcome="missing",
-                relation_type=rel_type,
-                raw_target=target,
-                target_path=None,
-                condition=opt_values["condition"],
-                via_cause=opt_values["via_cause"],
-                note=opt_values["note"],
-                finding_code="DOMAIN_DANGLING_RELATION",
-                finding_severity=rel_spec.dangling,
-                finding_message=f"relation '{rel_type}' target '{target}' not found",
-            )
-        if len(candidates) > 1:
-            return ResolvedRelation(
-                source_path=source_path,
-                index=index,
-                outcome="ambiguous",
-                relation_type=rel_type,
-                raw_target=target,
-                target_path=None,
-                condition=opt_values["condition"],
-                via_cause=opt_values["via_cause"],
-                note=opt_values["note"],
+        if candidates and len(candidates) > 1:
+            return _result(
+                "ambiguous",
+                **common,
                 finding_code="DOMAIN_AMBIGUOUS_RELATION",
                 finding_severity="error",
                 finding_message=f"relation '{rel_type}' target '{target}' matches {len(candidates)} pages",
             )
-        candidate_path = candidates[0]
-        if not identity_valid.get(candidate_path, False):
-            return ResolvedRelation(
-                source_path=source_path,
-                index=index,
-                outcome="ineligible",
-                relation_type=rel_type,
-                raw_target=target,
-                target_path=None,
-                condition=opt_values["condition"],
-                via_cause=opt_values["via_cause"],
-                note=opt_values["note"],
-                finding_code="DOMAIN_INELIGIBLE_RELATION_TARGET",
-                finding_severity="error",
-                finding_message=f"relation '{rel_type}' target '{target}' is not identity-valid",
-            )
-        target_path = candidate_path
+        if candidates:
+            candidate_path = candidates[0]
+
+    # Unified missing / ineligible / endpoint_mismatch / valid outcomes.
+    if candidate_path is None:
+        return _result(
+            "missing",
+            **common,
+            finding_code="DOMAIN_DANGLING_RELATION",
+            finding_severity=rel_spec.dangling,
+            finding_message=f"relation '{rel_type}' target '{target}' not found",
+        )
+    if not identity_valid.get(candidate_path, False):
+        return _result(
+            "ineligible",
+            **common,
+            finding_code="DOMAIN_INELIGIBLE_RELATION_TARGET",
+            finding_severity="error",
+            finding_message=f"relation '{rel_type}' target '{target}' is not identity-valid",
+        )
 
     # Step 3: endpoint entity_type check.
-    target_et = prelim_et.get(target_path)
+    target_et = prelim_et.get(candidate_path)
     if source_entity_type not in rel_spec.from_types or target_et not in rel_spec.to_types:
-        return ResolvedRelation(
-            source_path=source_path,
-            index=index,
-            outcome="endpoint_mismatch",
-            relation_type=rel_type,
-            raw_target=target,
-            target_path=None,
-            condition=opt_values["condition"],
-            via_cause=opt_values["via_cause"],
-            note=opt_values["note"],
+        return _result(
+            "endpoint_mismatch",
+            **common,
             finding_code="DOMAIN_RELATION_ENDPOINT_MISMATCH",
             finding_severity="error",
             finding_message=(
@@ -1439,20 +1471,7 @@ def _resolve_relation_item(
             ),
         )
 
-    return ResolvedRelation(
-        source_path=source_path,
-        index=index,
-        outcome="valid",
-        relation_type=rel_type,
-        raw_target=target,
-        target_path=target_path,
-        condition=opt_values["condition"],
-        via_cause=opt_values["via_cause"],
-        note=opt_values["note"],
-        finding_code=None,
-        finding_severity=None,
-        finding_message=None,
-    )
+    return _result("valid", target_path=candidate_path, **common)
 
 
 def lint_domain_pages(pages: list[PageRecord], index: DomainIndex) -> list[LintFinding]:

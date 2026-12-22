@@ -341,6 +341,7 @@ Add an optional `.octopus-kb/domain-schema.yaml` to opt a vault into lightweight
 - **Unparseable frontmatter pages:** Pages whose YAML frontmatter fails to parse have empty metadata (`entity_type` is absent) and do not participate in domain checks.
 - **Orphan page detection:** Core `ORPHAN_PAGE` checks only inspect Markdown body wikilinks; pages connected solely through frontmatter `relations` may still report `ORPHAN_PAGE`.
 - **Internal symlink aliases:** Page identity is keyed by literal vault-relative path. If a vault-internal symlink exposes the same file carrying an `entity_id` at two paths, both paths are treated as a duplicate `entity_id` (`DOMAIN_DUPLICATE_ENTITY_ID`) and neither page is identity-valid.
+- **No-schema compatibility boundary:** Byte-identical v0.7.0 compatibility applies whenever absence of `.octopus-kb/domain-schema.yaml` can be established; inspection errors such as a regular file named `.octopus-kb` (`ENOTDIR`) are reported as domain-schema load errors.
 
 ---
 

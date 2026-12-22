@@ -621,3 +621,111 @@ def test_per_interface_error_behavior_cli_mcp_cli_and_mcp_service(
         assert any(i["via"] == "relation" for i in r4["result"]["inbound"])
     finally:
         sys.modules.pop("octopus_kb_mcp.server", None)
+
+
+@pytest.mark.parametrize(
+    "label,bad_schema,secret",
+    [
+        (
+            "scanner_value_error",
+            'version: 1\ndomain: "SECRET_SCAN_\\U00110000"\nentity_types: {}\n',
+            "SECRET_SCAN_",
+        ),
+        (
+            "escaped_surrogate",
+            'version: 1\ndomain: "SECRET_SURR_\\uD800"\nentity_types: {}\n',
+            "SECRET_SURR_",
+        ),
+    ],
+)
+def test_b1_cli_and_mcp_normalize_yaml_scanner_value_error_and_surrogates(
+    tmp_path: Path, capsys, label: str, bad_schema: str, secret: str
+):
+    vault = tmp_path / label
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(bad_schema, encoding="utf-8")
+    (vault / "wiki" / "p.md").write_text(
+        '---\ntitle: "Page"\ntype: note\nlang: en\nrole: note\nlayer: wiki\nsummary: "P."\ntags: []\n---\n',
+        encoding="utf-8",
+    )
+
+    # CLI lint -> exit 2, bounded 1-line stderr, no content echo
+    rc_lint = cli_main(["lint", str(vault), "--json"])
+    io_lint = capsys.readouterr()
+    assert rc_lint == 2
+    assert io_lint.out == ""
+    assert io_lint.err.strip() and "\n" not in io_lint.err.strip()
+    assert secret not in io_lint.err
+
+    # CLI export-graph -> exit 2, bounded 1-line stderr, no out_dir created
+    out_dir = tmp_path / f"out_{label}"
+    rc_eg = cli_main(["export-graph", str(vault), "--out", str(out_dir)])
+    io_eg = capsys.readouterr()
+    assert rc_eg == 2
+    assert io_eg.out == ""
+    assert io_eg.err.strip() and "\n" not in io_eg.err.strip()
+    assert secret not in io_eg.err
+    assert not out_dir.exists()
+
+    # CLI neighbors -> exit 2, domain_schema_ diagnostic (not raw Python message)
+    rc_nb = cli_main(["neighbors", "wiki/p.md", "--vault", str(vault), "--json"])
+    io_nb = capsys.readouterr()
+    assert rc_nb == 2
+    assert io_nb.out == ""
+    assert "domain_schema_" in io_nb.err
+    assert "\n" not in io_nb.err.strip()
+    assert secret not in io_nb.err
+
+    # MCP export_graph -> DomainSchemaError + MCP CLI exits 1 with JSON stderr
+    with pytest.raises(DomainSchemaError) as exc_mcp:
+        mcp_tools.export_graph(vault)
+    assert secret not in str(exc_mcp.value)
+
+    rc_m = mcp_cli.main(["export-graph", "--vault", str(vault)])
+    io_m = capsys.readouterr()
+    assert rc_m == 1
+    assert io_m.out == ""
+    err_obj = json.loads(io_m.err)
+    assert err_obj["ok"] is False
+    assert "domain_schema_" in err_obj["error"]
+    assert secret not in err_obj["error"]
+
+
+def test_b2_fstat_oserror_exits_2_across_lint_export_graph_and_neighbors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    import errno as _errno
+    import os as _os
+
+    vault = tmp_path / "fstat_cli"
+    _seed_dirty_vault(vault)
+
+    real_fstat = _os.fstat
+
+    def fail_first_fstat(fd):
+        raise OSError(_errno.EIO, "simulated fstat error")
+
+    monkeypatch.setattr(_os, "fstat", fail_first_fstat)
+    try:
+        rc_lint = cli_main(["lint", str(vault)])
+        io_lint = capsys.readouterr()
+        assert rc_lint == 2
+        assert f"errno={_errno.EIO}" in io_lint.err
+
+        out_dir = tmp_path / "never_out"
+        rc_eg = cli_main(["export-graph", str(vault), "--out", str(out_dir)])
+        io_eg = capsys.readouterr()
+        assert rc_eg == 2
+        assert f"errno={_errno.EIO}" in io_eg.err
+        assert not out_dir.exists()
+
+        rc_nb = cli_main(["neighbors", "wiki/fc101.md", "--vault", str(vault)])
+        io_nb = capsys.readouterr()
+        assert rc_nb == 2
+        assert f"errno={_errno.EIO}" in io_nb.err
+
+        with pytest.raises(DomainSchemaError, match=f"errno={_errno.EIO}"):
+            mcp_tools.export_graph(vault)
+    finally:
+        monkeypatch.setattr(_os, "fstat", real_fstat)
