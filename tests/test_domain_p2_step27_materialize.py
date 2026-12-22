@@ -610,3 +610,193 @@ def test_materialize_header_cr_only_line_endings_bom_eof_and_image_rewriting(
     assert actual_eof == expected_eof
     fm3, _ = parse_document(actual_eof.decode("utf-8"), strict=True)
     assert fm3["entity_id"] == "SP-CR3"
+
+
+def test_materialize_header_unicode_splitlines_closing_delimiters_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """Review B8 regression: closing --- followed by U+2028/U+2029/U+0085 splits cleanly; split mismatch fails closed."""
+    from octopus_kb_compound.frontmatter import parse_document
+
+    # Verify _SPLITLINES_ENDINGS matches every single-character str.splitlines() boundary in Unicode
+    all_single_char_breaks = {
+        chr(cp) for cp in range(0x110000) if len(f"a{chr(cp)}b".splitlines()) == 2
+    }
+    assert set(export_mod._SPLITLINES_ENDINGS) == all_single_char_breaks
+
+    vault = tmp_path / "unicode_sep_vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "raw" / "assets").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(_SCHEMA_V2, encoding="utf-8")
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n\n[export]\nasset_base_url = "https://cdn.example.com/kb"\nmaterialize = "header"\n',
+        encoding="utf-8",
+    )
+    (vault / "raw" / "assets" / "seal.png").write_bytes(_MINIMAL_PNG)
+
+    separators = (
+        ("u2028", "\u2028", "S1", "\n"),
+        ("u2029", "\u2029", "S2", "\r\n"),
+        ("u0085", "\x85", "S3", "\n"),
+    )
+    for stem, sep_char, eid, nl in separators:
+        raw_text = (
+            f"---{nl}"
+            f'title: "Unicode {eid}"{nl}'
+            f'summary: "![FrontUntouched](../raw/assets/seal.png)"{nl}'
+            f"entity_type: spec_sheet{nl}"
+            f"entity_id: {eid}{nl}"
+            f"---{sep_char}"
+            f"Body ![Diagram](../raw/assets/seal.png){nl}"
+        )
+        (vault / "wiki" / f"{stem}.md").write_bytes(raw_text.encode("utf-8"))
+
+    out_dir = tmp_path / "unicode_out"
+    rc = cli_main(["export-wiki", "--vault", str(vault), "--out", str(out_dir)])
+    io = capsys.readouterr()
+    assert rc == 0, io.err
+    # Only the 3 body images are rewritten; frontmatter summary images stay untouched.
+    assert "links_rewritten: 3" in io.out
+
+    for stem, sep_char, eid, nl in separators:
+        expected = (
+            f"---{nl}"
+            f'title: "Unicode {eid}"{nl}'
+            f'summary: "![FrontUntouched](../raw/assets/seal.png)"{nl}'
+            f"entity_type: spec_sheet{nl}"
+            f"entity_id: {eid}{nl}"
+            f"---{sep_char}"
+            f"> entity_type: spec\\_sheet{nl}"
+            f"> entity_id: {eid}{nl}"
+            f"{nl}"
+            f"Body ![Diagram](https://cdn.example.com/kb/raw/assets/seal.png){nl}"
+        ).encode("utf-8")
+        actual = (out_dir / "wiki" / f"{stem}.md").read_bytes()
+        assert actual == expected
+        assert not actual.startswith(b"> entity_type:")
+        fm, body = parse_document(actual.decode("utf-8"), strict=True)
+        assert fm["entity_id"] == eid
+        assert fm["summary"] == "![FrontUntouched](../raw/assets/seal.png)"
+        assert f"> entity_id: {eid}" in body
+
+    # Fail-closed check: if an identity-valid page cannot be split consistently, fail before creating --out
+    monkeypatch.setattr(export_mod, "_split_frontmatter_prefix_header", lambda raw: ("", raw))
+    fail_cli_out = tmp_path / "fail_cli_out"
+    rc_fail = cli_main(["export-wiki", "--vault", str(vault), "--out", str(fail_cli_out)])
+    io_fail = capsys.readouterr()
+    assert rc_fail == 2
+    assert "export_frontmatter_split_mismatch" in io_fail.err
+    assert not fail_cli_out.exists()
+
+    fail_mcp_out = tmp_path / "fail_mcp_out"
+    with pytest.raises(ValidateInputError, match="export_frontmatter_split_mismatch"):
+        mcp_tools.export_wiki(vault, fail_mcp_out)
+    assert not fail_mcp_out.exists()
+
+
+def test_materialize_none_preserves_v080_cr_only_image_rewriting_default_and_explicit(
+    tmp_path: Path, capsys
+):
+    """Review B9 regression: CR-only pages in materialize=none (default & explicit) keep exact v0.8.0 rewriting."""
+    from octopus_kb_compound.frontmatter import parse_document
+
+    vault = tmp_path / "b9_vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "raw" / "assets").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    # Use v1 schema to match the review repro ("The difference also occurs with a v1 schema")
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(
+        (REPO_ROOT / "examples" / "domain-schemas" / "pump-service.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n\n[export]\nasset_base_url = "https://cdn.example.com/kb"\n',
+        encoding="utf-8",
+    )
+    (vault / "raw" / "assets" / "seal.png").write_bytes(_MINIMAL_PNG)
+
+    cr_md_raw = (
+        "---\r"
+        'title: "CR Markdown"\r'
+        'summary: "![FrontMd](../raw/assets/seal.png)"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-B9-MD\r"
+        "---\r"
+        "Body ![BodyMd](../raw/assets/seal.png)\r"
+    ).encode("utf-8")
+    cr_embed_raw = (
+        "---\r"
+        'title: "CR Embed"\r'
+        'summary: "![[seal.png]]"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-B9-EMB\r"
+        "---\r"
+        "Body ![[seal.png]]\r"
+    ).encode("utf-8")
+    (vault / "wiki" / "cr-md.md").write_bytes(cr_md_raw)
+    (vault / "wiki" / "cr-embed.md").write_bytes(cr_embed_raw)
+
+    # Exact v0.8.0 expected output for materialize=none: both summary and body image rewritten (2 + 2 = 4)
+    expected_v080_md = (
+        "---\r"
+        'title: "CR Markdown"\r'
+        'summary: "![FrontMd](https://cdn.example.com/kb/raw/assets/seal.png)"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-B9-MD\r"
+        "---\r"
+        "Body ![BodyMd](https://cdn.example.com/kb/raw/assets/seal.png)\r"
+    ).encode("utf-8")
+    expected_v080_embed = (
+        "---\r"
+        'title: "CR Embed"\r'
+        'summary: "![seal.png](https://cdn.example.com/kb/raw/assets/seal.png)"\r'
+        "entity_type: spec_sheet\r"
+        "entity_id: SP-B9-EMB\r"
+        "---\r"
+        "Body ![seal.png](https://cdn.example.com/kb/raw/assets/seal.png)\r"
+    ).encode("utf-8")
+
+    # 1. Default mode (no --materialize flag)
+    out_default = tmp_path / "out_default"
+    assert cli_main(["export-wiki", "--vault", str(vault), "--out", str(out_default)]) == 0
+    assert "links_rewritten: 4" in capsys.readouterr().out
+    assert (out_default / "wiki" / "cr-md.md").read_bytes() == expected_v080_md
+    assert (out_default / "wiki" / "cr-embed.md").read_bytes() == expected_v080_embed
+
+    # 2. Explicit --materialize none
+    out_explicit = tmp_path / "out_explicit_none"
+    assert (
+        cli_main(
+            ["export-wiki", "--vault", str(vault), "--out", str(out_explicit), "--materialize", "none"]
+        )
+        == 0
+    )
+    assert "links_rewritten: 4" in capsys.readouterr().out
+    assert (out_explicit / "wiki" / "cr-md.md").read_bytes() == expected_v080_md
+    assert (out_explicit / "wiki" / "cr-embed.md").read_bytes() == expected_v080_embed
+
+    # 3. MCP export_wiki with default (none) config matches v0.8.0
+    out_mcp = tmp_path / "out_mcp_none"
+    mcp_res = mcp_tools.export_wiki(vault, out_mcp)
+    assert mcp_res["links_rewritten"] == 4
+    assert (out_mcp / "wiki" / "cr-md.md").read_bytes() == expected_v080_md
+    assert (out_mcp / "wiki" / "cr-embed.md").read_bytes() == expected_v080_embed
+
+    # 4. Contrast: --materialize header protects frontmatter summary images (only 2 body rewrites)
+    out_header = tmp_path / "out_header"
+    assert (
+        cli_main(
+            ["export-wiki", "--vault", str(vault), "--out", str(out_header), "--materialize", "header"]
+        )
+        == 0
+    )
+    assert "links_rewritten: 2" in capsys.readouterr().out
+    hdr_md = (out_header / "wiki" / "cr-md.md").read_bytes()
+    hdr_emb = (out_header / "wiki" / "cr-embed.md").read_bytes()
+    fm_md, _ = parse_document(hdr_md.decode("utf-8"), strict=True)
+    fm_emb, _ = parse_document(hdr_emb.decode("utf-8"), strict=True)
+    assert fm_md["summary"] == "![FrontMd](../raw/assets/seal.png)"
+    assert fm_emb["summary"] == "![[seal.png]]"
+    assert b"> entity_id: SP-B9-MD\r\rBody ![BodyMd](https://cdn.example.com/kb/raw/assets/seal.png)\r" in hdr_md
+    assert b"> entity_id: SP-B9-EMB\r\rBody ![seal.png](https://cdn.example.com/kb/raw/assets/seal.png)\r" in hdr_emb

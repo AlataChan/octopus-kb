@@ -13,7 +13,6 @@ from octopus_kb_compound.domain_index import (
     _norm_text,
     canonical_scope,
 )
-from octopus_kb_compound.links import mask_markdown_code
 from octopus_kb_compound.models import LintFinding, PageRecord
 
 TREE_MARKER = "<!-- octopus:tree -->"
@@ -122,32 +121,319 @@ def _indent_width(line: str) -> int:
     return width
 
 
-def _indented_code_lines(raw_lines: list[str], masked_lines: list[str]) -> set[int]:
-    """Identify line indices belonging to CommonMark 4-space/tab indented code blocks."""
+def _consume_whitespace_cols(
+    line: str,
+    pos: int,
+    col: int,
+    rem: int,
+    limit: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Consume up to ``limit`` visual columns of spaces/tabs (4-column tab stops)."""
+    consumed = 0
+    length = len(line)
+    while limit is None or consumed < limit:
+        if rem > 0:
+            take = rem if limit is None else min(rem, limit - consumed)
+            rem -= take
+            col += take
+            consumed += take
+            continue
+        if pos >= length:
+            break
+        ch = line[pos]
+        if ch == " ":
+            pos += 1
+            col += 1
+            consumed += 1
+        elif ch == "\t":
+            tab_w = 4 - (col % 4)
+            pos += 1
+            if limit is None or consumed + tab_w <= limit:
+                col += tab_w
+                consumed += tab_w
+            else:
+                take = limit - consumed
+                col += take
+                consumed += take
+                rem = tab_w - take
+        else:
+            break
+    return consumed, pos, col, rem
+
+
+def _is_thematic_break(text: str) -> bool:
+    stripped = text.strip(" \t")
+    if len(stripped) < 3 or stripped[0] not in ("-", "*", "_"):
+        return False
+    marker = stripped[0]
+    count = 0
+    for ch in stripped:
+        if ch == marker:
+            count += 1
+        elif ch not in (" ", "\t"):
+            return False
+    return count >= 3
+
+
+def _parse_list_marker(
+    line: str,
+    pos: int,
+    col: int,
+    lead: int,
+    *,
+    in_paragraph: bool,
+) -> tuple[int, int, int, int] | None:
+    """Parse a CommonMark bullet or ordered list marker at ``line[pos:]``.
+
+    Returns ``(required_indent, next_pos, next_col, next_rem)`` or ``None``.
+    """
+    length = len(line)
+    if pos >= length:
+        return None
+    ch = line[pos]
+    ordered_num: int | None = None
+    if ch in ("-", "*", "+"):
+        marker_width = 1
+        after_pos = pos + 1
+    elif ch.isascii() and ch.isdigit():
+        d_end = pos
+        while d_end < length and line[d_end].isascii() and line[d_end].isdigit():
+            d_end += 1
+        digits_len = d_end - pos
+        if not (1 <= digits_len <= 9) or d_end >= length or line[d_end] not in (".", ")"):
+            return None
+        ordered_num = int(line[pos:d_end])
+        marker_width = digits_len + 1
+        after_pos = d_end + 1
+    else:
+        return None
+
+    if after_pos < length and line[after_pos] not in (" ", "\t"):
+        return None
+
+    after_col = col + marker_width
+    after_spaces, content_pos, content_col, content_rem = _consume_whitespace_cols(
+        line, after_pos, after_col, 0
+    )
+    if content_pos >= length:
+        if in_paragraph:
+            return None
+        return lead + marker_width + 1, content_pos, content_col, content_rem
+
+    if ordered_num is not None and in_paragraph and ordered_num != 1:
+        return None
+
+    if after_spaces >= 5:
+        _, next_pos, next_col, next_rem = _consume_whitespace_cols(
+            line, after_pos, after_col, 0, limit=1
+        )
+        return lead + marker_width + 1, next_pos, next_col, next_rem
+
+    return lead + marker_width + after_spaces, content_pos, content_col, content_rem
+
+
+def _parse_opening_fence(text: str) -> tuple[str, int] | None:
+    if not text or text[0] not in ("`", "~"):
+        return None
+    ch = text[0]
+    run = 0
+    while run < len(text) and text[run] == ch:
+        run += 1
+    if run < 3:
+        return None
+    rest = text[run:]
+    if ch == "`" and "`" in rest:
+        return None
+    return ch, run
+
+
+def _is_closing_fence(text: str, fence_char: str, fence_len: int) -> bool:
+    if not text.startswith(fence_char * fence_len):
+        return False
+    run = 0
+    while run < len(text) and text[run] == fence_char:
+        run += 1
+    return text[run:].strip(" \t") == ""
+
+
+def _is_non_paragraph_block_start(text: str) -> bool:
+    if text.startswith("<!--") or _is_thematic_break(text):
+        return True
+    if text.startswith("#"):
+        hashes = 0
+        while hashes < len(text) and text[hashes] == "#":
+            hashes += 1
+        if 1 <= hashes <= 6 and (hashes == len(text) or text[hashes] in (" ", "\t")):
+            return True
+    return False
+
+
+def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
+    """Identify line indices inside CommonMark fenced (container-aware) or indented code blocks.
+
+    Tracks nested blockquote and bullet/ordered list containers so fenced code blocks
+    opened on list-item lines (e.g. ``- ~~~markdown``, ``1. ~~~markdown``, ``- `````)
+    or inside list continuations are excluded without altering Phase 1's ``links.py``.
+    """
     code_lines: set[int] = set()
+    containers: list[tuple[str, int]] = []
+    fence: tuple[str, int, int] | None = None  # (char, length, container_depth)
     in_indented_code = False
     in_paragraph = False
-    for idx, (raw_ln, m_ln) in enumerate(zip(raw_lines, masked_lines)):
-        raw_stripped = raw_ln.strip()
-        if not raw_stripped:
+
+    for idx, line in enumerate(raw_lines):
+        pos = 0
+        col = 0
+        rem = 0
+        matched_depth = 0
+
+        # Step 1: match active containers from outermost to innermost.
+        for kind, req_indent in containers:
+            if kind == "quote":
+                lead, p1, c1, _ = _consume_whitespace_cols(line, pos, col, rem)
+                if lead <= 3 and p1 < len(line) and line[p1] == ">":
+                    pos = p1 + 1
+                    col = c1 + 1
+                    rem = 0
+                    _, pos, col, rem = _consume_whitespace_cols(line, pos, col, rem, limit=1)
+                    matched_depth += 1
+                    continue
+                break
+
+            # kind == "list"
+            if line[pos:].strip(" \t") == "":
+                # Blank lines do not terminate a list item.
+                matched_depth += 1
+                continue
+            consumed, p1, c1, r1 = _consume_whitespace_cols(
+                line, pos, col, rem, limit=req_indent
+            )
+            if consumed >= req_indent:
+                pos, col, rem = p1, c1, r1
+                matched_depth += 1
+                continue
+            break
+
+        is_blank = line[pos:].strip(" \t") == ""
+
+        # Step 2: if inside a fenced code block, check whether its container survived.
+        if fence is not None:
+            f_char, f_len, f_depth = fence
+            if matched_depth >= f_depth:
+                code_lines.add(idx)
+                if not is_blank:
+                    lead, p1, _, _ = _consume_whitespace_cols(line, pos, col, rem)
+                    if lead <= 3 and _is_closing_fence(line[p1:], f_char, f_len):
+                        fence = None
+                continue
+            # An enclosing container closed, terminating the fenced block.
+            containers = containers[:matched_depth]
+            fence = None
             in_paragraph = False
-            continue
-        if not m_ln.strip():
             in_indented_code = False
+
+        if is_blank:
+            if matched_depth < len(containers):
+                containers = containers[:matched_depth]
+                in_indented_code = False
             in_paragraph = False
             continue
-        width = _indent_width(raw_ln)
-        if width >= 4:
+
+        if matched_depth < len(containers):
+            containers = containers[:matched_depth]
+            in_paragraph = False
+            in_indented_code = False
+
+        # Step 3: open any new blockquote or list-item containers on this line.
+        while True:
+            lead, p1, c1, r1 = _consume_whitespace_cols(line, pos, col, rem)
+            if p1 >= len(line):
+                pos, col, rem = p1, c1, r1
+                break
+            if lead >= 4:
+                break
+            if line[p1] == ">":
+                containers.append(("quote", 0))
+                in_paragraph = False
+                in_indented_code = False
+                pos = p1 + 1
+                col = c1 + 1
+                rem = 0
+                _, pos, col, rem = _consume_whitespace_cols(line, pos, col, rem, limit=1)
+                continue
+            if _is_thematic_break(line[p1:]):
+                break
+            list_match = _parse_list_marker(line, p1, c1, lead, in_paragraph=in_paragraph)
+            if list_match is not None:
+                req_indent, pos, col, rem = list_match
+                containers.append(("list", req_indent))
+                in_paragraph = False
+                in_indented_code = False
+                continue
+            break
+
+        # Step 4: classify leaf block content inside the active container.
+        lead, p1, _, _ = _consume_whitespace_cols(line, pos, col, rem)
+        if p1 >= len(line):
+            in_paragraph = False
+            in_indented_code = False
+            continue
+        if lead >= 4:
             if in_indented_code or not in_paragraph:
                 in_indented_code = True
                 code_lines.add(idx)
             continue
-        in_indented_code = False
-        if raw_stripped.startswith(("#", ">", "<!--", "---", "***", "___")):
+
+        opened = _parse_opening_fence(line[p1:])
+        if opened is not None:
+            f_char, f_len = opened
+            fence = (f_char, f_len, len(containers))
+            code_lines.add(idx)
+            in_indented_code = False
             in_paragraph = False
-        else:
-            in_paragraph = True
+            continue
+
+        in_indented_code = False
+        in_paragraph = not _is_non_paragraph_block_start(line[p1:])
+
     return code_lines
+
+
+def _mask_inline_code_line(line: str) -> str:
+    """Mask CommonMark inline backtick code spans within a single line."""
+    if "`" not in line:
+        return line
+    chars = list(line)
+    length = len(chars)
+    pos = 0
+    while pos < length:
+        if chars[pos] != "`":
+            pos += 1
+            continue
+        run_end = pos
+        while run_end < length and chars[run_end] == "`":
+            run_end += 1
+        tick_len = run_end - pos
+        search = run_end
+        close_start = -1
+        while search < length:
+            if chars[search] != "`":
+                search += 1
+                continue
+            c_end = search
+            while c_end < length and chars[c_end] == "`":
+                c_end += 1
+            if c_end - search == tick_len:
+                close_start = search
+                break
+            search = c_end
+        if close_start == -1:
+            pos = run_end
+            continue
+        for i in range(pos, close_start + tick_len):
+            chars[i] = " "
+        pos = close_start + tick_len
+    return "".join(chars)
 
 
 def parse_domain_tree(
@@ -161,14 +447,16 @@ def parse_domain_tree(
         return TreeParseResult(has_marker=False, tree=None, error=None)
 
     body = page.body
-    masked = mask_markdown_code(body)
     raw_lines = [ln.rstrip("\r") for ln in body.split("\n")]
-    masked_lines = [ln.rstrip("\r") for ln in masked.split("\n")]
-    indented_code = _indented_code_lines(raw_lines, masked_lines)
+    code_lines = _excluded_code_lines(raw_lines)
+    masked_lines = [
+        "" if idx in code_lines else _mask_inline_code_line(ln)
+        for idx, ln in enumerate(raw_lines)
+    ]
 
     marker_idx: int | None = None
     for idx, (raw_ln, m_ln) in enumerate(zip(raw_lines, masked_lines)):
-        if idx in indented_code or _indent_width(raw_ln) >= 4:
+        if idx in code_lines or _indent_width(raw_ln) >= 4:
             continue
         if m_ln.strip() == TREE_MARKER and raw_ln.strip() == TREE_MARKER:
             marker_idx = idx
@@ -182,8 +470,8 @@ def parse_domain_tree(
     sep_cells: list[str] = []
     for idx in range(marker_idx + 1, len(raw_lines) - 1):
         if (
-            idx in indented_code
-            or (idx + 1) in indented_code
+            idx in code_lines
+            or (idx + 1) in code_lines
             or _indent_width(raw_lines[idx]) >= 4
             or _indent_width(raw_lines[idx + 1]) >= 4
         ):
@@ -274,7 +562,7 @@ def parse_domain_tree(
     for row_line_idx in range(header_idx + 2, len(raw_lines)):
         raw_ln = raw_lines[row_line_idx]
         m_ln = masked_lines[row_line_idx]
-        if row_line_idx in indented_code or _indent_width(raw_ln) >= 4:
+        if row_line_idx in code_lines or _indent_width(raw_ln) >= 4:
             break
         if not raw_ln.strip() or not m_ln.strip():
             break

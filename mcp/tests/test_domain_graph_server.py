@@ -529,6 +529,76 @@ def test_fastmcp_step_tree_redacts_duplicate_row_id_and_ignores_indented_code_tr
     )
     _assert_bounded_error(err_ind)
 
+    # B7: fenced code blocks opened on bullet/ordered list lines must NOT become executable trees
+    fenced_rows = [
+        "<!-- octopus:tree -->",
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |",
+        "|---|---|---|---|---|---|---|",
+        "| R1 | Seal | Wear |  | 1 mm | hot | PX-100 |",
+        "| R2 | Bearing | Play |  | 0.2 mm | cold | PX-200 |",
+    ]
+    b7_examples = [
+        (
+            "FT-LIST-BULLET-TILDE",
+            "list-bullet-tilde.md",
+            "- ~~~markdown\n" + "\n".join(f"  {ln}" for ln in fenced_rows) + "\n  ~~~\n",
+        ),
+        (
+            "FT-LIST-ORDERED-TILDE",
+            "list-ordered-tilde.md",
+            "1. ~~~markdown\n" + "\n".join(f"   {ln}" for ln in fenced_rows) + "\n   ~~~\n",
+        ),
+        (
+            "FT-LIST-BULLET-BACKTICK4",
+            "list-bullet-backtick4.md",
+            "- ```` \n" + "\n".join(f"  {ln}" for ln in fenced_rows) + "\n  ````\n",
+        ),
+    ]
+    for eid, fname, body in b7_examples:
+        (vault / "wiki" / "trees" / fname).write_text(
+            "---\n"
+            f'title: "List Fenced {eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Fenced example inside list item."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {eid}\n"
+            "---\n"
+            + body,
+            encoding="utf-8",
+        )
+        err_list = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": eid})
+        err_list_text = _assert_bounded_error(err_list, forbidden="R1")
+        assert "R2" not in err_list_text
+
+    # B7: list-fenced example preceding a real one-row tree returns ONLY the real tree
+    real_tail = (
+        "\n<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| ACTUAL | Real Cause | Check |  | <= 0.05 mm | run | PX-100 |\n"
+    )
+    for eid, fname, body in b7_examples:
+        real_eid = f"{eid}-REAL"
+        (vault / "wiki" / "trees" / f"real-{fname}").write_text(
+            "---\n"
+            f'title: "List Fenced Real {real_eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Fenced list example followed by real tree."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {real_eid}\n"
+            "---\n"
+            + body
+            + real_tail,
+            encoding="utf-8",
+        )
+        ok_real = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": real_eid})
+        assert ok_real.isError is False
+        payload_real = _extract_payload(ok_real)
+        assert payload_real["remaining_paths"] == 1
+        assert [row["id"] for row in payload_real["rows"]["items"]] == ["ACTUAL"]
+
     # Valid call immediately succeeds on the SAME server afterwards
     ok = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501"})
     assert ok.isError is False

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import errno
 import json
@@ -26,7 +27,7 @@ from octopus_kb_compound.domain_index import (
     project_domain_nodes,
     typed_edges_for_export,
 )
-from octopus_kb_compound.frontmatter import parse_document
+from octopus_kb_compound.frontmatter import FrontmatterError, parse_document
 from octopus_kb_compound.links import (
     build_alias_index,
     build_page_link_index,
@@ -45,6 +46,18 @@ ARTIFACT_NAMES = ("nodes.json", "edges.json", "manifest.json", "aliases.json")
 _IGNORED_ASSET_DIRS = frozenset({".octopus-kb", ".git", ".venv", "__pycache__"})
 _MD_ESCAPABLE_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _MATERIALIZE_ESCAPE_CHARS = frozenset(r"\[]()!<>`*_#")
+_SPLITLINES_ENDINGS = (
+    "\n",
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
 _IMAGE_EMBED_EXTS = frozenset(
     {
         ".png",
@@ -300,6 +313,13 @@ def export_wiki_pages(
                 out_bytes = raw_bytes
             else:
                 raw_text = raw_bytes.decode("utf-8")
+                if is_materialized:
+                    raw_prefix, raw_body = _split_frontmatter_prefix_header(raw_text)
+                    if not raw_prefix or raw_prefix + raw_body != raw_text:
+                        raise ValidateInputError(
+                            f"export_frontmatter_split_mismatch: {rel_posix} "
+                            "could not split frontmatter consistently"
+                        )
                 working_text = raw_text
                 if normalized_base is not None:
                     working_text, count, page_warnings = _rewrite_wiki_page_images(
@@ -309,6 +329,7 @@ def export_wiki_pages(
                         base_url=normalized_base,
                         asset_rel_paths=asset_rel_paths,
                         asset_by_basename=asset_by_basename,
+                        frontmatter_splitter=_split_frontmatter_prefix_header,
                     )
                     links_rewritten += count
                     warnings.extend(page_warnings)
@@ -327,6 +348,18 @@ def export_wiki_pages(
                         header_block,
                         newline=newline,
                     )
+                    try:
+                        reparsed_fm, _ = parse_document(working_text, strict=True)
+                    except FrontmatterError as exc:
+                        raise ValidateInputError(
+                            f"export_frontmatter_split_mismatch: {rel_posix} "
+                            "frontmatter invalid after header insertion"
+                        ) from exc
+                    if reparsed_fm != entry.page.frontmatter:
+                        raise ValidateInputError(
+                            f"export_frontmatter_split_mismatch: {rel_posix} "
+                            "frontmatter diverged after header insertion"
+                        )
                 out_bytes = working_text.encode("utf-8")
             rendered_files.append((rel_posix, out_bytes))
 
@@ -443,7 +476,7 @@ def _verify_export_bytes_match_index(
 
 
 def _detect_newline_convention(raw_text: str) -> str:
-    prefix, _ = _split_frontmatter_prefix(raw_text)
+    prefix, _ = _split_frontmatter_prefix_header(raw_text)
     sample = prefix if prefix else raw_text
     for idx, ch in enumerate(sample):
         if ch == "\r":
@@ -544,9 +577,9 @@ def _insert_materialized_header(
     newline: str,
 ) -> str:
     """Insert ``header_block`` after closing frontmatter delimiter (or after BOM if no frontmatter)."""
-    prefix, body = _split_frontmatter_prefix(raw_text)
+    prefix, body = _split_frontmatter_prefix_header(raw_text)
     if prefix:
-        sep = "" if prefix.endswith(("\n", "\r")) else newline
+        sep = "" if prefix.endswith(_SPLITLINES_ENDINGS) else newline
         return prefix + sep + header_block + body
     if raw_text.startswith("\ufeff"):
         return "\ufeff" + header_block + raw_text[1:]
@@ -788,35 +821,56 @@ def _encode_asset_url(base_url: str, vault_rel_posix: str) -> str:
     return f"{base_url.rstrip('/')}/{encoded}"
 
 
-def _next_line_span(text: str, pos: int) -> tuple[str, int]:
-    """Return ``(line_without_ending, next_pos)`` supporting LF, CRLF, and CR line endings."""
-    length = len(text)
-    idx = pos
-    while idx < length:
-        ch = text[idx]
-        if ch == "\n":
-            return text[pos:idx], idx + 1
-        if ch == "\r":
-            if idx + 1 < length and text[idx + 1] == "\n":
-                return text[pos:idx], idx + 2
-            return text[pos:idx], idx + 1
-        idx += 1
-    return text[pos:length], length
+def _strip_splitlines_ending(segment: str) -> str:
+    if segment.endswith("\r\n"):
+        return segment[:-2]
+    if segment and segment[-1] in _SPLITLINES_ENDINGS:
+        return segment[:-1]
+    return segment
+
+
+def _split_frontmatter_prefix_header(raw_text: str) -> tuple[str, str]:
+    """Return ``(frontmatter_prefix, body)`` matching ``parse_document`` line boundaries.
+
+    Used strictly in ``header`` materialization mode; preserves raw bytes and every
+    Python ``str.splitlines()`` line ending (LF, CRLF, CR, U+0085, U+2028, U+2029,
+    and ASCII vertical/separator controls).
+    """
+    start = 1 if raw_text.startswith("\ufeff") else 0
+    if not (
+        raw_text[start : start + 5] == "---\r\n"
+        or raw_text[start : start + 4] in ("---\n", "---\r")
+    ):
+        return "", raw_text
+
+    segs = raw_text[start:].splitlines(keepends=True)
+    if not segs or _strip_splitlines_ending(segs[0]) != "---":
+        return "", raw_text
+
+    offset = start + len(segs[0])
+    for seg in segs[1:]:
+        offset += len(seg)
+        if _strip_splitlines_ending(seg) == "---":
+            return raw_text[:offset], raw_text[offset:]
+    return "", raw_text
 
 
 def _split_frontmatter_prefix(raw_text: str) -> tuple[str, str]:
-    """Return ``(frontmatter_prefix, body)`` preserving exact bytes and LF/CRLF/CR line endings."""
+    """Return ``(frontmatter_prefix, body)`` preserving exact bytes/line endings."""
     start = 1 if raw_text.startswith("\ufeff") else 0
-    if raw_text[start : start + 5] == "---\r\n":
-        pos = start + 5
-    elif raw_text[start : start + 4] in ("---\n", "---\r"):
+    if raw_text[start : start + 4] == "---\n":
         pos = start + 4
+    elif raw_text[start : start + 5] == "---\r\n":
+        pos = start + 5
     else:
         return "", raw_text
 
     length = len(raw_text)
     while pos < length:
-        line, next_pos = _next_line_span(raw_text, pos)
+        nl = raw_text.find("\n", pos)
+        line_end = length if nl == -1 else nl
+        line = raw_text[pos:line_end].rstrip("\r")
+        next_pos = length if nl == -1 else nl + 1
         if line == "---":
             return raw_text[:next_pos], raw_text[next_pos:]
         pos = next_pos
@@ -892,8 +946,9 @@ def _rewrite_wiki_page_images(
     base_url: str,
     asset_rel_paths: set[str],
     asset_by_basename: dict[str, list[str]],
+    frontmatter_splitter: Callable[[str], tuple[str, str]] = _split_frontmatter_prefix,
 ) -> tuple[str, int, list[str]]:
-    prefix, body = _split_frontmatter_prefix(raw_text)
+    prefix, body = frontmatter_splitter(raw_text)
     warnings: list[str] = []
 
     raw_candidates: list[tuple[int, int, str, Any]] = []

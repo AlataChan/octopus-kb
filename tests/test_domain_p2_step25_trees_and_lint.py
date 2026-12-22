@@ -631,3 +631,128 @@ def test_empty_standard_ratio_exact_integer_comparison_and_separator_cell_limit(
         else:
             assert res_sep.error is not None and res_sep.tree is None
             assert "separator" in res_sep.error
+
+
+def test_container_fenced_code_blocks_in_lists_excluded_from_trees_and_step_tree(tmp_path: Path):
+    """Review B7 regression: fenced code blocks opened on bullet/ordered list lines are never parsed as trees."""
+    from octopus_kb_compound.graph_query import GraphQueryError, step_tree
+
+    schema = _load_v2_example_schema(tmp_path)
+
+    sample_tree_lines = [
+        "<!-- octopus:tree -->",
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |",
+        "|---|---|---|---|---|---|---|",
+        "| R1 | Seal | Face Wear |  | <= 1 mm | hot | PX-100 |",
+        "| R2 | Bearing | Clearance |  | <= 0.1 mm | cold | PX-200 |",
+    ]
+    real_tree_block = (
+        "\n\nReal diagnostic tree:\n\n"
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| ACTUAL | Real Cause | Sub |  | <= 0.05 mm | run | PX-100 |\n"
+    )
+
+    def _wrap_in_list_fence(prefix: str, indent: str, fence_open: str, fence_close: str) -> str:
+        inner = "\n".join(f"{indent}{ln}" for ln in sample_tree_lines)
+        return f"{prefix}{fence_open}\n{inner}\n{indent}{fence_close}\n"
+
+    cases = [
+        ("bullet_tilde", _wrap_in_list_fence("- ", "  ", "~~~markdown", "~~~")),
+        ("ordered_tilde", _wrap_in_list_fence("1. ", "   ", "~~~markdown", "~~~")),
+        ("bullet_backtick3", _wrap_in_list_fence("- ", "  ", "```", "```")),
+        ("bullet_backtick4_space", _wrap_in_list_fence("- ", "  ", "```` ", "````")),
+        ("ordered_paren_backtick", _wrap_in_list_fence("1) ", "   ", "```markdown", "```")),
+        (
+            "blockquote_bullet_tilde",
+            "> - ~~~markdown\n"
+            + "\n".join(f">   {ln}" for ln in sample_tree_lines)
+            + "\n>   ~~~\n",
+        ),
+        (
+            "list_continuation_tilde",
+            "1. Documentation example:\n\n   ~~~markdown\n"
+            + "\n".join(f"   {ln}" for ln in sample_tree_lines)
+            + "\n   ~~~\n",
+        ),
+    ]
+
+    vault = tmp_path / "b7_vault"
+    shutil.copytree(DOMAIN_VAULT, vault)
+    shutil.copy2(EXAMPLE_V2, vault / ".octopus-kb" / "domain-schema.yaml")
+    (vault / "wiki" / "trees").mkdir(parents=True, exist_ok=True)
+
+    for idx, (name, example_md) in enumerate(cases):
+        # 1. Example alone must NOT be recognized as a tree
+        alone_page = _tree_page(f"wiki/trees/alone_{name}.md", example_md)
+        parsed_alone = parse_domain_tree(alone_page, schema, "fault_tree")
+        assert parsed_alone.has_marker is False, f"{name} alone falsely recognized as tree"
+        assert parsed_alone.tree is None
+        assert parsed_alone.error is None
+
+        # 2. Example preceding a real one-row tree must parse ONLY the real tree
+        combined_md = example_md + real_tree_block
+        combined_page = _tree_page(f"wiki/trees/real_{name}.md", combined_md)
+        parsed_real = parse_domain_tree(combined_page, schema, "fault_tree")
+        assert parsed_real.has_marker is True, f"{name} before real tree missed real marker"
+        assert parsed_real.error is None
+        assert parsed_real.tree is not None
+        assert [r.row_id for r in parsed_real.tree.rows] == ["ACTUAL"]
+
+        # 3. Verify step_tree behavior end-to-end on the vault
+        alone_id = f"FT-B7-ALONE-{idx}"
+        real_id = f"FT-B7-REAL-{idx}"
+        (vault / "wiki" / "trees" / f"alone_{name}.md").write_text(
+            "---\n"
+            f'title: "Alone {name}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Fenced list example only."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {alone_id}\n"
+            "---\n"
+            + example_md,
+            encoding="utf-8",
+        )
+        (vault / "wiki" / "trees" / f"real_{name}.md").write_text(
+            "---\n"
+            f'title: "Real {name}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Fenced list example followed by real tree."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {real_id}\n"
+            "---\n"
+            + combined_md,
+            encoding="utf-8",
+        )
+
+    for idx, (name, _) in enumerate(cases):
+        with pytest.raises(GraphQueryError) as exc_info:
+            step_tree(vault, f"FT-B7-ALONE-{idx}")
+        assert "invalid_tree" in str(exc_info.value)
+        assert "R1" not in str(exc_info.value)
+
+        res = step_tree(vault, f"FT-B7-REAL-{idx}")
+        assert res.exit_code == 0, f"{name} real step_tree failed"
+        assert res.payload["remaining_paths"] == 1
+        assert [row["id"] for row in res.payload["rows"]["items"]] == ["ACTUAL"]
+
+    assert cli_main(["graph", "step-tree", "FT-B7-ALONE-0", "--vault", str(vault)]) == 2
+
+    # Real marker outside code followed by a list-fenced table then a real table -> selects real table only
+    table_fenced_md = (
+        "<!-- octopus:tree -->\n\n"
+        "- ~~~markdown\n"
+        "  | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "  |---|---|---|---|---|---|---|\n"
+        "  | FAKE | Fake |  |  | 1 mm |  | PX-100 |\n"
+        "  ~~~\n\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| ACTUAL | Real |  |  | 2 mm |  | PX-100 |\n"
+    )
+    parsed_tbl = parse_domain_tree(_tree_page("wiki/trees/tbl_fence.md", table_fenced_md), schema, "fault_tree")
+    assert parsed_tbl.error is None and parsed_tbl.tree is not None
+    assert [r.row_id for r in parsed_tbl.tree.rows] == ["ACTUAL"]
