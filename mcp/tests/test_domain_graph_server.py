@@ -715,6 +715,118 @@ def test_fastmcp_step_tree_redacts_duplicate_row_id_and_ignores_indented_code_tr
         )
         _assert_bounded_error(err_b11_9)
 
+    # B12 (lazy list continuation) & B13 (list/blockquote/indented nested trees) under top-level-only contract
+    b12_example = (
+        "1. Read the sample\n"
+        "before proceeding.\n"
+        "2. ~~~markdown\n"
+        + "\n".join(f"   {ln}" for ln in b10_six_rows)
+        + "\n   ~~~\n"
+    )
+    b12_dup_example = b12_example.replace("| R2 |", "| R1 |")
+    b13_nested = (
+        "1. Diagnostics\n\n"
+        "   <!-- octopus:tree -->\n\n"
+        "   | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "   |---|---|---|---|---|---|---|---|\n"
+        "   | R1 | Wear | Race |  | 1 mm | hot | PX-100 | first |\n"
+        "    | R2 | Wear | Race |  | 2 mm | hot | PX-200 | second |\n"
+    )
+    blockquote_nested = (
+        "> <!-- octopus:tree -->\n"
+        "> | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "> |---|---|---|---|---|---|---|---|\n"
+        "> | R1 | Wear | Race |  | 1 mm | hot | PX-100 | quoted |\n"
+    )
+    for eid, fname, body in (
+        ("FT-B12-ALONE", "b12-alone.md", b12_example),
+        ("FT-B12-DUP-ALONE", "b12-dup-alone.md", b12_dup_example),
+        ("FT-B12-COMB", "b12-comb.md", b12_example + b10_real_tail),
+        ("FT-B12-DUP-COMB", "b12-dup-comb.md", b12_dup_example + b10_real_tail),
+        ("FT-B13-LIST", "b13-list.md", b13_nested),
+        ("FT-QUOTE-TREE", "quote-tree.md", blockquote_nested),
+    ):
+        (vault / "wiki" / "trees" / fname).write_text(
+            "---\n"
+            f'title: "{eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Round 4 MCP regression."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {eid}\n"
+            "---\n"
+            + body,
+            encoding="utf-8",
+        )
+
+    for eid in ("FT-B12-ALONE", "FT-B12-DUP-ALONE", "FT-B13-LIST", "FT-QUOTE-TREE"):
+        err_r4 = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": eid})
+        _assert_bounded_error(err_r4, forbidden="R1")
+
+    for eid in ("FT-B12-COMB", "FT-B12-DUP-COMB"):
+        ok_b12 = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": eid})
+        assert ok_b12.isError is False
+        p_b12 = _extract_payload(ok_b12)
+        assert p_b12["remaining_paths"] == 1
+        assert [row["id"] for row in p_b12["rows"]["items"]] == ["ACTUAL"]
+
+        ok_b12_px200 = _dispatch_call_tool(
+            "kb_graph_step_tree", {"vault": str(vault), "tree": eid, "scope": "PX-200"}
+        )
+        assert ok_b12_px200.isError is False
+        assert _extract_payload(ok_b12_px200)["remaining_paths"] == 0
+
+    # Refined Option C FastMCP cases: 2-space top-level fence with col-0 marker -> error;
+    # blockquote `> ~~~` fence and 4-space indented ``` before top-level tree -> only ACTUAL.
+    ind2_fence = (
+        "  ```markdown\n"
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| R1 | Wear | Race |  | 1 mm | hot | PX-100 | fake |\n"
+        "  ```\n"
+    )
+    quote_fence_real = (
+        "> ~~~markdown\n"
+        + "\n".join(f"> {ln}" for ln in b10_six_rows)
+        + "\n> ~~~\n"
+        + b10_real_tail
+    )
+    ind4_fence_real = (
+        "Example:\n\n"
+        "    ```markdown\n"
+        "    <!-- octopus:tree -->\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "    |---|---|---|---|---|---|---|---|\n"
+        "    | R1 | Wear | Race |  | 1 mm | hot | PX-100 | fake |\n"
+        + b10_real_tail
+    )
+    for eid, fname, body in (
+        ("FT-MCP-IND2-FENCE", "mcp-ind2-fence.md", ind2_fence),
+        ("FT-MCP-QUOTE-FENCE", "mcp-quote-fence.md", quote_fence_real),
+        ("FT-MCP-IND4-FENCE", "mcp-ind4-fence.md", ind4_fence_real),
+    ):
+        (vault / "wiki" / "trees" / fname).write_text(
+            "---\n"
+            f'title: "{eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Refined Option C MCP check."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {eid}\n"
+            "---\n"
+            + body,
+            encoding="utf-8",
+        )
+    err_ind2 = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-MCP-IND2-FENCE"})
+    _assert_bounded_error(err_ind2, forbidden="R1")
+    for eid in ("FT-MCP-QUOTE-FENCE", "FT-MCP-IND4-FENCE"):
+        ok_extra = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": eid})
+        assert ok_extra.isError is False
+        p_extra = _extract_payload(ok_extra)
+        assert p_extra["remaining_paths"] == 1
+        assert [row["id"] for row in p_extra["rows"]["items"]] == ["ACTUAL"]
+
     # Valid call immediately succeeds on the SAME server afterwards
     ok = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501"})
     assert ok.isError is False

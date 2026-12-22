@@ -162,24 +162,36 @@ def test_v2_trees_config_validation_rejects_invalid_definitions(
 def test_tree_recognition_respects_code_blocks_and_cell_escaping(tmp_path: Path):
     schema = _load_v2_example_schema(tmp_path)
 
-    # 1. Marker only inside fenced code block -> ignored (not a tree, no parse error)
-    only_fenced = _tree_page(
-        "wiki/fenced.md",
-        "```markdown\n<!-- octopus:tree -->\n| bad |\n|---|\n```\n",
-    )
-    res_fenced = parse_domain_tree(only_fenced, schema, "fault_tree")
-    assert res_fenced.has_marker is False
-    assert res_fenced.error is None
+    # 1. Marker inside top-level ``` or ~~~ fence -> ignored (not a tree, no parse error)
+    for fence_open, fence_close in (("```markdown", "```"), ("~~~markdown", "~~~")):
+        only_fenced = _tree_page(
+            "wiki/fenced.md",
+            f"{fence_open}\n<!-- octopus:tree -->\n| bad |\n|---|\n{fence_close}\n",
+        )
+        res_fenced = parse_domain_tree(only_fenced, schema, "fault_tree")
+        assert res_fenced.has_marker is False
+        assert res_fenced.error is None
 
-    # 2. Fake table inside fenced code block after marker is skipped; real table afterwards is parsed;
-    #    escaped pipes and pipes inside inline code spans do not split cells.
-    body = (
+    # 2. Non-blank content (such as a fenced code block) between marker and table -> DOMAIN_TREE_PARSE_ERROR
+    intervening = (
         "<!-- octopus:tree -->\n\n"
         "```markdown\n"
         "| Fake |\n"
         "|---|\n"
         "| bad |\n"
         "```\n\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R1 | Seal |  |  | 1 mm | hot | PX-100 |\n"
+    )
+    res_intervening = parse_domain_tree(_tree_page("wiki/intervening.md", intervening), schema, "fault_tree")
+    assert res_intervening.has_marker is True
+    assert res_intervening.tree is None
+    assert res_intervening.error == "tree table must directly follow the marker"
+
+    # 3. Direct top-level table after marker: escaped pipes and pipes inside inline code spans do not split cells.
+    body = (
+        "<!-- octopus:tree -->\n\n"
         "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
         "|---|---|---|---|---|---|---|\n"
         "| R1 | `a|b` cause | sub \\| detail |  | `<= 1|2` mm | cond \\| 1 | PX-100 |\n"
@@ -530,7 +542,7 @@ def test_indented_markdown_code_blocks_excluded_from_tree_recognition_and_tables
     res_tab = parse_domain_tree(_tree_page("wiki/tab_alone.md", tab_alone), schema, "fault_tree")
     assert res_tab.has_marker is False
 
-    # 2. Indented example BEFORE a real tree -> indented example ignored, real tree parsed!
+    # 2. Indented example BEFORE a real top-level tree -> indented example ignored, real tree parsed!
     indented_before_real = (
         "Example syntax:\n\n"
         "    <!-- octopus:tree -->\n\n"
@@ -539,9 +551,6 @@ def test_indented_markdown_code_blocks_excluded_from_tree_recognition_and_tables
         "    | EX1 | FakeCause |  |  | fake |  | PX-100 |\n\n"
         "Real diagnostic tree:\n\n"
         "<!-- octopus:tree -->\n\n"
-        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
-        "    |---|---|---|---|---|---|---|\n"
-        "    | EX2 | AlsoIndented |  |  | fake2 |  | PX-100 |\n\n"
         "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
         "|---|---|---|---|---|---|---|\n"
         "| REAL1 | Bearing Wear |  |  | <= 0.05 mm | hot | PX-100 |\n"
@@ -555,6 +564,22 @@ def test_indented_markdown_code_blocks_excluded_from_tree_recognition_and_tables
     assert res_real.error is None
     assert res_real.tree is not None
     assert [r.row_id for r in res_real.tree.rows] == ["REAL1"]
+
+    # 3. Indented table directly after a qualifying top-level marker -> DOMAIN_TREE_PARSE_ERROR
+    indented_after_marker = (
+        "<!-- octopus:tree -->\n\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "    |---|---|---|---|---|---|---|\n"
+        "    | EX2 | AlsoIndented |  |  | fake2 |  | PX-100 |\n"
+    )
+    res_bad = parse_domain_tree(
+        _tree_page("wiki/indented_after_marker.md", indented_after_marker),
+        schema,
+        "fault_tree",
+    )
+    assert res_bad.has_marker is True
+    assert res_bad.tree is None
+    assert res_bad.error == "tree table must directly follow the marker"
 
 
 def test_empty_standard_ratio_exact_integer_comparison_and_separator_cell_limit(tmp_path: Path):
@@ -741,7 +766,7 @@ def test_container_fenced_code_blocks_in_lists_excluded_from_trees_and_step_tree
 
     assert cli_main(["graph", "step-tree", "FT-B7-ALONE-0", "--vault", str(vault)]) == 2
 
-    # Real marker outside code followed by a list-fenced table then a real table -> selects real table only
+    # Non-blank list-fenced block between a qualifying marker and table -> DOMAIN_TREE_PARSE_ERROR
     table_fenced_md = (
         "<!-- octopus:tree -->\n\n"
         "- ~~~markdown\n"
@@ -754,8 +779,9 @@ def test_container_fenced_code_blocks_in_lists_excluded_from_trees_and_step_tree
         "| ACTUAL | Real |  |  | 2 mm |  | PX-100 |\n"
     )
     parsed_tbl = parse_domain_tree(_tree_page("wiki/trees/tbl_fence.md", table_fenced_md), schema, "fault_tree")
-    assert parsed_tbl.error is None and parsed_tbl.tree is not None
-    assert [r.row_id for r in parsed_tbl.tree.rows] == ["ACTUAL"]
+    assert parsed_tbl.has_marker is True
+    assert parsed_tbl.tree is None
+    assert parsed_tbl.error == "tree table must directly follow the marker"
 
 
 def test_b10_ordered_list_fence_after_setext_heading_refdef_and_blocks(tmp_path: Path, capsys):
@@ -962,3 +988,308 @@ def test_b11_escaped_backticks_do_not_merge_columns_and_preserve_inline_code_pip
     assert cli_main(["graph", "step-tree", "FT-B11-INLINE", "--vault", str(vault), "--scope", "PX-200", "--json"]) == 0
     out_in_200 = json.loads(capsys.readouterr().out)
     assert [r["id"] for r in out_in_200["rows"]["items"]] == ["R2"]
+
+
+def test_top_level_tree_contract_b12_b13_html_blocks_fail_loud_and_newlines(tmp_path: Path, capsys):
+    """Round-4 top-level recognition contract: B12, B13, list/quote/indented exclusions, HTML blocks, fail-loud, CRLF/CR."""
+    schema = _load_v2_example_schema(tmp_path)
+
+    six_rows = [
+        "<!-- octopus:tree -->",
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |",
+        "|---|---|---|---|---|---|---|---|",
+        "| R1 | Seal | Face |  | <= 1 mm | hot | PX-100 | n1 |",
+        "| R2 | Seal | Ring |  | <= 2 mm | hot | PX-200 | n2 |",
+        "| R3 | Bearing | Race |  | <= 0.1 mm | cold |  | n3 |",
+        "| R4 | Shaft | Bend |  | <= 0.2 mm | run | PX-200 | n4 |",
+        "| R5 | Impeller | Wear |  | <= 0.5 mm | run | PX-100 | n5 |",
+        "| R6 | Housing | Crack |  | none | run |  | n6 |",
+    ]
+    genuine_actual = (
+        "\n<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| ACTUAL | Genuine Cause | Check |  | <= 0.05 mm | run | PX-100 | real |\n"
+    )
+
+    # 1. Non-top-level markers/tables (list items, blockquotes, 1-3 spaces, 4+ spaces, tab, B13) -> no tree, no lint finding
+    non_top_level_cases = [
+        ("indent_1", " <!-- octopus:tree -->\n | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n |---|---|---|---|---|---|---|\n | R1 | A |  |  | 1 |  | PX-100 |\n"),
+        ("indent_2", "  <!-- octopus:tree -->\n  | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n  |---|---|---|---|---|---|---|\n  | R1 | A |  |  | 1 |  | PX-100 |\n"),
+        ("indent_3", "   <!-- octopus:tree -->\n   | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n   |---|---|---|---|---|---|---|\n   | R1 | A |  |  | 1 |  | PX-100 |\n"),
+        ("indent_4", "    <!-- octopus:tree -->\n    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n    |---|---|---|---|---|---|---|\n    | R1 | A |  |  | 1 |  | PX-100 |\n"),
+        ("indent_tab", "\t<!-- octopus:tree -->\n\t| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n\t|---|---|---|---|---|---|---|\n\t| R1 | A |  |  | 1 |  | PX-100 |\n"),
+        ("blockquote", "> <!-- octopus:tree -->\n> | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n> |---|---|---|---|---|---|---|\n> | R1 | A |  |  | 1 |  | PX-100 |\n"),
+        ("bullet_inline", "- <!-- octopus:tree -->\n  | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n  |---|---|---|---|---|---|---|\n  | R1 | A |  |  | 1 |  | PX-100 |\n"),
+        (
+            "b13_list_3space_mixed_4space",
+            "1. Diagnostics\n\n"
+            "   <!-- octopus:tree -->\n\n"
+            "   | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Extra Notes |\n"
+            "   |---|---|---|---|---|---|---|---|\n"
+            "   | R1 | Wear | Race | | 1 mm | hot | PX-100 | first |\n"
+            "    | R1 | Wear | Race | | 2 mm | hot | PX-200 | dup |\n",
+        ),
+        (
+            "b13_list_10_4space",
+            "10. Diagnostics\n\n"
+            "    <!-- octopus:tree -->\n\n"
+            "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "    |---|---|---|---|---|---|---|\n"
+            "    | R1 | Wear | Race | | 1 mm | hot | PX-100 |\n",
+        ),
+    ]
+    for name, body in non_top_level_cases:
+        p = _tree_page(f"wiki/non_top_{name}.md", body)
+        parsed = parse_domain_tree(p, schema, "fault_tree")
+        assert parsed.has_marker is False, f"{name} unexpectedly recognized as tree"
+        assert parsed.tree is None and parsed.error is None
+        assert [f for f in lint_domain_pages([p], build_domain_index([p], schema)) if f.code.startswith("DOMAIN_TREE_")] == []
+
+    # 2. Top-level HTML blocks types 1-5 (<!-- -->, <pre>, <script>, <style>, <textarea>, <? ?>, <!X >, <![CDATA[ ]]>) -> ignored
+    html_block_cases = [
+        ("html_comment", "<!--\n<!-- octopus:tree -->\n| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n|---|---|---|---|---|---|---|\n| R1 | A |  |  | 1 |  | PX-100 |\n-->\n"),
+        ("pre_block", "<pre>\n\n<!-- octopus:tree -->\n| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n|---|---|---|---|---|---|---|\n| R1 | A |  |  | 1 |  | PX-100 |\n</pre>\n"),
+        ("script_block", "<script>\n<!-- octopus:tree -->\n</script>\n"),
+        ("style_block", "<style>\n<!-- octopus:tree -->\n</style>\n"),
+        ("textarea_block", "<textarea>\n<!-- octopus:tree -->\n</textarea>\n"),
+        ("pi_block", "<?xml\n\n<!-- octopus:tree -->\n?>\n"),
+        ("decl_block", "<!DOCTYPE\n\n<!-- octopus:tree -->\n>\n"),
+        ("cdata_block", "<![CDATA[\n\n<!-- octopus:tree -->\n]]>\n"),
+    ]
+    for name, body in html_block_cases:
+        p = _tree_page(f"wiki/html_{name}.md", body)
+        parsed = parse_domain_tree(p, schema, "fault_tree")
+        assert parsed.has_marker is False, f"{name} leaked marker from HTML block"
+        # Same HTML block followed by a blank line + real tree -> parses ONLY ACTUAL
+        parsed_after = parse_domain_tree(_tree_page(f"wiki/html_after_{name}.md", body + genuine_actual), schema, "fault_tree")
+        assert parsed_after.has_marker is True and parsed_after.error is None and parsed_after.tree is not None
+        assert [r.row_id for r in parsed_after.tree.rows] == ["ACTUAL"]
+
+    # 3. Marker not preceded by a blank line -> not a marker; later qualifying marker counts; trailing spaces/tabs allowed
+    no_blank_above = (
+        "Paragraph directly above.\n"
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| FAKE | A |  |  | 1 |  | PX-100 |\n"
+    )
+    assert parse_domain_tree(_tree_page("wiki/no_blank.md", no_blank_above), schema, "fault_tree").has_marker is False
+    with_later_qualifying = (
+        no_blank_above
+        + "\n<!-- octopus:tree -->   \t \n"
+        + "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        + "|---|---|---|---|---|---|---|\n"
+        + "| ACTUAL | Real |  |  | 2 |  | PX-100 |\n"
+    )
+    res_later = parse_domain_tree(_tree_page("wiki/later_marker.md", with_later_qualifying), schema, "fault_tree")
+    assert res_later.error is None and res_later.tree is not None
+    assert [r.row_id for r in res_later.tree.rows] == ["ACTUAL"]
+
+    # 4. Text between marker & table, row without leading |, row with leading space -> DOMAIN_TREE_PARSE_ERROR; blank line ends cleanly
+    fail_loud_cases = [
+        (
+            "text_between_marker_and_table",
+            "<!-- octopus:tree -->\n\nIntro paragraph before table.\n\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | A |  |  | 1 |  | PX-100 |\n",
+            "tree table must directly follow the marker",
+        ),
+        (
+            "row_with_leading_space",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | A |  |  | 1 |  | PX-100 |\n"
+            " | R2 | B |  |  | 2 |  | PX-200 |\n",
+            "column 0",
+        ),
+        (
+            "row_without_leading_pipe",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | A |  |  | 1 |  | PX-100 |\n"
+            "R2 | B |  |  | 2 |  | PX-200 |\n",
+            "column 0",
+        ),
+        (
+            "prose_without_blank_line_after_table",
+            "<!-- octopus:tree -->\n"
+            "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| R1 | A |  |  | 1 |  | PX-100 |\n"
+            "Trailing note without blank line.\n",
+            "column 0",
+        ),
+    ]
+    for name, body, expected_msg in fail_loud_cases:
+        p = _tree_page(f"wiki/fail_{name}.md", body)
+        res = parse_domain_tree(p, schema, "fault_tree")
+        assert res.has_marker is True and res.tree is None and res.error is not None
+        assert expected_msg in res.error
+        lint_f = [f for f in lint_domain_pages([p], build_domain_index([p], schema)) if f.code.startswith("DOMAIN_TREE_")]
+        assert len(lint_f) == 1 and lint_f[0].code == "DOMAIN_TREE_PARSE_ERROR"
+
+    # Blank line cleanly ends table before prose or another table
+    blank_terminated = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R1 | A |  |  | 1 |  | PX-100 |\n\n"
+        "Following prose after blank line.\n"
+    )
+    res_term = parse_domain_tree(_tree_page("wiki/blank_end.md", blank_terminated), schema, "fault_tree")
+    assert res_term.error is None and res_term.tree is not None
+    assert [r.row_id for r in res_term.tree.rows] == ["R1"]
+
+    # 5. CRLF and CR-only bodies parse identically
+    for label, nl in (("crlf", "\r\n"), ("cr_only", "\r")):
+        nl_body = (
+            f"Intro.{nl}{nl}"
+            f"<!-- octopus:tree -->{nl}{nl}"
+            f"| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |{nl}"
+            f"|---|---|---|---|---|---|---|{nl}"
+            f"| R1 | Bearing | Race |  | <= 1 mm | hot | PX-100 |{nl}{nl}"
+            f"Footer note.{nl}"
+        )
+        res_nl = parse_domain_tree(_tree_page(f"wiki/{label}.md", nl_body), schema, "fault_tree")
+        assert res_nl.error is None and res_nl.tree is not None, f"{label} failed"
+        assert [r.row_id for r in res_nl.tree.rows] == ["R1"]
+
+    # 6. B12 lazy list continuation (including duplicate row IDs inside example) + B13 CLI end-to-end
+    b12_example = (
+        "1. Read the sample\n"
+        "before proceeding.\n"
+        "2. ~~~markdown\n"
+        + "\n".join(f"   {ln}" for ln in six_rows)
+        + "\n   ~~~\n"
+    )
+    b12_dup_example = b12_example.replace("| R2 |", "| R1 |")
+
+    vault = tmp_path / "r4_vault"
+    shutil.copytree(DOMAIN_VAULT, vault)
+    shutil.copy2(EXAMPLE_V2, vault / ".octopus-kb" / "domain-schema.yaml")
+    (vault / "wiki" / "trees").mkdir(parents=True, exist_ok=True)
+    for eid, fname, body in (
+        ("FT-B12-ALONE", "b12_alone.md", b12_example),
+        ("FT-B12-DUP-ALONE", "b12_dup_alone.md", b12_dup_example),
+        ("FT-B12-COMB", "b12_comb.md", b12_example + genuine_actual),
+        ("FT-B12-DUP-COMB", "b12_dup_comb.md", b12_dup_example + genuine_actual),
+        ("FT-B13-LIST", "b13_list.md", non_top_level_cases[-2][1]),
+        ("FT-QUOTE-LIST", "quote_tree.md", non_top_level_cases[5][1]),
+    ):
+        (vault / "wiki" / "trees" / fname).write_text(
+            "---\n"
+            f'title: "{eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Round 4 regression."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {eid}\n"
+            "---\n"
+            + body,
+            encoding="utf-8",
+        )
+
+    # Standalone B12 (with or without dup IDs), B13 list-nested, and blockquote -> CLI exit 2, zero tree lint findings
+    for eid in ("FT-B12-ALONE", "FT-B12-DUP-ALONE", "FT-B13-LIST", "FT-QUOTE-LIST"):
+        rc = cli_main(["graph", "step-tree", eid, "--vault", str(vault), "--json"])
+        capsys.readouterr()
+        assert rc == 2, f"{eid} expected exit 2"
+
+    # Combined B12 (including dup IDs inside the list-fenced example) -> ONLY ACTUAL; scope PX-200 -> 0 paths
+    for eid in ("FT-B12-COMB", "FT-B12-DUP-COMB"):
+        assert cli_main(["graph", "step-tree", eid, "--vault", str(vault), "--json"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["remaining_paths"] == 1
+        assert [r["id"] for r in out["rows"]["items"]] == ["ACTUAL"]
+
+        assert cli_main(["graph", "step-tree", eid, "--vault", str(vault), "--scope", "PX-200", "--json"]) == 0
+        out_200 = json.loads(capsys.readouterr().out)
+        assert out_200["remaining_paths"] == 0
+
+    # Domain lint emits ZERO tree findings on any of these pages
+    rc_lint = cli_main(["lint", str(vault), "--domain-only", "--json"])
+    lint_data = json.loads(capsys.readouterr().out)
+    assert rc_lint == 0 or not any(f["code"].startswith("DOMAIN_TREE_") for f in lint_data["findings"])
+    assert not any(f["code"].startswith("DOMAIN_TREE_") for f in lint_data["findings"])
+
+    # 7. Refined Option C extra regressions:
+    #    - top-level ``` fence indented 2 spaces containing a column-0 marker+table -> no tree
+    #    - `> ~~~` fence with `>`-prefixed example lines followed by a top-level tree -> only the real tree
+    #    - 4-space indented code containing a ``` line followed by a top-level tree -> the real tree
+    indented2_fence_col0_marker = (
+        "  ```markdown\n"
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| FAKE | Seal |  |  | 1 mm |  | PX-100 |\n"
+        "  ```\n"
+    )
+    res_ind2 = parse_domain_tree(
+        _tree_page("wiki/indented2_fence.md", indented2_fence_col0_marker),
+        schema,
+        "fault_tree",
+    )
+    assert res_ind2.has_marker is False and res_ind2.tree is None and res_ind2.error is None
+
+    quote_fence_before_real = (
+        "> ~~~markdown\n"
+        + "\n".join(f"> {ln}" for ln in six_rows)
+        + "\n> ~~~\n"
+        + genuine_actual
+    )
+    res_quote_fence = parse_domain_tree(
+        _tree_page("wiki/quote_fence_real.md", quote_fence_before_real),
+        schema,
+        "fault_tree",
+    )
+    assert res_quote_fence.error is None and res_quote_fence.tree is not None
+    assert [r.row_id for r in res_quote_fence.tree.rows] == ["ACTUAL"]
+
+    # Even if a blockquote fence or 4-space indented code block has an unclosed fence line,
+    # the first column-0 non-`>` line ends the nested fence and the genuine top-level tree is parsed!
+    indented4_fence_before_real = (
+        "Indented code example:\n\n"
+        "    ```markdown\n"
+        "    <!-- octopus:tree -->\n"
+        "    | ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope |\n"
+        "    |---|---|---|---|---|---|---|\n"
+        "    | FAKE | Seal |  |  | 1 mm |  | PX-100 |\n"
+        + genuine_actual
+    )
+    res_ind4_fence = parse_domain_tree(
+        _tree_page("wiki/indented4_fence_real.md", indented4_fence_before_real),
+        schema,
+        "fault_tree",
+    )
+    assert res_ind4_fence.error is None and res_ind4_fence.tree is not None
+    assert [r.row_id for r in res_ind4_fence.tree.rows] == ["ACTUAL"]
+
+    # CLI verification of those three extra cases
+    for eid, fname, body in (
+        ("FT-IND2-FENCE", "ind2_fence.md", indented2_fence_col0_marker),
+        ("FT-QUOTE-FENCE-REAL", "quote_fence_real.md", quote_fence_before_real),
+        ("FT-IND4-FENCE-REAL", "ind4_fence_real.md", indented4_fence_before_real),
+    ):
+        (vault / "wiki" / "trees" / fname).write_text(
+            "---\n"
+            f'title: "{eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "Refined Option C regression."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {eid}\n"
+            "---\n"
+            + body,
+            encoding="utf-8",
+        )
+    assert cli_main(["graph", "step-tree", "FT-IND2-FENCE", "--vault", str(vault), "--json"]) == 2
+    capsys.readouterr()
+    for eid in ("FT-QUOTE-FENCE-REAL", "FT-IND4-FENCE-REAL"):
+        assert cli_main(["graph", "step-tree", eid, "--vault", str(vault), "--json"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["remaining_paths"] == 1
+        assert [r["id"] for r in out["rows"]["items"]] == ["ACTUAL"]

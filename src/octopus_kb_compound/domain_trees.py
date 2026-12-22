@@ -108,128 +108,77 @@ def _is_separator_row(cells: list[str]) -> bool:
     return bool(cells) and all(bool(_SEP_CELL_RE.fullmatch(cell)) for cell in cells)
 
 
-def _indent_width(line: str) -> int:
-    """Compute CommonMark leading indentation width (tabs expand to 4-column stops)."""
-    width = 0
-    for ch in line:
-        if ch == " ":
-            width += 1
-        elif ch == "\t":
-            width += 4 - (width % 4)
-        else:
-            break
-    return width
+_HTML_TYPE1_OPEN_RE = re.compile(
+    r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)",
+    re.IGNORECASE,
+)
+_HTML_TYPE1_CLOSE_RE = re.compile(
+    r"</(?:pre|script|style|textarea)>",
+    re.IGNORECASE,
+)
 
 
-def _consume_whitespace_cols(
-    line: str,
-    pos: int,
-    col: int,
-    rem: int,
-    limit: int | None = None,
-) -> tuple[int, int, int, int]:
-    """Consume up to ``limit`` visual columns of spaces/tabs (4-column tab stops)."""
-    consumed = 0
+def _leading_spaces_0_to_3(line: str) -> str | None:
+    """Strip 0-3 leading ASCII spaces; return ``None`` if indented >=4 spaces or by a tab."""
+    spaces = 0
+    while spaces < len(line) and line[spaces] == " ":
+        spaces += 1
+        if spaces > 3:
+            return None
+    if spaces < len(line) and line[spaces] == "\t":
+        return None
+    return line[spaces:]
+
+
+def _strip_quote_prefix(line: str) -> str:
+    """Strip leading spaces/tabs and any run of blockquote ``>`` markers."""
+    pos = 0
     length = len(line)
-    while limit is None or consumed < limit:
-        if rem > 0:
-            take = rem if limit is None else min(rem, limit - consumed)
-            rem -= take
-            col += take
-            consumed += take
+    while pos < length:
+        while pos < length and line[pos] in (" ", "\t"):
+            pos += 1
+        if pos < length and line[pos] == ">":
+            pos += 1
             continue
+        break
+    return line[pos:]
+
+
+def _strip_nested_prefixes(line: str) -> str:
+    """Strip leading whitespace and any run of ``>`` and list markers (``-``/``+``/``*``/``1.``/``1)``)."""
+    pos = 0
+    length = len(line)
+    while pos < length:
+        while pos < length and line[pos] in (" ", "\t"):
+            pos += 1
         if pos >= length:
             break
         ch = line[pos]
-        if ch == " ":
+        if ch == ">":
             pos += 1
-            col += 1
-            consumed += 1
-        elif ch == "\t":
-            tab_w = 4 - (col % 4)
-            pos += 1
-            if limit is None or consumed + tab_w <= limit:
-                col += tab_w
-                consumed += tab_w
-            else:
-                take = limit - consumed
-                col += take
-                consumed += take
-                rem = tab_w - take
-        else:
-            break
-    return consumed, pos, col, rem
+            continue
+        if ch in ("-", "+", "*") and pos + 1 < length and line[pos + 1] in (" ", "\t"):
+            pos += 2
+            continue
+        if ch.isascii() and ch.isdigit():
+            d_end = pos
+            while d_end < length and line[d_end].isascii() and line[d_end].isdigit():
+                d_end += 1
+            if (
+                1 <= (d_end - pos) <= 9
+                and d_end + 1 < length
+                and line[d_end] in (".", ")")
+                and line[d_end + 1] in (" ", "\t")
+            ):
+                pos = d_end + 2
+                continue
+        break
+    return line[pos:]
 
 
-def _is_thematic_break(text: str) -> bool:
-    stripped = text.strip(" \t")
-    if len(stripped) < 3 or stripped[0] not in ("-", "*", "_"):
-        return False
-    marker = stripped[0]
-    count = 0
-    for ch in stripped:
-        if ch == marker:
-            count += 1
-        elif ch not in (" ", "\t"):
-            return False
-    return count >= 3
-
-
-def _parse_list_marker(
-    line: str,
-    pos: int,
-    col: int,
-    lead: int,
-    *,
-    in_paragraph: bool,
-) -> tuple[int, int, int, int] | None:
-    """Parse a CommonMark bullet or ordered list marker at ``line[pos:]``.
-
-    Returns ``(required_indent, next_pos, next_col, next_rem)`` or ``None``.
-    """
-    length = len(line)
-    if pos >= length:
-        return None
-    ch = line[pos]
-    ordered_num: int | None = None
-    if ch in ("-", "*", "+"):
-        marker_width = 1
-        after_pos = pos + 1
-    elif ch.isascii() and ch.isdigit():
-        d_end = pos
-        while d_end < length and line[d_end].isascii() and line[d_end].isdigit():
-            d_end += 1
-        digits_len = d_end - pos
-        if not (1 <= digits_len <= 9) or d_end >= length or line[d_end] not in (".", ")"):
-            return None
-        ordered_num = int(line[pos:d_end])
-        marker_width = digits_len + 1
-        after_pos = d_end + 1
-    else:
-        return None
-
-    if after_pos < length and line[after_pos] not in (" ", "\t"):
-        return None
-
-    after_col = col + marker_width
-    after_spaces, content_pos, content_col, content_rem = _consume_whitespace_cols(
-        line, after_pos, after_col, 0
-    )
-    if content_pos >= length:
-        if in_paragraph:
-            return None
-        return lead + marker_width + 1, content_pos, content_col, content_rem
-
-    if ordered_num is not None and in_paragraph and ordered_num != 1:
-        return None
-
-    if after_spaces >= 5:
-        _, next_pos, next_col, next_rem = _consume_whitespace_cols(
-            line, after_pos, after_col, 0, limit=1
-        )
-        return lead + marker_width + 1, next_pos, next_col, next_rem
-
-    return lead + marker_width + after_spaces, content_pos, content_col, content_rem
+def _is_col0_non_quote(line: str) -> bool:
+    """Return True if ``line`` is non-blank, starts at column 0, and does not begin with ``>``."""
+    return bool(line) and line[0] not in (" ", "\t", ">")
 
 
 def _parse_opening_fence(text: str) -> tuple[str, int] | None:
@@ -256,45 +205,8 @@ def _is_closing_fence(text: str, fence_char: str, fence_len: int) -> bool:
     return text[run:].strip(" \t") == ""
 
 
-_HTML_TYPE1_OPEN_RE = re.compile(
-    r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)",
-    re.IGNORECASE,
-)
-_HTML_TYPE1_CLOSE_RE = re.compile(
-    r"</(?:pre|script|style|textarea)>",
-    re.IGNORECASE,
-)
-_HTML_TYPE6_OPEN_RE = re.compile(
-    r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|"
-    r"col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|"
-    r"footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|"
-    r"link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|"
-    r"section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)"
-    r"(?:[ \t>]|/>|$)",
-    re.IGNORECASE,
-)
-
-
-def _is_setext_underline(text: str) -> bool:
-    """Return True if ``text`` is a CommonMark Setext heading underline (1+ ``=`` or 1+ ``-``)."""
-    stripped = text.rstrip(" \t")
-    if not stripped:
-        return False
-    ch = stripped[0]
-    return ch in ("=", "-") and all(c == ch for c in stripped)
-
-
-def _is_atx_heading(text: str) -> bool:
-    if not text.startswith("#"):
-        return False
-    hashes = 0
-    while hashes < len(text) and text[hashes] == "#":
-        hashes += 1
-    return 1 <= hashes <= 6 and (hashes == len(text) or text[hashes] in (" ", "\t"))
-
-
 def _html_block_start(text: str) -> tuple[str, bool] | None:
-    """Detect CommonMark HTML block types 1-6 (interrupting paragraphs).
+    """Detect CommonMark HTML block types 1-5.
 
     Returns ``(end_kind, closed_on_same_line)`` or ``None``.
     """
@@ -308,8 +220,6 @@ def _html_block_start(text: str) -> tuple[str, bool] | None:
         return ">", ">" in text
     if text.startswith("<![CDATA["):
         return "]]>", "]]>" in text
-    if _HTML_TYPE6_OPEN_RE.match(text):
-        return "blank", True
     return None
 
 
@@ -319,369 +229,99 @@ def _html_block_ends(text: str, end_kind: str) -> bool:
     return end_kind in text
 
 
-def _match_containers(
-    line: str,
-    containers: list[tuple[str, int]],
-) -> tuple[int, int, int, int]:
-    """Match active containers from outermost to innermost on ``line``.
+def _top_level_excluded_lines(raw_lines: list[str]) -> set[int]:
+    """Identify lines inside fenced code blocks or HTML blocks (CommonMark types 1-5).
 
-    Returns ``(matched_depth, pos, col, rem)``.
+    Tracks two block kinds without container, indented-code, setext, reference-definition,
+    lazy-continuation, or paragraph-interruption state:
+    1. Top-level fence / HTML block (types 1-5): opened with 0-3 leading spaces and no prefix;
+       closed by a matching 0-3 space closing fence (or HTML end condition) or end of body.
+       Column-0 lines inside a top-level block are excluded.
+    2. Nested fence / HTML block (types 1-5): opened after stripping leading whitespace and any
+       run of ``>`` and list markers (``-``, ``+``, ``*``, ``1.``, ``1)``), when not a top-level
+       opener (e.g. ``- ~~~``, ``2. ~~~markdown``, ``> ```py``, or 4+ space indented fences).
+       Closed by a matching closer after stripping leading whitespace and ``>`` markers, or by
+       the first non-blank column-0 line not starting with ``>`` (which is NOT excluded and is
+       processed normally).
+
+    Known accepted limitations:
+    - A fence line indented 1-3 spaces without a prefix that CommonMark would assign to a list
+      item is treated as a top-level fence.
+    - List/quote nested fences and HTML blocks end at the first column-0 line not starting with
+      ``>``.
     """
-    pos = 0
-    col = 0
-    rem = 0
-    matched_depth = 0
-    for kind, req_indent in containers:
-        if kind == "quote":
-            lead, p1, c1, _ = _consume_whitespace_cols(line, pos, col, rem)
-            if lead <= 3 and p1 < len(line) and line[p1] == ">":
-                pos = p1 + 1
-                col = c1 + 1
-                rem = 0
-                _, pos, col, rem = _consume_whitespace_cols(line, pos, col, rem, limit=1)
-                matched_depth += 1
-                continue
-            break
-
-        # kind == "list"
-        if line[pos:].strip(" \t") == "":
-            matched_depth += 1
-            continue
-        consumed, p1, c1, r1 = _consume_whitespace_cols(
-            line, pos, col, rem, limit=req_indent
-        )
-        if consumed >= req_indent:
-            pos, col, rem = p1, c1, r1
-            matched_depth += 1
-            continue
-        break
-    return matched_depth, pos, col, rem
-
-
-def _try_parse_link_ref_def(candidate_lines: list[str]) -> int:
-    """Parse a CommonMark §4.7 link reference definition starting at ``candidate_lines[0]``.
-
-    Returns the number of consumed lines (>= 1) if valid, else ``0``.
-    """
-    if not candidate_lines or not candidate_lines[0].startswith("["):
-        return 0
-
-    num_lines = len(candidate_lines)
-    li = 0
-    pos = 1
-    cur = candidate_lines[0]
-    label_chars = 0
-    has_non_ws = False
-
-    # 1. Link label: [ ... ] (1..999 chars, >=1 non-whitespace, no unescaped '[' or ']')
-    while True:
-        if pos >= len(cur):
-            li += 1
-            pos = 0
-            label_chars += 1
-            if li >= num_lines or label_chars > 999:
-                return 0
-            cur = candidate_lines[li]
-            continue
-        ch = cur[pos]
-        if ch == "\\" and pos + 1 < len(cur):
-            label_chars += 2
-            has_non_ws = True
-            pos += 2
-            if label_chars > 999:
-                return 0
-            continue
-        if ch == "[":
-            return 0
-        if ch == "]":
-            if not has_non_ws:
-                return 0
-            pos += 1
-            break
-        if ch not in (" ", "\t"):
-            has_non_ws = True
-        label_chars += 1
-        pos += 1
-        if label_chars > 999:
-            return 0
-
-    # Must be immediately followed by ':'
-    if pos >= len(cur) or cur[pos] != ":":
-        return 0
-    pos += 1
-
-    # 2. Optional spaces/tabs and up to one newline before destination
-    while pos < len(cur) and cur[pos] in (" ", "\t"):
-        pos += 1
-    if pos >= len(cur):
-        li += 1
-        if li >= num_lines:
-            return 0
-        cur = candidate_lines[li]
-        pos = 0
-        while pos < len(cur) and cur[pos] in (" ", "\t"):
-            pos += 1
-        if pos >= len(cur):
-            return 0
-
-    # 3. Link destination: <...> or bare non-whitespace with balanced parentheses
-    if cur[pos] == "<":
-        pos += 1
-        closed = False
-        while pos < len(cur):
-            ch = cur[pos]
-            if ch == "\\" and pos + 1 < len(cur):
-                pos += 2
-                continue
-            if ch == "<":
-                return 0
-            if ch == ">":
-                pos += 1
-                closed = True
-                break
-            pos += 1
-        if not closed:
-            return 0
-    else:
-        dest_start = pos
-        parens = 0
-        while pos < len(cur):
-            ch = cur[pos]
-            if ch in (" ", "\t") or ord(ch) < 0x20 or ord(ch) == 0x7F:
-                break
-            if ch == "\\" and pos + 1 < len(cur):
-                pos += 2
-                continue
-            if ch == "(":
-                parens += 1
-                if parens > 32:
-                    return 0
-            elif ch == ")":
-                if parens == 0:
-                    return 0
-                parens -= 1
-            pos += 1
-        if pos == dest_start or parens != 0:
-            return 0
-
-    dest_end = pos
-    while pos < len(cur) and cur[pos] in (" ", "\t"):
-        pos += 1
-    ws_after = pos - dest_end
-    at_eol = pos >= len(cur)
-
-    def _parse_title(t_li: int, t_pos: int) -> int | None:
-        t_cur = candidate_lines[t_li]
-        if t_pos >= len(t_cur):
-            return None
-        open_ch = t_cur[t_pos]
-        if open_ch == '"':
-            close_ch = '"'
-        elif open_ch == "'":
-            close_ch = "'"
-        elif open_ch == "(":
-            close_ch = ")"
-        else:
-            return None
-        t_pos += 1
-        while True:
-            if t_pos >= len(t_cur):
-                t_li += 1
-                if t_li >= num_lines:
-                    return None
-                t_cur = candidate_lines[t_li]
-                t_pos = 0
-                continue
-            ch = t_cur[t_pos]
-            if ch == "\\" and t_pos + 1 < len(t_cur):
-                t_pos += 2
-                continue
-            if open_ch == "(" and ch == "(":
-                return None
-            if ch == close_ch:
-                t_pos += 1
-                if t_cur[t_pos:].strip(" \t") == "":
-                    return t_li
-                return None
-            t_pos += 1
-
-    # 4. Optional link title
-    if not at_eol:
-        if ws_after == 0:
-            return 0
-        title_end = _parse_title(li, pos)
-        if title_end is None:
-            return 0
-        return title_end + 1
-
-    if li + 1 < num_lines:
-        next_cur = candidate_lines[li + 1]
-        next_pos = 0
-        while next_pos < len(next_cur) and next_cur[next_pos] in (" ", "\t"):
-            next_pos += 1
-        title_end = _parse_title(li + 1, next_pos)
-        if title_end is not None:
-            return title_end + 1
-    return li + 1
-
-
-def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
-    """Identify line indices inside CommonMark fenced (container-aware) or indented code blocks.
-
-    Tracks nested blockquote and bullet/ordered list containers plus CommonMark paragraph
-    termination (Setext headings, link reference definitions, ATX headings, thematic breaks,
-    HTML blocks, and blank lines) so fenced code blocks opened on list-item lines (e.g.
-    ``- ~~~markdown``, ``1. ~~~markdown``, ``2. ~~~markdown``, ``- `````) or inside list
-    continuations are excluded without altering Phase 1's ``links.py``.
-    """
-    code_lines: set[int] = set()
-    containers: list[tuple[str, int]] = []
-    fence: tuple[str, int, int] | None = None  # (char, length, container_depth)
-    html_block: tuple[str, int] | None = None  # (end_kind, container_depth)
-    in_indented_code = False
-    in_paragraph = False
-    skip_until = -1
+    excluded: set[int] = set()
+    fence: tuple[str, int, bool] | None = None  # (char, length, is_top_level)
+    html_block: tuple[str, bool] | None = None  # (end_kind, is_top_level)
 
     for idx, line in enumerate(raw_lines):
-        if idx <= skip_until:
-            continue
-
-        matched_depth, pos, col, rem = _match_containers(line, containers)
-        is_blank = line[pos:].strip(" \t") == ""
-
-        # Step 1: if inside a fenced code block, check whether its container survived.
         if fence is not None:
-            f_char, f_len, f_depth = fence
-            if matched_depth >= f_depth:
-                code_lines.add(idx)
-                if not is_blank:
-                    lead, p1, _, _ = _consume_whitespace_cols(line, pos, col, rem)
-                    if lead <= 3 and _is_closing_fence(line[p1:], f_char, f_len):
-                        fence = None
+            f_char, f_len, is_top = fence
+            if is_top:
+                excluded.add(idx)
+                top_rest = _leading_spaces_0_to_3(line)
+                if top_rest is not None and _is_closing_fence(top_rest, f_char, f_len):
+                    fence = None
                 continue
-            # An enclosing container closed, terminating the fenced block.
-            containers = containers[:matched_depth]
-            fence = None
-            in_paragraph = False
-            in_indented_code = False
+            if _is_col0_non_quote(line):
+                fence = None
+            else:
+                excluded.add(idx)
+                if _is_closing_fence(_strip_quote_prefix(line), f_char, f_len):
+                    fence = None
+                continue
 
-        # Step 2: if inside a multi-line HTML block (types 1-5), check its end condition.
         if html_block is not None:
-            end_kind, h_depth = html_block
-            if matched_depth >= h_depth:
-                if _html_block_ends(line[pos:], end_kind):
+            end_kind, is_top = html_block
+            if is_top:
+                excluded.add(idx)
+                if _html_block_ends(line, end_kind):
                     html_block = None
-                in_paragraph = False
-                in_indented_code = False
                 continue
-            containers = containers[:matched_depth]
-            html_block = None
-            in_paragraph = False
-            in_indented_code = False
-
-        if is_blank:
-            if matched_depth < len(containers):
-                containers = containers[:matched_depth]
-                in_indented_code = False
-            in_paragraph = False
-            continue
-
-        if matched_depth < len(containers):
-            containers = containers[:matched_depth]
-            in_paragraph = False
-            in_indented_code = False
-
-        # Step 3: open any new blockquote or list-item containers on this line.
-        while True:
-            lead, p1, c1, r1 = _consume_whitespace_cols(line, pos, col, rem)
-            if p1 >= len(line):
-                pos, col, rem = p1, c1, r1
-                break
-            if lead >= 4:
-                break
-            if line[p1] == ">":
-                containers.append(("quote", 0))
-                in_paragraph = False
-                in_indented_code = False
-                pos = p1 + 1
-                col = c1 + 1
-                rem = 0
-                _, pos, col, rem = _consume_whitespace_cols(line, pos, col, rem, limit=1)
+            if _is_col0_non_quote(line):
+                html_block = None
+            else:
+                excluded.add(idx)
+                if _html_block_ends(line, end_kind):
+                    html_block = None
                 continue
-            if _is_thematic_break(line[p1:]):
-                break
-            if in_paragraph and _is_setext_underline(line[p1:]):
-                break
-            list_match = _parse_list_marker(line, p1, c1, lead, in_paragraph=in_paragraph)
-            if list_match is not None:
-                req_indent, pos, col, rem = list_match
-                containers.append(("list", req_indent))
-                in_paragraph = False
-                in_indented_code = False
+
+        if line.rstrip(" \t") == TREE_MARKER:
+            continue
+
+        top_rest = _leading_spaces_0_to_3(line)
+        if top_rest is not None:
+            opened_top = _parse_opening_fence(top_rest)
+            if opened_top is not None:
+                fence = (opened_top[0], opened_top[1], True)
+                excluded.add(idx)
                 continue
-            break
 
-        # Step 4: classify leaf block content inside the active container.
-        lead, p1, _, _ = _consume_whitespace_cols(line, pos, col, rem)
-        if p1 >= len(line):
-            in_paragraph = False
-            in_indented_code = False
-            continue
-        if lead >= 4:
-            if in_indented_code or not in_paragraph:
-                in_indented_code = True
-                code_lines.add(idx)
+        nested_rest = _strip_nested_prefixes(line)
+        opened_nested = _parse_opening_fence(nested_rest)
+        if opened_nested is not None:
+            fence = (opened_nested[0], opened_nested[1], False)
+            excluded.add(idx)
             continue
 
-        rest = line[p1:]
+        if top_rest is not None:
+            html_top = _html_block_start(top_rest)
+            if html_top is not None:
+                end_kind, closed_same_line = html_top
+                excluded.add(idx)
+                if not closed_same_line:
+                    html_block = (end_kind, True)
+                continue
 
-        opened = _parse_opening_fence(rest)
-        if opened is not None:
-            f_char, f_len = opened
-            fence = (f_char, f_len, len(containers))
-            code_lines.add(idx)
-            in_indented_code = False
-            in_paragraph = False
-            continue
-
-        in_indented_code = False
-
-        if in_paragraph and _is_setext_underline(rest):
-            in_paragraph = False
-            continue
-
-        if _is_thematic_break(rest) or _is_atx_heading(rest):
-            in_paragraph = False
-            continue
-
-        html_started = _html_block_start(rest)
-        if html_started is not None:
-            end_kind, closed_same_line = html_started
+        html_nested = _html_block_start(nested_rest)
+        if html_nested is not None:
+            end_kind, closed_same_line = html_nested
+            excluded.add(idx)
             if not closed_same_line:
-                html_block = (end_kind, len(containers))
-            in_paragraph = False
+                html_block = (end_kind, False)
             continue
 
-        if not in_paragraph and rest.startswith("["):
-            cand_lines: list[str] = [rest]
-            max_lookahead = min(len(raw_lines), idx + 64)
-            for j in range(idx + 1, max_lookahead):
-                m_depth, p_j, _, _ = _match_containers(raw_lines[j], containers)
-                if m_depth < len(containers):
-                    break
-                tail_j = raw_lines[j][p_j:]
-                if tail_j.strip(" \t") == "":
-                    break
-                cand_lines.append(tail_j)
-            consumed = _try_parse_link_ref_def(cand_lines)
-            if consumed > 0:
-                skip_until = idx + consumed - 1
-                in_paragraph = False
-                continue
-
-        in_paragraph = True
-
-    return code_lines
+    return excluded
 
 
 def _mask_inline_code_line(line: str) -> str:
@@ -729,58 +369,63 @@ def parse_domain_tree(
     schema: DomainSchema,
     entity_type: str,
 ) -> TreeParseResult:
-    """Parse a page's configured fault-tree table once into bounded ``TreeRow`` records."""
+    """Parse a page's top-level fault-tree table once into bounded ``TreeRow`` records."""
     tree_cfg = schema.trees.get(entity_type)
     if tree_cfg is None:
         return TreeParseResult(has_marker=False, tree=None, error=None)
 
-    body = page.body
-    raw_lines = [ln.rstrip("\r") for ln in body.split("\n")]
-    code_lines = _excluded_code_lines(raw_lines)
-    masked_lines = [
-        "" if idx in code_lines else _mask_inline_code_line(ln)
-        for idx, ln in enumerate(raw_lines)
-    ]
+    raw_lines = page.body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    excluded_lines = _top_level_excluded_lines(raw_lines)
 
+    # 1. Marker: exact `<!-- octopus:tree -->` at column 0 (trailing spaces/tabs allowed),
+    #    first body line or directly preceded by a blank line, outside top-level fences / HTML 1-5.
     marker_idx: int | None = None
-    for idx, (raw_ln, m_ln) in enumerate(zip(raw_lines, masked_lines)):
-        if idx in code_lines or _indent_width(raw_ln) >= 4:
+    for idx, raw_ln in enumerate(raw_lines):
+        if idx in excluded_lines:
             continue
-        if m_ln.strip() == TREE_MARKER and raw_ln.strip() == TREE_MARKER:
+        if raw_ln.rstrip(" \t") != TREE_MARKER:
+            continue
+        if idx == 0 or raw_lines[idx - 1].strip(" \t") == "":
             marker_idx = idx
             break
     if marker_idx is None:
         return TreeParseResult(has_marker=False, tree=None, error=None)
 
-    # Locate the first header + separator pipe table outside fenced/indented/inline code after the marker.
-    header_idx: int | None = None
-    header_cells: list[str] = []
-    sep_cells: list[str] = []
-    for idx in range(marker_idx + 1, len(raw_lines) - 1):
-        if (
-            idx in code_lines
-            or (idx + 1) in code_lines
-            or _indent_width(raw_lines[idx]) >= 4
-            or _indent_width(raw_lines[idx + 1]) >= 4
-        ):
-            continue
-        if not masked_lines[idx].strip() or not masked_lines[idx + 1].strip():
-            continue
-        cand_header = _split_table_row(raw_lines[idx], masked_lines[idx])
-        if not cand_header:
-            continue
-        cand_sep = _split_table_row(raw_lines[idx + 1], masked_lines[idx + 1])
-        if cand_sep and _is_separator_row(cand_sep) and len(cand_sep) == len(cand_header):
-            header_idx = idx
-            header_cells = cand_header
-            sep_cells = cand_sep
-            break
-
-    if header_idx is None:
+    # 2. Table: zero or more blank lines after marker, then consecutive header, separator, and
+    #    data rows, every line starting with `|` at column 0.
+    cur = marker_idx + 1
+    while cur < len(raw_lines) and raw_lines[cur].strip(" \t") == "":
+        cur += 1
+    if cur >= len(raw_lines) or not raw_lines[cur].startswith("|"):
         return TreeParseResult(
             has_marker=True,
             tree=None,
-            error="no valid markdown table found after <!-- octopus:tree --> marker",
+            error="tree table must directly follow the marker",
+        )
+
+    header_idx = cur
+    header_ln = raw_lines[header_idx]
+    header_cells = _split_table_row(header_ln, _mask_inline_code_line(header_ln))
+    if not header_cells:
+        return TreeParseResult(
+            has_marker=True,
+            tree=None,
+            error="tree table must directly follow the marker",
+        )
+
+    if header_idx + 1 >= len(raw_lines) or not raw_lines[header_idx + 1].startswith("|"):
+        return TreeParseResult(
+            has_marker=True,
+            tree=None,
+            error="tree table separator row must directly follow the header at column 0",
+        )
+    sep_ln = raw_lines[header_idx + 1]
+    sep_cells = _split_table_row(sep_ln, _mask_inline_code_line(sep_ln))
+    if not sep_cells or not _is_separator_row(sep_cells) or len(sep_cells) != len(header_cells):
+        return TreeParseResult(
+            has_marker=True,
+            tree=None,
+            error="tree table has invalid separator row",
         )
 
     num_cols = len(header_cells)
@@ -845,18 +490,28 @@ def parse_domain_tree(
         return TreeParseResult(has_marker=True, tree=None, error=err)
     assert scope_idx is not None
 
+    # 3. Data rows: end at first blank line or EOF; any non-blank line not starting with `|` at
+    #    column 0 fails loud with DOMAIN_TREE_PARSE_ERROR.
     rows: list[TreeRow] = []
     seen_ids: dict[str, int] = {}
     for row_line_idx in range(header_idx + 2, len(raw_lines)):
         raw_ln = raw_lines[row_line_idx]
-        m_ln = masked_lines[row_line_idx]
-        if row_line_idx in code_lines or _indent_width(raw_ln) >= 4:
+        if raw_ln.strip(" \t") == "":
             break
-        if not raw_ln.strip() or not m_ln.strip():
-            break
+        if not raw_ln.startswith("|"):
+            return TreeParseResult(
+                has_marker=True,
+                tree=None,
+                error=f"tree table row {len(rows) + 1} must begin with '|' at column 0",
+            )
+        m_ln = _mask_inline_code_line(raw_ln)
         cells = _split_table_row(raw_ln, m_ln)
         if cells is None:
-            break
+            return TreeParseResult(
+                has_marker=True,
+                tree=None,
+                error=f"tree table row {len(rows) + 1} is not a valid table row",
+            )
         if len(rows) >= MAX_TREE_ROWS:
             return TreeParseResult(
                 has_marker=True,
