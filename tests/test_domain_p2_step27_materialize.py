@@ -800,3 +800,84 @@ def test_materialize_none_preserves_v080_cr_only_image_rewriting_default_and_exp
     assert fm_emb["summary"] == "![[seal.png]]"
     assert b"> entity_id: SP-B9-MD\r\rBody ![BodyMd](https://cdn.example.com/kb/raw/assets/seal.png)\r" in hdr_md
     assert b"> entity_id: SP-B9-EMB\r\rBody ![seal.png](https://cdn.example.com/kb/raw/assets/seal.png)\r" in hdr_emb
+
+
+def test_materialize_header_filters_unencodable_aliases_and_falls_back_relation_titles(
+    tmp_path: Path, capsys
+):
+    """Review N7 regression: lone-surrogate aliases are filtered and unencodable target titles fall back to path."""
+    from octopus_kb_compound.frontmatter import parse_document
+
+    vault = tmp_path / "n7_vault"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / ".octopus-kb").mkdir(parents=True)
+    (vault / ".octopus-kb" / "domain-schema.yaml").write_text(_SCHEMA_V2, encoding="utf-8")
+    (vault / ".octopus-kb" / "config.toml").write_text(
+        'version = 1\n\n[export]\nmaterialize = "header"\n',
+        encoding="utf-8",
+    )
+
+    # Target page with a YAML-escaped lone surrogate in its title
+    (vault / "wiki" / "surrogate-target.md").write_text(
+        "---\n"
+        'title: "Bad \\ud800 Spec Title"\n'
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-SURR\n"
+        "---\n"
+        "Target body.\n",
+        encoding="utf-8",
+    )
+    # Source page with mixed valid + lone-surrogate aliases and outgoing relation to the surrogate-titled target
+    (vault / "wiki" / "mixed-aliases.md").write_text(
+        "---\n"
+        'title: "Mixed Aliases Guide"\n'
+        "entity_type: repair_guide\n"
+        "entity_id: RG-SURR\n"
+        'aliases: ["Good Alias", "Bad \\ud800 Alias"]\n'
+        "relations:\n"
+        "  - type: references_spec\n"
+        "    target: SP-SURR\n"
+        "---\n"
+        "Guide body.\n",
+        encoding="utf-8",
+    )
+    # Page whose ONLY alias is a lone surrogate -> aliases line omitted cleanly
+    (vault / "wiki" / "only-bad-alias.md").write_text(
+        "---\n"
+        'title: "Only Bad Alias"\n'
+        "entity_type: spec_sheet\n"
+        "entity_id: SP-ONLYBAD\n"
+        'aliases: ["\\ud800"]\n'
+        "---\n"
+        "Only bad alias body.\n",
+        encoding="utf-8",
+    )
+
+    # 1. CLI export-wiki --materialize header succeeds with exit 0
+    cli_out = tmp_path / "n7_cli_out"
+    rc = cli_main(["export-wiki", "--vault", str(vault), "--out", str(cli_out)])
+    io = capsys.readouterr()
+    assert rc == 0, io.err
+
+    # 2. MCP export_wiki also succeeds without UnicodeEncodeError
+    mcp_out = tmp_path / "n7_mcp_out"
+    mcp_res = mcp_tools.export_wiki(vault, mcp_out)
+    assert mcp_res["pages_exported"] == 3
+
+    for out_dir in (cli_out, mcp_out):
+        mixed_text = (out_dir / "wiki" / "mixed-aliases.md").read_bytes().decode("utf-8", errors="strict")
+        assert "> aliases: Good Alias\n" in mixed_text
+        assert "> references_spec: wiki/surrogate-target.md\n" in mixed_text
+        fm_mixed, _ = parse_document(mixed_text, strict=True)
+        assert fm_mixed["entity_id"] == "RG-SURR"
+
+        only_bad_text = (out_dir / "wiki" / "only-bad-alias.md").read_bytes().decode("utf-8", errors="strict")
+        assert "> aliases:" not in only_bad_text
+        assert "> entity_id: SP-ONLYBAD\n" in only_bad_text
+        fm_only, _ = parse_document(only_bad_text, strict=True)
+        assert fm_only["entity_id"] == "SP-ONLYBAD"
+
+        target_text = (out_dir / "wiki" / "surrogate-target.md").read_bytes().decode("utf-8", errors="strict")
+        assert "> entity_id: SP-SURR\n" in target_text
+        fm_target, _ = parse_document(target_text, strict=True)
+        assert fm_target["entity_id"] == "SP-SURR"

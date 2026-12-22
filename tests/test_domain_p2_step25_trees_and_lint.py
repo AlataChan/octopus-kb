@@ -756,3 +756,209 @@ def test_container_fenced_code_blocks_in_lists_excluded_from_trees_and_step_tree
     parsed_tbl = parse_domain_tree(_tree_page("wiki/trees/tbl_fence.md", table_fenced_md), schema, "fault_tree")
     assert parsed_tbl.error is None and parsed_tbl.tree is not None
     assert [r.row_id for r in parsed_tbl.tree.rows] == ["ACTUAL"]
+
+
+def test_b10_ordered_list_fence_after_setext_heading_refdef_and_blocks(tmp_path: Path, capsys):
+    """Review B10 regression: Setext headings, ref defs, and block ends let `2. ~~~markdown` open a fence."""
+    from octopus_kb_compound.graph_query import GraphQueryError, step_tree
+
+    schema = _load_v2_example_schema(tmp_path)
+    fixture_tree_lines = [
+        "<!-- octopus:tree -->",
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |",
+        "|---|---|---|---|---|---|---|---|",
+        "| R1 | Seal | Face |  | <= 1 mm | hot | PX-100 | n1 |",
+        "| R2 | Seal | Ring |  | <= 2 mm | hot | PX-200 | n2 |",
+        "| R3 | Bearing | Race |  | <= 0.1 mm | cold |  | n3 |",
+        "| R4 | Shaft | Bend |  | <= 0.2 mm | run | PX-200 | n4 |",
+        "| R5 | Impeller | Wear |  | <= 0.5 mm | run | PX-100 | n5 |",
+        "| R6 | Housing | Crack |  | none | run |  | n6 |",
+    ]
+    ordered_fenced_example = (
+        "2. ~~~markdown\n"
+        + "\n".join(f"   {ln}" for ln in fixture_tree_lines)
+        + "\n   ~~~\n"
+    )
+    genuine_tree = (
+        "\n<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| ACTUAL | Genuine Cause | Check |  | <= 0.05 mm | run | PX-100 | real |\n"
+    )
+
+    prefixes = [
+        ("setext_eq", "Example\n===\n"),
+        ("setext_dash", "Example\n-\n"),
+        ("setext_multiline", "Example\nHeading\n---\n"),
+        ("refdef_simple", "[ref]: https://example.com\n"),
+        ("refdef_titled", '[ref]: https://example.com "Example"\n'),
+        ("refdef_multiline", '[ref]:\n  https://example.com\n  "Title"\n'),
+        ("atx_heading", "## Example\n"),
+        ("thematic_break", "***\n"),
+        ("html_comment_multiline", "<!--\ncomment\n-->\n"),
+    ]
+
+    vault = tmp_path / "b10_vault"
+    shutil.copytree(DOMAIN_VAULT, vault)
+    shutil.copy2(EXAMPLE_V2, vault / ".octopus-kb" / "domain-schema.yaml")
+    (vault / "wiki" / "trees").mkdir(parents=True, exist_ok=True)
+
+    for idx, (name, pre) in enumerate(prefixes):
+        alone_md = pre + ordered_fenced_example
+        combined_md = alone_md + genuine_tree
+
+        # Parser check: alone -> not a tree
+        p_alone = parse_domain_tree(_tree_page(f"wiki/trees/b10_a_{name}.md", alone_md), schema, "fault_tree")
+        assert p_alone.has_marker is False, f"{name} alone falsely parsed as tree"
+        assert p_alone.tree is None and p_alone.error is None
+
+        # Parser check: combined -> only ACTUAL
+        p_comb = parse_domain_tree(_tree_page(f"wiki/trees/b10_c_{name}.md", combined_md), schema, "fault_tree")
+        assert p_comb.has_marker is True and p_comb.error is None and p_comb.tree is not None
+        assert [r.row_id for r in p_comb.tree.rows] == ["ACTUAL"]
+
+        (vault / "wiki" / "trees" / f"b10_a_{name}.md").write_text(
+            "---\n"
+            f'title: "B10 Alone {name}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "B10 alone."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: FT-B10-A-{idx}\n"
+            "---\n"
+            + alone_md,
+            encoding="utf-8",
+        )
+        (vault / "wiki" / "trees" / f"b10_c_{name}.md").write_text(
+            "---\n"
+            f'title: "B10 Combined {name}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "B10 combined."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: FT-B10-C-{idx}\n"
+            "---\n"
+            + combined_md,
+            encoding="utf-8",
+        )
+
+    for idx, (name, _) in enumerate(prefixes):
+        with pytest.raises(GraphQueryError, match="invalid_tree"):
+            step_tree(vault, f"FT-B10-A-{idx}")
+
+        rc_alone = cli_main(["graph", "step-tree", f"FT-B10-A-{idx}", "--vault", str(vault), "--json"])
+        capsys.readouterr()
+        assert rc_alone == 2, f"CLI alone failed for {name}"
+
+        rc_comb = cli_main(["graph", "step-tree", f"FT-B10-C-{idx}", "--vault", str(vault), "--json"])
+        out_comb = json.loads(capsys.readouterr().out)
+        assert rc_comb == 0
+        assert out_comb["remaining_paths"] == 1
+        assert [row["id"] for row in out_comb["rows"]["items"]] == ["ACTUAL"]
+
+        # With exclusive scope PX-200 -> zero remaining paths (ACTUAL is PX-100 only)
+        rc_px200 = cli_main(
+            [
+                "graph",
+                "step-tree",
+                f"FT-B10-C-{idx}",
+                "--vault",
+                str(vault),
+                "--scope",
+                "PX-200",
+                "--json",
+            ]
+        )
+        out_px200 = json.loads(capsys.readouterr().out)
+        assert rc_px200 == 0
+        assert out_px200["remaining_paths"] == 0
+
+
+def test_b11_escaped_backticks_do_not_merge_columns_and_preserve_inline_code_pipes(
+    tmp_path: Path, capsys
+):
+    """Review B11 regression: escaped backticks do not open code spans; malformed 9-col row rejected."""
+    schema = _load_v2_example_schema(tmp_path)
+
+    header = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+    )
+    # 1. Valid 8-column row with escaped backticks in adjacent cells
+    valid_8col = header + "| R1 | Wear | Race |  | literal \\` | hot \\` run | PX-100 | note |\n"
+    res_8 = parse_domain_tree(_tree_page("wiki/b11_8col.md", valid_8col), schema, "fault_tree")
+    assert res_8.error is None and res_8.tree is not None
+    assert len(res_8.tree.rows) == 1
+    row = res_8.tree.rows[0]
+    assert row.row_id == "R1"
+    assert row.standard == r"literal \`"
+    assert row.condition == r"hot \` run"
+    assert row.scope == "PX-100"
+    assert row.canonical_scope == "px-100"
+
+    # 2. Malformed 9-column variant MUST fail with DOMAIN_TREE_PARSE_ERROR
+    bad_9col = header + "| R1 | Wear | Race |  | literal \\` | hot \\` run | PX-100 | PX-200 | note |\n"
+    p_bad9 = _tree_page("wiki/b11_9col.md", bad_9col)
+    res_9 = parse_domain_tree(p_bad9, schema, "fault_tree")
+    assert res_9.error is not None and res_9.tree is None
+    assert "9 columns" in res_9.error
+    lint_9 = lint_domain_pages([p_bad9], build_domain_index([p_bad9], schema))
+    assert any(f.code == "DOMAIN_TREE_PARSE_ERROR" for f in lint_9)
+
+    # 3. Genuine inline code spans (including escaped backslash before backtick, backslash before closing tick,
+    #    and escaped first tick before unescaped opener) still protect interior pipes
+    genuine_inline = (
+        header
+        + "| R1 | Wear | Race |  | `a | b` | `c | d\\` | PX-100 | note |\n"
+        + "| R2 | Shaft | Bend |  | \\\\`x | y` | \\``p | q` | PX-200 | note |\n"
+    )
+    res_inline = parse_domain_tree(_tree_page("wiki/b11_inline.md", genuine_inline), schema, "fault_tree")
+    assert res_inline.error is None and res_inline.tree is not None
+    assert [r.row_id for r in res_inline.tree.rows] == ["R1", "R2"]
+    assert res_inline.tree.rows[0].standard == "`a | b`"
+    assert res_inline.tree.rows[0].condition == "`c | d\\`"
+    assert res_inline.tree.rows[1].standard == "\\\\`x | y`"
+    assert res_inline.tree.rows[1].condition == "\\``p | q`"
+
+    # 4. End-to-end CLI step-tree checks on 8-col, 9-col, and genuine inline-code tables
+    vault = tmp_path / "b11_vault"
+    shutil.copytree(DOMAIN_VAULT, vault)
+    shutil.copy2(EXAMPLE_V2, vault / ".octopus-kb" / "domain-schema.yaml")
+    (vault / "wiki" / "trees").mkdir(parents=True, exist_ok=True)
+    for eid, fname, body in (
+        ("FT-B11-8COL", "b11_8.md", valid_8col),
+        ("FT-B11-9COL", "b11_9.md", bad_9col),
+        ("FT-B11-INLINE", "b11_in.md", genuine_inline),
+    ):
+        (vault / "wiki" / "trees" / fname).write_text(
+            "---\n"
+            f'title: "{eid}"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "B11 test."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {eid}\n"
+            "---\n"
+            + body,
+            encoding="utf-8",
+        )
+
+    assert cli_main(["graph", "step-tree", "FT-B11-8COL", "--vault", str(vault), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["remaining_paths"] == 1
+    assert cli_main(["graph", "step-tree", "FT-B11-8COL", "--vault", str(vault), "--scope", "PX-100", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["remaining_paths"] == 1
+    assert cli_main(["graph", "step-tree", "FT-B11-8COL", "--vault", str(vault), "--scope", "PX-200", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["remaining_paths"] == 0
+
+    for extra_args in ([], ["--scope", "PX-100"], ["--scope", "PX-200"]):
+        rc9 = cli_main(["graph", "step-tree", "FT-B11-9COL", "--vault", str(vault), *extra_args, "--json"])
+        capsys.readouterr()
+        assert rc9 == 2
+
+    assert cli_main(["graph", "step-tree", "FT-B11-INLINE", "--vault", str(vault), "--scope", "PX-100", "--json"]) == 0
+    out_in_100 = json.loads(capsys.readouterr().out)
+    assert [r["id"] for r in out_in_100["rows"]["items"]] == ["R1"]
+    assert cli_main(["graph", "step-tree", "FT-B11-INLINE", "--vault", str(vault), "--scope", "PX-200", "--json"]) == 0
+    out_in_200 = json.loads(capsys.readouterr().out)
+    assert [r["id"] for r in out_in_200["rows"]["items"]] == ["R2"]

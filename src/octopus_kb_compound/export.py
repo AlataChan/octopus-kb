@@ -21,6 +21,7 @@ from octopus_kb_compound.domain_index import (
     DomainPageEntry,
     DomainSchemaError,
     TypedEdge,
+    _is_utf8_encodable,
     build_domain_index,
     domain_manifest_entry,
     load_domain_schema,
@@ -545,7 +546,7 @@ def _render_materialized_header(
             for a in (
                 _escape_materialize_value(item)
                 for item in raw_aliases
-                if isinstance(item, str)
+                if isinstance(item, str) and _is_utf8_encodable(item)
             )
             if a
         ]
@@ -565,7 +566,13 @@ def _render_materialized_header(
         target_page = domain_index.visible_pages.get(edge.target_path)
         if target_page is None:
             continue
-        esc_title = _escape_materialize_value(target_page.title)
+        if _is_utf8_encodable(target_page.title):
+            display_title = target_page.title
+        elif _is_utf8_encodable(edge.target_path):
+            display_title = edge.target_path
+        else:
+            display_title = "<unencodable>"
+        esc_title = _escape_materialize_value(display_title)
         lines.append(f"> {edge.relation_type}: {esc_title}")
     return newline.join(lines) + newline + newline
 

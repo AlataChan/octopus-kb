@@ -599,6 +599,122 @@ def test_fastmcp_step_tree_redacts_duplicate_row_id_and_ignores_indented_code_tr
         assert payload_real["remaining_paths"] == 1
         assert [row["id"] for row in payload_real["rows"]["items"]] == ["ACTUAL"]
 
+    # B10: ordered-list fence `2. ~~~markdown` after Setext heading and reference definition
+    b10_six_rows = [
+        "<!-- octopus:tree -->",
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |",
+        "|---|---|---|---|---|---|---|---|",
+        "| R1 | Seal | Face |  | 1 mm | hot | PX-100 | n1 |",
+        "| R2 | Seal | Ring |  | 2 mm | hot | PX-200 | n2 |",
+        "| R3 | Bearing | Race |  | 0.1 mm | cold |  | n3 |",
+        "| R4 | Shaft | Bend |  | 0.2 mm | run | PX-200 | n4 |",
+        "| R5 | Impeller | Wear |  | 0.5 mm | run | PX-100 | n5 |",
+        "| R6 | Housing | Crack |  | none | run |  | n6 |",
+    ]
+    b10_fence = "2. ~~~markdown\n" + "\n".join(f"   {ln}" for ln in b10_six_rows) + "\n   ~~~\n"
+    b10_real_tail = (
+        "\n<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| ACTUAL | Real Cause | Check |  | <= 0.05 mm | run | PX-100 | real |\n"
+    )
+    for label, prefix in (
+        ("SETEXT", "Example\n===\n"),
+        ("REFDEF", "[ref]: https://example.com\n"),
+    ):
+        alone_id = f"FT-B10-{label}-ALONE"
+        comb_id = f"FT-B10-{label}-COMB"
+        (vault / "wiki" / "trees" / f"b10-{label.lower()}-alone.md").write_text(
+            "---\n"
+            f'title: "B10 {label} Alone"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "B10 alone."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {alone_id}\n"
+            "---\n"
+            + prefix
+            + b10_fence,
+            encoding="utf-8",
+        )
+        (vault / "wiki" / "trees" / f"b10-{label.lower()}-comb.md").write_text(
+            "---\n"
+            f'title: "B10 {label} Combined"\n'
+            "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+            'summary: "B10 combined."\n'
+            "tags: []\n"
+            "entity_type: fault_tree\n"
+            f"entity_id: {comb_id}\n"
+            "---\n"
+            + prefix
+            + b10_fence
+            + b10_real_tail,
+            encoding="utf-8",
+        )
+        err_b10 = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": alone_id})
+        _assert_bounded_error(err_b10, forbidden="R1")
+
+        ok_b10 = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": comb_id})
+        assert ok_b10.isError is False
+        p_b10 = _extract_payload(ok_b10)
+        assert p_b10["remaining_paths"] == 1
+        assert [row["id"] for row in p_b10["rows"]["items"]] == ["ACTUAL"]
+
+        ok_b10_px200 = _dispatch_call_tool(
+            "kb_graph_step_tree", {"vault": str(vault), "tree": comb_id, "scope": "PX-200"}
+        )
+        assert ok_b10_px200.isError is False
+        assert _extract_payload(ok_b10_px200)["remaining_paths"] == 0
+
+    # B11: escaped backticks in adjacent cells keep 8 columns valid and reject malformed 9-column rows
+    b11_hdr = (
+        "<!-- octopus:tree -->\n"
+        "| ID | Level 1 | Level 2 | Level 3 | Standard | Condition | Scope | Note |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+    )
+    (vault / "wiki" / "trees" / "b11-8col.md").write_text(
+        "---\n"
+        'title: "B11 8-col"\n'
+        "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+        'summary: "B11 8-col."\n'
+        "tags: []\n"
+        "entity_type: fault_tree\n"
+        "entity_id: FT-B11-8COL\n"
+        "---\n"
+        + b11_hdr
+        + "| R1 | Wear | Race |  | literal \\` | hot \\` run | PX-100 | note |\n",
+        encoding="utf-8",
+    )
+    (vault / "wiki" / "trees" / "b11-9col.md").write_text(
+        "---\n"
+        'title: "B11 9-col"\n'
+        "type: entity\nlang: en\nrole: entity\nlayer: wiki\n"
+        'summary: "B11 9-col."\n'
+        "tags: []\n"
+        "entity_type: fault_tree\n"
+        "entity_id: FT-B11-9COL\n"
+        "---\n"
+        + b11_hdr
+        + "| R1 | Wear | Race |  | literal \\` | hot \\` run | PX-100 | PX-200 | note |\n",
+        encoding="utf-8",
+    )
+    ok_b11_8 = _dispatch_call_tool(
+        "kb_graph_step_tree", {"vault": str(vault), "tree": "FT-B11-8COL", "scope": "PX-100"}
+    )
+    assert ok_b11_8.isError is False
+    assert _extract_payload(ok_b11_8)["remaining_paths"] == 1
+    ok_b11_8_px200 = _dispatch_call_tool(
+        "kb_graph_step_tree", {"vault": str(vault), "tree": "FT-B11-8COL", "scope": "PX-200"}
+    )
+    assert ok_b11_8_px200.isError is False
+    assert _extract_payload(ok_b11_8_px200)["remaining_paths"] == 0
+
+    for scope_arg in ({}, {"scope": "PX-100"}, {"scope": "PX-200"}):
+        err_b11_9 = _dispatch_call_tool(
+            "kb_graph_step_tree", {"vault": str(vault), "tree": "FT-B11-9COL", **scope_arg}
+        )
+        _assert_bounded_error(err_b11_9)
+
     # Valid call immediately succeeds on the SAME server afterwards
     ok = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501"})
     assert ok.isError is False

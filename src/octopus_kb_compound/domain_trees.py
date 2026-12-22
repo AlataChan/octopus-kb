@@ -256,67 +256,300 @@ def _is_closing_fence(text: str, fence_char: str, fence_len: int) -> bool:
     return text[run:].strip(" \t") == ""
 
 
-def _is_non_paragraph_block_start(text: str) -> bool:
-    if text.startswith("<!--") or _is_thematic_break(text):
-        return True
-    if text.startswith("#"):
-        hashes = 0
-        while hashes < len(text) and text[hashes] == "#":
-            hashes += 1
-        if 1 <= hashes <= 6 and (hashes == len(text) or text[hashes] in (" ", "\t")):
-            return True
-    return False
+_HTML_TYPE1_OPEN_RE = re.compile(
+    r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)",
+    re.IGNORECASE,
+)
+_HTML_TYPE1_CLOSE_RE = re.compile(
+    r"</(?:pre|script|style|textarea)>",
+    re.IGNORECASE,
+)
+_HTML_TYPE6_OPEN_RE = re.compile(
+    r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|"
+    r"col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|"
+    r"footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|"
+    r"link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|"
+    r"section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)"
+    r"(?:[ \t>]|/>|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_setext_underline(text: str) -> bool:
+    """Return True if ``text`` is a CommonMark Setext heading underline (1+ ``=`` or 1+ ``-``)."""
+    stripped = text.rstrip(" \t")
+    if not stripped:
+        return False
+    ch = stripped[0]
+    return ch in ("=", "-") and all(c == ch for c in stripped)
+
+
+def _is_atx_heading(text: str) -> bool:
+    if not text.startswith("#"):
+        return False
+    hashes = 0
+    while hashes < len(text) and text[hashes] == "#":
+        hashes += 1
+    return 1 <= hashes <= 6 and (hashes == len(text) or text[hashes] in (" ", "\t"))
+
+
+def _html_block_start(text: str) -> tuple[str, bool] | None:
+    """Detect CommonMark HTML block types 1-6 (interrupting paragraphs).
+
+    Returns ``(end_kind, closed_on_same_line)`` or ``None``.
+    """
+    if _HTML_TYPE1_OPEN_RE.match(text):
+        return "type1", bool(_HTML_TYPE1_CLOSE_RE.search(text))
+    if text.startswith("<!--"):
+        return "-->", "-->" in text
+    if text.startswith("<?"):
+        return "?>", "?>" in text
+    if len(text) >= 3 and text.startswith("<!") and text[2].isascii() and text[2].isalpha():
+        return ">", ">" in text
+    if text.startswith("<![CDATA["):
+        return "]]>", "]]>" in text
+    if _HTML_TYPE6_OPEN_RE.match(text):
+        return "blank", True
+    return None
+
+
+def _html_block_ends(text: str, end_kind: str) -> bool:
+    if end_kind == "type1":
+        return bool(_HTML_TYPE1_CLOSE_RE.search(text))
+    return end_kind in text
+
+
+def _match_containers(
+    line: str,
+    containers: list[tuple[str, int]],
+) -> tuple[int, int, int, int]:
+    """Match active containers from outermost to innermost on ``line``.
+
+    Returns ``(matched_depth, pos, col, rem)``.
+    """
+    pos = 0
+    col = 0
+    rem = 0
+    matched_depth = 0
+    for kind, req_indent in containers:
+        if kind == "quote":
+            lead, p1, c1, _ = _consume_whitespace_cols(line, pos, col, rem)
+            if lead <= 3 and p1 < len(line) and line[p1] == ">":
+                pos = p1 + 1
+                col = c1 + 1
+                rem = 0
+                _, pos, col, rem = _consume_whitespace_cols(line, pos, col, rem, limit=1)
+                matched_depth += 1
+                continue
+            break
+
+        # kind == "list"
+        if line[pos:].strip(" \t") == "":
+            matched_depth += 1
+            continue
+        consumed, p1, c1, r1 = _consume_whitespace_cols(
+            line, pos, col, rem, limit=req_indent
+        )
+        if consumed >= req_indent:
+            pos, col, rem = p1, c1, r1
+            matched_depth += 1
+            continue
+        break
+    return matched_depth, pos, col, rem
+
+
+def _try_parse_link_ref_def(candidate_lines: list[str]) -> int:
+    """Parse a CommonMark §4.7 link reference definition starting at ``candidate_lines[0]``.
+
+    Returns the number of consumed lines (>= 1) if valid, else ``0``.
+    """
+    if not candidate_lines or not candidate_lines[0].startswith("["):
+        return 0
+
+    num_lines = len(candidate_lines)
+    li = 0
+    pos = 1
+    cur = candidate_lines[0]
+    label_chars = 0
+    has_non_ws = False
+
+    # 1. Link label: [ ... ] (1..999 chars, >=1 non-whitespace, no unescaped '[' or ']')
+    while True:
+        if pos >= len(cur):
+            li += 1
+            pos = 0
+            label_chars += 1
+            if li >= num_lines or label_chars > 999:
+                return 0
+            cur = candidate_lines[li]
+            continue
+        ch = cur[pos]
+        if ch == "\\" and pos + 1 < len(cur):
+            label_chars += 2
+            has_non_ws = True
+            pos += 2
+            if label_chars > 999:
+                return 0
+            continue
+        if ch == "[":
+            return 0
+        if ch == "]":
+            if not has_non_ws:
+                return 0
+            pos += 1
+            break
+        if ch not in (" ", "\t"):
+            has_non_ws = True
+        label_chars += 1
+        pos += 1
+        if label_chars > 999:
+            return 0
+
+    # Must be immediately followed by ':'
+    if pos >= len(cur) or cur[pos] != ":":
+        return 0
+    pos += 1
+
+    # 2. Optional spaces/tabs and up to one newline before destination
+    while pos < len(cur) and cur[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= len(cur):
+        li += 1
+        if li >= num_lines:
+            return 0
+        cur = candidate_lines[li]
+        pos = 0
+        while pos < len(cur) and cur[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= len(cur):
+            return 0
+
+    # 3. Link destination: <...> or bare non-whitespace with balanced parentheses
+    if cur[pos] == "<":
+        pos += 1
+        closed = False
+        while pos < len(cur):
+            ch = cur[pos]
+            if ch == "\\" and pos + 1 < len(cur):
+                pos += 2
+                continue
+            if ch == "<":
+                return 0
+            if ch == ">":
+                pos += 1
+                closed = True
+                break
+            pos += 1
+        if not closed:
+            return 0
+    else:
+        dest_start = pos
+        parens = 0
+        while pos < len(cur):
+            ch = cur[pos]
+            if ch in (" ", "\t") or ord(ch) < 0x20 or ord(ch) == 0x7F:
+                break
+            if ch == "\\" and pos + 1 < len(cur):
+                pos += 2
+                continue
+            if ch == "(":
+                parens += 1
+                if parens > 32:
+                    return 0
+            elif ch == ")":
+                if parens == 0:
+                    return 0
+                parens -= 1
+            pos += 1
+        if pos == dest_start or parens != 0:
+            return 0
+
+    dest_end = pos
+    while pos < len(cur) and cur[pos] in (" ", "\t"):
+        pos += 1
+    ws_after = pos - dest_end
+    at_eol = pos >= len(cur)
+
+    def _parse_title(t_li: int, t_pos: int) -> int | None:
+        t_cur = candidate_lines[t_li]
+        if t_pos >= len(t_cur):
+            return None
+        open_ch = t_cur[t_pos]
+        if open_ch == '"':
+            close_ch = '"'
+        elif open_ch == "'":
+            close_ch = "'"
+        elif open_ch == "(":
+            close_ch = ")"
+        else:
+            return None
+        t_pos += 1
+        while True:
+            if t_pos >= len(t_cur):
+                t_li += 1
+                if t_li >= num_lines:
+                    return None
+                t_cur = candidate_lines[t_li]
+                t_pos = 0
+                continue
+            ch = t_cur[t_pos]
+            if ch == "\\" and t_pos + 1 < len(t_cur):
+                t_pos += 2
+                continue
+            if open_ch == "(" and ch == "(":
+                return None
+            if ch == close_ch:
+                t_pos += 1
+                if t_cur[t_pos:].strip(" \t") == "":
+                    return t_li
+                return None
+            t_pos += 1
+
+    # 4. Optional link title
+    if not at_eol:
+        if ws_after == 0:
+            return 0
+        title_end = _parse_title(li, pos)
+        if title_end is None:
+            return 0
+        return title_end + 1
+
+    if li + 1 < num_lines:
+        next_cur = candidate_lines[li + 1]
+        next_pos = 0
+        while next_pos < len(next_cur) and next_cur[next_pos] in (" ", "\t"):
+            next_pos += 1
+        title_end = _parse_title(li + 1, next_pos)
+        if title_end is not None:
+            return title_end + 1
+    return li + 1
 
 
 def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
     """Identify line indices inside CommonMark fenced (container-aware) or indented code blocks.
 
-    Tracks nested blockquote and bullet/ordered list containers so fenced code blocks
-    opened on list-item lines (e.g. ``- ~~~markdown``, ``1. ~~~markdown``, ``- `````)
-    or inside list continuations are excluded without altering Phase 1's ``links.py``.
+    Tracks nested blockquote and bullet/ordered list containers plus CommonMark paragraph
+    termination (Setext headings, link reference definitions, ATX headings, thematic breaks,
+    HTML blocks, and blank lines) so fenced code blocks opened on list-item lines (e.g.
+    ``- ~~~markdown``, ``1. ~~~markdown``, ``2. ~~~markdown``, ``- `````) or inside list
+    continuations are excluded without altering Phase 1's ``links.py``.
     """
     code_lines: set[int] = set()
     containers: list[tuple[str, int]] = []
     fence: tuple[str, int, int] | None = None  # (char, length, container_depth)
+    html_block: tuple[str, int] | None = None  # (end_kind, container_depth)
     in_indented_code = False
     in_paragraph = False
+    skip_until = -1
 
     for idx, line in enumerate(raw_lines):
-        pos = 0
-        col = 0
-        rem = 0
-        matched_depth = 0
+        if idx <= skip_until:
+            continue
 
-        # Step 1: match active containers from outermost to innermost.
-        for kind, req_indent in containers:
-            if kind == "quote":
-                lead, p1, c1, _ = _consume_whitespace_cols(line, pos, col, rem)
-                if lead <= 3 and p1 < len(line) and line[p1] == ">":
-                    pos = p1 + 1
-                    col = c1 + 1
-                    rem = 0
-                    _, pos, col, rem = _consume_whitespace_cols(line, pos, col, rem, limit=1)
-                    matched_depth += 1
-                    continue
-                break
-
-            # kind == "list"
-            if line[pos:].strip(" \t") == "":
-                # Blank lines do not terminate a list item.
-                matched_depth += 1
-                continue
-            consumed, p1, c1, r1 = _consume_whitespace_cols(
-                line, pos, col, rem, limit=req_indent
-            )
-            if consumed >= req_indent:
-                pos, col, rem = p1, c1, r1
-                matched_depth += 1
-                continue
-            break
-
+        matched_depth, pos, col, rem = _match_containers(line, containers)
         is_blank = line[pos:].strip(" \t") == ""
 
-        # Step 2: if inside a fenced code block, check whether its container survived.
+        # Step 1: if inside a fenced code block, check whether its container survived.
         if fence is not None:
             f_char, f_len, f_depth = fence
             if matched_depth >= f_depth:
@@ -329,6 +562,20 @@ def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
             # An enclosing container closed, terminating the fenced block.
             containers = containers[:matched_depth]
             fence = None
+            in_paragraph = False
+            in_indented_code = False
+
+        # Step 2: if inside a multi-line HTML block (types 1-5), check its end condition.
+        if html_block is not None:
+            end_kind, h_depth = html_block
+            if matched_depth >= h_depth:
+                if _html_block_ends(line[pos:], end_kind):
+                    html_block = None
+                in_paragraph = False
+                in_indented_code = False
+                continue
+            containers = containers[:matched_depth]
+            html_block = None
             in_paragraph = False
             in_indented_code = False
 
@@ -363,6 +610,8 @@ def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
                 continue
             if _is_thematic_break(line[p1:]):
                 break
+            if in_paragraph and _is_setext_underline(line[p1:]):
+                break
             list_match = _parse_list_marker(line, p1, c1, lead, in_paragraph=in_paragraph)
             if list_match is not None:
                 req_indent, pos, col, rem = list_match
@@ -384,7 +633,9 @@ def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
                 code_lines.add(idx)
             continue
 
-        opened = _parse_opening_fence(line[p1:])
+        rest = line[p1:]
+
+        opened = _parse_opening_fence(rest)
         if opened is not None:
             f_char, f_len = opened
             fence = (f_char, f_len, len(containers))
@@ -394,7 +645,41 @@ def _excluded_code_lines(raw_lines: list[str]) -> set[int]:
             continue
 
         in_indented_code = False
-        in_paragraph = not _is_non_paragraph_block_start(line[p1:])
+
+        if in_paragraph and _is_setext_underline(rest):
+            in_paragraph = False
+            continue
+
+        if _is_thematic_break(rest) or _is_atx_heading(rest):
+            in_paragraph = False
+            continue
+
+        html_started = _html_block_start(rest)
+        if html_started is not None:
+            end_kind, closed_same_line = html_started
+            if not closed_same_line:
+                html_block = (end_kind, len(containers))
+            in_paragraph = False
+            continue
+
+        if not in_paragraph and rest.startswith("["):
+            cand_lines: list[str] = [rest]
+            max_lookahead = min(len(raw_lines), idx + 64)
+            for j in range(idx + 1, max_lookahead):
+                m_depth, p_j, _, _ = _match_containers(raw_lines[j], containers)
+                if m_depth < len(containers):
+                    break
+                tail_j = raw_lines[j][p_j:]
+                if tail_j.strip(" \t") == "":
+                    break
+                cand_lines.append(tail_j)
+            consumed = _try_parse_link_ref_def(cand_lines)
+            if consumed > 0:
+                skip_until = idx + consumed - 1
+                in_paragraph = False
+                continue
+
+        in_paragraph = True
 
     return code_lines
 
@@ -408,6 +693,9 @@ def _mask_inline_code_line(line: str) -> str:
     pos = 0
     while pos < length:
         if chars[pos] != "`":
+            pos += 1
+            continue
+        if _is_escaped(line, pos):
             pos += 1
             continue
         run_end = pos
