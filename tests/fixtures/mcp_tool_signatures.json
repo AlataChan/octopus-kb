@@ -178,5 +178,60 @@
       }
     ],
     "returns": "dict"
+  },
+  "kb_graph_resolve": {
+    "parameters": [
+      {
+        "name": "vault",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "query",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "scope",
+        "annotation": "str | None",
+        "default": "None"
+      },
+      {
+        "name": "variant",
+        "annotation": "str | None",
+        "default": "None"
+      }
+    ],
+    "returns": "dict"
+  },
+  "kb_graph_traverse": {
+    "parameters": [
+      {
+        "name": "vault",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "start",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "max_hops",
+        "annotation": "int",
+        "default": "2"
+      },
+      {
+        "name": "relation_types",
+        "annotation": "list[str] | None",
+        "default": "None"
+      },
+      {
+        "name": "direction",
+        "annotation": "str",
+        "default": "'out'"
+      }
+    ],
+    "returns": "dict"
   }
 }

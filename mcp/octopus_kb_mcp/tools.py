@@ -14,6 +14,7 @@ from octopus_kb_compound.domain_index import (
 )
 from octopus_kb_compound.envelope import ingest_envelope as _ingest_envelope
 from octopus_kb_compound.export import _edges, _nodes, export_wiki_pages
+from octopus_kb_compound.graph_query import resolve_entity, traverse_graph
 from octopus_kb_compound.ingest import generate_raw_page
 from octopus_kb_compound.links import build_alias_index
 from octopus_kb_compound.lookup import lookup_term
@@ -137,6 +138,35 @@ def neighbors(vault: str | Path, page: str) -> dict[str, Any]:
 
 def lookup(vault: str | Path, term: str) -> dict[str, Any]:
     return lookup_term(term, resolve_vault(vault)).to_dict()
+
+
+def graph_resolve(
+    vault: str | Path,
+    query: str,
+    *,
+    scope: str | None = None,
+    variant: str | None = None,
+) -> dict[str, Any]:
+    root = resolve_vault(vault)
+    return resolve_entity(root, query, scope=scope, variant=variant).payload
+
+
+def graph_traverse(
+    vault: str | Path,
+    start: str,
+    *,
+    max_hops: int = 2,
+    relation_types: list[str] | None = None,
+    direction: str = "out",
+) -> dict[str, Any]:
+    root = resolve_vault(vault)
+    return traverse_graph(
+        root,
+        start,
+        max_hops=max_hops,
+        relation_types=relation_types,
+        direction=direction,
+    ).payload
 
 
 def propose(
