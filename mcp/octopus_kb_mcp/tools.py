@@ -14,7 +14,7 @@ from octopus_kb_compound.domain_index import (
 )
 from octopus_kb_compound.envelope import ingest_envelope as _ingest_envelope
 from octopus_kb_compound.export import _edges, _nodes, export_wiki_pages
-from octopus_kb_compound.graph_query import resolve_entity, traverse_graph
+from octopus_kb_compound.graph_query import resolve_entity, step_tree, traverse_graph
 from octopus_kb_compound.ingest import generate_raw_page
 from octopus_kb_compound.links import build_alias_index
 from octopus_kb_compound.lookup import lookup_term
@@ -166,6 +166,24 @@ def graph_traverse(
         max_hops=max_hops,
         relation_types=relation_types,
         direction=direction,
+    ).payload
+
+
+def graph_step_tree(
+    vault: str | Path,
+    tree: str,
+    *,
+    scope: str | None = None,
+    ruled_out: list[str] | None = None,
+    confirmed: list[str] | None = None,
+) -> dict[str, Any]:
+    root = resolve_vault(vault)
+    return step_tree(
+        root,
+        tree,
+        scope=scope,
+        ruled_out=ruled_out,
+        confirmed=confirmed,
     ).payload
 
 

@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AlataChan/octopus-kb/schemas/cli/graph-step-tree.json",
+  "title": "Graph Step-Tree CLI output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "tree",
+    "tree_path",
+    "entity_id",
+    "entity_type",
+    "title",
+    "scope",
+    "canonical_scope",
+    "ruled_out",
+    "confirmed",
+    "status",
+    "ambiguous_reason",
+    "remaining_paths",
+    "groups",
+    "rows",
+    "ambiguous"
+  ],
+  "properties": {
+    "tree": {"type": "string"},
+    "tree_path": {"type": ["string", "null"]},
+    "entity_id": {"type": ["string", "null"]},
+    "entity_type": {"type": ["string", "null"]},
+    "title": {"type": ["string", "null"]},
+    "scope": {"type": ["string", "null"]},
+    "canonical_scope": {"type": ["string", "null"]},
+    "ruled_out": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "confirmed": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "status": {"type": "string", "enum": ["ok", "ambiguous", "not_found"]},
+    "ambiguous_reason": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "enum": ["duplicate_entity_id", "multiple_matches"]}
+      ]
+    },
+    "remaining_paths": {"type": "integer", "minimum": 0},
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cause", "count", "standards"],
+        "properties": {
+          "cause": {"type": "string"},
+          "count": {"type": "integer", "minimum": 1},
+          "standards": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["items", "total", "truncated"],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "total": {"type": "integer", "minimum": 0},
+              "truncated": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
+    "rows": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "cause_path", "standard"],
+            "properties": {
+              "id": {"type": "string"},
+              "cause_path": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"}
+              },
+              "standard": {"type": "string"},
+              "condition": {"type": "string"},
+              "scope": {"type": "string"}
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "ambiguous": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "total", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "entity_id", "entity_type", "title"],
+            "properties": {
+              "path": {"type": "string"},
+              "entity_id": {"type": "string"},
+              "entity_type": {"type": ["string", "null"]},
+              "title": {"type": "string"}
+            }
+          }
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    }
+  }
+}

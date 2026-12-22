@@ -19,6 +19,7 @@ from octopus_kb_mcp.server import mcp as server_mcp  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOMAIN_VAULT = REPO_ROOT / "eval" / "corpora" / "domain-vault"
 EXAMPLE_V2 = REPO_ROOT / "examples" / "domain-schemas" / "pump-service-v2.yaml"
+TREE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "domain_p2" / "pump_fault_tree.md"
 
 
 def _dispatch_call_tool(name: str, arguments: dict) -> mcp_types.CallToolResult:
@@ -52,6 +53,9 @@ def _assert_bounded_error(result: mcp_types.CallToolResult, forbidden: str = "MA
 def _make_v2_vault(dest: Path) -> Path:
     shutil.copytree(DOMAIN_VAULT, dest)
     shutil.copy2(EXAMPLE_V2, dest / ".octopus-kb" / "domain-schema.yaml")
+    tree_dir = dest / "wiki" / "trees"
+    tree_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(TREE_FIXTURE, tree_dir / "pump-vibration.md")
     return dest
 
 
@@ -98,6 +102,34 @@ def test_fastmcp_graph_tools_match_cli_json_for_success_empty_and_ambiguous(
         assert res.isError is False
         assert _extract_payload(res) == cli_payload
 
+    # 3. kb_graph_step_tree: success, zero remaining paths, not_found, ambiguous
+    for tree, scope, ruled_out, confirmed in (
+        ("FT-501", "PX100", ["R1"], None),
+        ("FT-501", "PX-100", ["R1", "R3"], ["Bearing Wear"]),
+        ("NO-SUCH-TREE", None, None, None),
+        ("SP-307", None, None, None),
+    ):
+        argv = ["graph", "step-tree", tree, "--vault", str(vault), "--json"]
+        if scope is not None:
+            argv.extend(["--scope", scope])
+        for r in ruled_out or []:
+            argv.extend(["--ruled-out", r])
+        for c in confirmed or []:
+            argv.extend(["--confirmed", c])
+        cli_main(argv)
+        cli_payload = json.loads(capsys.readouterr().out)
+
+        args: dict = {"vault": str(vault), "tree": tree}
+        if scope is not None:
+            args["scope"] = scope
+        if ruled_out is not None:
+            args["ruled_out"] = ruled_out
+        if confirmed is not None:
+            args["confirmed"] = confirmed
+        res = _dispatch_call_tool("kb_graph_step_tree", args)
+        assert res.isError is False
+        assert _extract_payload(res) == cli_payload
+
 
 def test_fastmcp_graph_tools_strict_validation_literal_strings_bounds_and_recovery(
     tmp_path: Path,
@@ -117,6 +149,15 @@ def test_fastmcp_graph_tools_strict_validation_literal_strings_bounds_and_recove
         # FC-101 only applies to PX-100, so literal scope "null"/"[]" excludes it as scope_mismatch!
         assert payload["status"] == "not_found"
         assert payload["excluded_counts"]["scope_mismatch"] == 1
+
+        res_st = _dispatch_call_tool(
+            "kb_graph_step_tree",
+            {"vault": str(vault), "tree": "FT-501", "scope": literal},
+        )
+        assert res_st.isError is False
+        st_payload = _extract_payload(res_st)
+        assert st_payload["scope"] == literal
+        assert st_payload["canonical_scope"] == literal
 
     # 2. max_hops coercion rejections: true, 2.0, "2", "MARKER", 0, 6, None
     for bad_hops in (True, 2.0, "2", "MARKER", 0, 6, None):
@@ -160,6 +201,11 @@ def test_fastmcp_graph_tools_strict_validation_literal_strings_bounds_and_recove
         ("kb_graph_traverse", {"vault": str(vault)}),
         ("kb_graph_traverse", {"start": "RG-201"}),
         ("kb_graph_traverse", {"vault": str(vault), "start": "RG-201", "MARKER_EXTRA": 1}),
+        ("kb_graph_step_tree", {"vault": str(vault)}),
+        ("kb_graph_step_tree", {"tree": "FT-501"}),
+        ("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501", "MARKER_EXTRA": 1}),
+        ("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501", "ruled_out": '["R1"]'}),
+        ("kb_graph_step_tree", {"vault": str(vault), "tree": "FT-501", "confirmed": [{"MARKER": 3}]}),
     ):
         res = _dispatch_call_tool(tool_name, bad_args)
         _assert_bounded_error(res, forbidden="MARKER")
@@ -237,6 +283,10 @@ def test_fastmcp_graph_tools_resolve_vault_mapping_per_request(
     assert res_t_ok.isError is False
     assert _extract_payload(res_t_ok)["status"] == "ok"
     assert _extract_payload(res_t_ok)["start_node"]["entity_id"] == "SP-ONLY-B"
+
+    res_st_ok = _dispatch_call_tool("kb_graph_step_tree", {"vault": str(vault_b), "tree": "FT-501"})
+    assert res_st_ok.isError is False
+    assert _extract_payload(res_st_ok)["remaining_paths"] == 6
 
 
 def test_fastmcp_graph_tools_redact_malformed_profile_and_recover(tmp_path: Path):

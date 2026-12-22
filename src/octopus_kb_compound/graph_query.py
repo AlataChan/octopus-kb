@@ -23,6 +23,7 @@ from octopus_kb_compound.domain_index import (
     canonical_scope,
     load_domain_schema,
 )
+from octopus_kb_compound.domain_trees import TreeRow, parse_domain_tree
 from octopus_kb_compound.profile import load_vault_profile
 from octopus_kb_compound.resolver import resolve_vault
 
@@ -673,6 +674,246 @@ def traverse_graph(
             (nodes_coll, nodes_full),
             (edges_coll, edges_full),
         ],
+        max_items=max_detail_items,
+        max_bytes=max_json_bytes,
+    )
+    return GraphQueryResult(exit_code=exit_code, payload=payload)
+
+
+def step_tree(
+    vault: str | Path,
+    tree: str,
+    *,
+    scope: str | None = None,
+    ruled_out: list[str] | None = None,
+    confirmed: list[str] | None = None,
+    index: DomainIndex | None = None,
+    max_candidate_pages: int = MAX_QUERY_CANDIDATE_PAGES,
+    max_tree_rows: int = MAX_TREE_ROWS_EXAMINED,
+    max_detail_items: int = MAX_DETAIL_ITEMS,
+    max_json_bytes: int = MAX_JSON_BYTES,
+) -> GraphQueryResult:
+    """C3 ``graph step-tree``: deterministic fault-tree pruning by scope, ruled_out, and confirmed."""
+    _validate_non_blank_input(tree, "tree")
+    if scope is not None:
+        _validate_non_blank_input(scope, "scope")
+    ruled_out_list = list(ruled_out) if ruled_out is not None else []
+    confirmed_list = list(confirmed) if confirmed is not None else []
+    for tok in ruled_out_list:
+        _validate_non_blank_input(tok, "ruled_out")
+    for tok in confirmed_list:
+        _validate_non_blank_input(tok, "confirmed")
+
+    idx = index if index is not None else load_query_index(vault)
+    schema = idx.schema
+
+    q_canon_scope: str | None = None
+    if scope is not None:
+        q_canon_scope = canonical_scope(scope, schema)
+        if not q_canon_scope:
+            raise _query_error("invalid_input", "scope must not be blank after normalization")
+
+    selected_entry: DomainPageEntry | None = None
+    ambiguous_reason: str | None = None
+    ambiguous_full: list[dict[str, Any]] = []
+    status = "ok"
+    exit_code = 0
+
+    # Resolve <tree>: exact visible vault-relative path first (never open caller path directly), else C1.
+    if tree in idx.visible_pages:
+        entry = idx.entries.get(tree)
+        if entry is None or entry.entity_type is None or entry.entity_type not in schema.trees:
+            raise _query_error(
+                "invalid_tree",
+                "selected page does not carry a configured tree entity_type",
+            )
+        selected_entry = entry
+    else:
+        match_kind, candidates = _match_candidates(
+            tree, idx, max_candidates=max_candidate_pages
+        )
+        if match_kind == "duplicate_entity_id":
+            status = "ambiguous"
+            ambiguous_reason = "duplicate_entity_id"
+            exit_code = 1
+            ambiguous_full = [
+                _candidate_summary(entry, fallback_entity_id=tree) for entry in candidates
+            ]
+        elif len(candidates) == 0:
+            status = "not_found"
+            exit_code = 1
+        elif len(candidates) > 1:
+            status = "ambiguous"
+            ambiguous_reason = "multiple_matches"
+            exit_code = 1
+            ambiguous_full = [_candidate_summary(entry) for entry in candidates]
+        else:
+            cand = candidates[0]
+            if cand.entity_type is None or cand.entity_type not in schema.trees:
+                raise _query_error(
+                    "invalid_tree",
+                    "resolved entity does not carry a configured tree entity_type",
+                )
+            selected_entry = cand
+
+    tree_path: str | None = None
+    entity_id: str | None = None
+    entity_type: str | None = None
+    title: str | None = None
+    remaining_paths = 0
+    groups_payload: list[dict[str, Any]] = []
+    group_budget_entries: list[tuple[dict[str, Any], list[Any]]] = []
+    rows_full: list[dict[str, Any]] = []
+
+    if selected_entry is not None:
+        assert selected_entry.entity_type is not None
+        parsed = parse_domain_tree(selected_entry.page, schema, selected_entry.entity_type)
+        if not parsed.has_marker or parsed.error is not None or parsed.tree is None:
+            raise _query_error(
+                "invalid_tree",
+                parsed.error or "selected page does not contain a valid fault tree",
+            )
+        parsed_tree = parsed.tree
+        if len(parsed_tree.rows) > max_tree_rows:
+            raise _query_error(
+                "tree_row_limit_exceeded",
+                f"tree rows examined exceed limit of {max_tree_rows}",
+            )
+
+        # Validate all tokens against the ORIGINAL parsed tree before any pruning.
+        valid_row_ids = {row.row_id for row in parsed_tree.rows}
+        valid_norm_causes = {nc for row in parsed_tree.rows for nc in row.norm_causes}
+
+        ruled_out_ids: set[str] = set()
+        ruled_out_causes: set[str] = set()
+        for tok in ruled_out_list:
+            if tok in valid_row_ids:
+                ruled_out_ids.add(tok)
+            else:
+                norm_tok = _norm_text(tok)
+                if norm_tok in valid_norm_causes:
+                    ruled_out_causes.add(norm_tok)
+                else:
+                    raise _query_error(
+                        "unknown_token",
+                        "ruled_out token does not match any row id or cause in tree",
+                    )
+
+        confirmed_causes: set[str] = set()
+        for tok in confirmed_list:
+            norm_tok = _norm_text(tok)
+            if norm_tok in valid_norm_causes:
+                confirmed_causes.add(norm_tok)
+            else:
+                raise _query_error(
+                    "unknown_token",
+                    "confirmed token does not match any cause in tree",
+                )
+
+        if ruled_out_causes & confirmed_causes:
+            raise _query_error(
+                "contradiction",
+                "same normalized cause cannot be both ruled_out and confirmed",
+            )
+
+        # Apply mutually-exclusive scope pruning, ruled_out, and confirmed filters.
+        q_group = (
+            schema.scope_exclusive_group.get(q_canon_scope)
+            if q_canon_scope is not None
+            else None
+        )
+        surviving: list[TreeRow] = []
+        for row in parsed_tree.rows:
+            if q_group is not None and row.canonical_scope is not None:
+                row_group = schema.scope_exclusive_group.get(row.canonical_scope)
+                if row_group == q_group and row.canonical_scope != q_canon_scope:
+                    continue
+            if row.row_id in ruled_out_ids:
+                continue
+            if ruled_out_causes and any(nc in ruled_out_causes for nc in row.norm_causes):
+                continue
+            if confirmed_causes and not confirmed_causes.issubset(row.norm_causes):
+                continue
+            surviving.append(row)
+
+        tree_path = _safe_utf8_text(selected_entry.path)
+        entity_id = (
+            _safe_utf8_text(selected_entry.entity_id)
+            if selected_entry.entity_id is not None
+            else None
+        )
+        entity_type = _safe_utf8_text(selected_entry.entity_type)
+        title = _safe_utf8_title(selected_entry.page.title, selected_entry.path)
+        remaining_paths = len(surviving)
+
+        # Group surviving rows by normalized first-level cause in first-appearance order.
+        group_order: list[str] = []
+        group_label: dict[str, str] = {}
+        group_counts: dict[str, int] = defaultdict(int)
+        group_standards: dict[str, list[str]] = defaultdict(list)
+        group_standards_seen: dict[str, set[str]] = defaultdict(set)
+
+        for row in surviving:
+            g_key = row.norm_causes[0]
+            if g_key not in group_label:
+                group_order.append(g_key)
+                group_label[g_key] = _safe_utf8_text(row.causes[0])
+            group_counts[g_key] += 1
+            safe_std = _safe_utf8_text(row.standard) if row.standard else ""
+            if safe_std and safe_std not in group_standards_seen[g_key]:
+                group_standards_seen[g_key].add(safe_std)
+                group_standards[g_key].append(safe_std)
+
+            row_obj: dict[str, Any] = {
+                "id": _safe_utf8_text(row.row_id),
+                "cause_path": [_safe_utf8_text(c) for c in row.causes],
+                "standard": safe_std,
+            }
+            if row.condition:
+                row_obj["condition"] = _safe_utf8_text(row.condition)
+            if row.scope:
+                row_obj["scope"] = _safe_utf8_text(row.scope)
+            rows_full.append(row_obj)
+
+        for g_key in group_order:
+            std_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
+            groups_payload.append(
+                {
+                    "cause": group_label[g_key],
+                    "count": group_counts[g_key],
+                    "standards": std_coll,
+                }
+            )
+            group_budget_entries.append((std_coll, group_standards[g_key]))
+
+    ambiguous_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
+    rows_coll: dict[str, Any] = {"items": [], "total": 0, "truncated": False}
+
+    payload: dict[str, Any] = {
+        "tree": tree,
+        "tree_path": tree_path,
+        "entity_id": entity_id,
+        "entity_type": entity_type,
+        "title": title,
+        "scope": scope,
+        "canonical_scope": q_canon_scope,
+        "ruled_out": ruled_out_list,
+        "confirmed": confirmed_list,
+        "status": status,
+        "ambiguous_reason": ambiguous_reason,
+        "remaining_paths": remaining_paths,
+        "groups": groups_payload,
+        "rows": rows_coll,
+        "ambiguous": ambiguous_coll,
+    }
+
+    budget_order: list[tuple[dict[str, Any], list[Any]]] = [(ambiguous_coll, ambiguous_full)]
+    budget_order.extend(group_budget_entries)
+    budget_order.append((rows_coll, rows_full))
+
+    _apply_shared_budget(
+        payload,
+        budget_order,
         max_items=max_detail_items,
         max_bytes=max_json_bytes,
     )

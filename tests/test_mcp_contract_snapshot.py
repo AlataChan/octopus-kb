@@ -61,5 +61,6 @@ def test_mcp_tool_names_and_signatures_match_the_snapshot():
         "kb_validate",
         "kb_graph_resolve",
         "kb_graph_traverse",
+        "kb_graph_step_tree",
     ]
     assert current == expected

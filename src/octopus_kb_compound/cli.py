@@ -32,6 +32,7 @@ from octopus_kb_compound.frontmatter import (
 from octopus_kb_compound.graph_query import (
     GraphQueryError,
     resolve_entity,
+    step_tree,
     traverse_graph,
 )
 from octopus_kb_compound.impact import find_impacted_pages
@@ -220,6 +221,28 @@ def build_parser() -> argparse.ArgumentParser:
         default="out",
     )
     graph_traverse_parser.add_argument("--json", action="store_true")
+    graph_step_tree_parser = graph_subparsers.add_parser(
+        "step-tree",
+        help="Prune a fault-tree table by mutually exclusive scope, ruled-out rows/causes, and confirmed causes.",
+    )
+    graph_step_tree_parser.add_argument("tree")
+    graph_step_tree_parser.add_argument("--vault", required=True, type=Path)
+    graph_step_tree_parser.add_argument("--scope", default=None)
+    graph_step_tree_parser.add_argument(
+        "--ruled-out",
+        dest="ruled_out",
+        action="append",
+        default=None,
+        help="Repeatable row id or whole cause cell to exclude.",
+    )
+    graph_step_tree_parser.add_argument(
+        "--confirmed",
+        dest="confirmed",
+        action="append",
+        default=None,
+        help="Repeatable whole cause cell that surviving rows must contain.",
+    )
+    graph_step_tree_parser.add_argument("--json", action="store_true")
 
     propose_parser = subparsers.add_parser("propose", help="Ask an LLM to propose safe KB changes from a raw source.")
     propose_parser.add_argument("raw_file", type=Path)
@@ -690,6 +713,30 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 _print_graph_traverse_result(qres.payload)
             return qres.exit_code
+        if args.graph_command == "step-tree":
+            try:
+                qres = step_tree(
+                    args.vault,
+                    args.tree,
+                    scope=args.scope,
+                    ruled_out=args.ruled_out,
+                    confirmed=args.confirmed,
+                )
+            except (DomainSchemaError, GraphQueryError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            if args.json:
+                print(
+                    json.dumps(
+                        qres.payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+            else:
+                _print_graph_step_tree_result(qres.payload)
+            return qres.exit_code
 
     if args.command == "propose":
         try:
@@ -1063,6 +1110,54 @@ def _print_graph_traverse_result(result: dict) -> None:
             print(f"ambiguous_truncated\t{len(amb['items'])}\t{amb['total']}")
     else:
         print(f"not_found\t{escape_domain_text(result['start'])}")
+
+
+def _print_graph_step_tree_result(result: dict) -> None:
+    status = result["status"]
+    if status == "ok":
+        print(
+            f"tree\t{escape_domain_text(result['tree_path'] or '')}\t"
+            f"{escape_domain_text(result['entity_id'] or '')}\t"
+            f"remaining_paths={result['remaining_paths']}"
+        )
+        for group in result["groups"]:
+            stds = group["standards"]
+            std_text = ", ".join(escape_domain_text(s) for s in stds["items"])
+            line = f"group\t{escape_domain_text(group['cause'])}\t{group['count']}\t{std_text}"
+            if stds["truncated"]:
+                line += f"\ttruncated={len(stds['items'])}/{stds['total']}"
+            print(line)
+        rows = result["rows"]
+        for row in rows["items"]:
+            cause_str = " > ".join(escape_domain_text(c) for c in row["cause_path"])
+            parts = [
+                "row",
+                escape_domain_text(row["id"]),
+                cause_str,
+                escape_domain_text(row["standard"]),
+            ]
+            for opt in ("condition", "scope"):
+                if opt in row:
+                    parts.append(f"{opt}={escape_domain_text(row[opt])}")
+            print("\t".join(parts))
+        if rows["truncated"]:
+            print(f"rows_truncated\t{len(rows['items'])}\t{rows['total']}")
+    elif status == "ambiguous":
+        amb = result["ambiguous"]
+        reason = result.get("ambiguous_reason") or "multiple_matches"
+        print(f"ambiguous\t{escape_domain_text(reason)}\t{amb['total']}")
+        for item in amb["items"]:
+            et = item["entity_type"] or ""
+            print(
+                f"candidate\t{escape_domain_text(item['path'])}\t"
+                f"{escape_domain_text(item['entity_id'])}\t"
+                f"{escape_domain_text(et)}\t"
+                f"{escape_domain_text(item['title'])}"
+            )
+        if amb["truncated"]:
+            print(f"ambiguous_truncated\t{len(amb['items'])}\t{amb['total']}")
+    else:
+        print(f"not_found\t{escape_domain_text(result['tree'])}")
 
 
 def _load_approval(path: Path | None) -> dict | None:

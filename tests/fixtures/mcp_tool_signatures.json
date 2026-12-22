@@ -233,5 +233,35 @@
       }
     ],
     "returns": "dict"
+  },
+  "kb_graph_step_tree": {
+    "parameters": [
+      {
+        "name": "vault",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "tree",
+        "annotation": "str",
+        "default": null
+      },
+      {
+        "name": "scope",
+        "annotation": "str | None",
+        "default": "None"
+      },
+      {
+        "name": "ruled_out",
+        "annotation": "list[str] | None",
+        "default": "None"
+      },
+      {
+        "name": "confirmed",
+        "annotation": "list[str] | None",
+        "default": "None"
+      }
+    ],
+    "returns": "dict"
   }
 }

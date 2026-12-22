@@ -187,9 +187,26 @@ def _validate_graph_traverse_args(raw_args: Any) -> dict[str, Any]:
     }
 
 
+def _validate_graph_step_tree_args(raw_args: Any) -> dict[str, Any]:
+    args = _check_args_envelope(raw_args)
+    _check_allowed_and_required_keys(
+        args,
+        required=frozenset({"vault", "tree"}),
+        allowed=frozenset({"vault", "tree", "scope", "ruled_out", "confirmed"}),
+    )
+    return {
+        "vault": _require_json_str(args["vault"], "vault", max_chars=None),
+        "tree": _require_json_str(args["tree"], "tree", max_chars=_MAX_GRAPH_ARG_STR_CHARS),
+        "scope": _optional_json_str(args.get("scope"), "scope"),
+        "ruled_out": _optional_json_str_list(args.get("ruled_out"), "ruled_out"),
+        "confirmed": _optional_json_str_list(args.get("confirmed"), "confirmed"),
+    }
+
+
 _GRAPH_TOOL_VALIDATORS = {
     "kb_graph_resolve": _validate_graph_resolve_args,
     "kb_graph_traverse": _validate_graph_traverse_args,
+    "kb_graph_step_tree": _validate_graph_step_tree_args,
 }
 
 
@@ -342,6 +359,23 @@ def kb_graph_traverse(
         max_hops=max_hops,
         relation_types=relation_types,
         direction=direction,
+    )
+
+
+@mcp.tool()
+def kb_graph_step_tree(
+    vault: str,
+    tree: str,
+    scope: str | None = None,
+    ruled_out: list[str] | None = None,
+    confirmed: list[str] | None = None,
+) -> dict:
+    return tools.graph_step_tree(
+        vault,
+        tree,
+        scope=scope,
+        ruled_out=ruled_out,
+        confirmed=confirmed,
     )
 
 
