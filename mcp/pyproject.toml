@@ -9,7 +9,7 @@ description = "stdio MCP wrapper for octopus-kb"
 requires-python = ">=3.11"
 dependencies = [
   "mcp>=1,<2",
-  "octopus-kb",
+  "octopus-kb>=0.8.0",
 ]
 
 [project.scripts]

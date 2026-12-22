@@ -285,7 +285,8 @@ def test_docs_and_protocol_template_pass_redaction_and_document_phase1():
     assert "symlink" in readme.lower()
     assert "frontmatter" in readme.lower()
     assert "regular file named `.octopus-kb`" in readme
-    assert "## [0.8.0] - Unreleased" in changelog
+    assert "## [0.8.0] - 2026-12-21" in changelog
+    assert "octopus-kb>=0.8.0" in changelog
     assert "regular file named `.octopus-kb`" in changelog
     assert "insufficient evidence" in protocol.lower()
     assert "PX-100" in protocol

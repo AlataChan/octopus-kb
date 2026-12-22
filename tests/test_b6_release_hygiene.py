@@ -20,15 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = REPO_ROOT / "src" / "octopus_kb_compound"
 
 
-def test_pyproject_version_is_0_7_0():
+def test_pyproject_version_is_0_8_0():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.7.0"
+    assert data["project"]["version"] == "0.8.0"
+    mcp_data = tomllib.loads((REPO_ROOT / "mcp" / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "octopus-kb>=0.8.0" in mcp_data["project"]["dependencies"]
 
 
 def test_package_exposes_version_from_metadata():
     assert hasattr(octopus_kb_compound, "__version__")
     assert "__version__" in octopus_kb_compound.__all__
-    assert octopus_kb_compound.__version__ == "0.7.0"
+    assert octopus_kb_compound.__version__ == "0.8.0"
 
 
 def test_cli_version_flag_outputs_version_and_exits_0(capsys):
